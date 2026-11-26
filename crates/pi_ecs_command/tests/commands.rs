@@ -1,11 +1,78 @@
-#![cfg(feature = "rc")]
 use pi_ecs_command::command::*;
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn concurrent_submissions_racing_the_clock_are_visible_once() {
+    let mut hub = CommandHub::new().unwrap();
+    hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
+    let sender = hub.sender::<u32>().unwrap();
+    let mut receiver = hub.receiver::<u32>().unwrap();
+    let start = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let start = &start;
+            let sender = sender.clone();
+            scope.spawn(move || {
+                start.wait();
+                for item in 0..128 {
+                    let value = worker * 128 + item;
+                    if item % 2 == 0 {
+                        assert!(sender.send(value).is_ok());
+                    } else {
+                        assert!(sender.schedule_at(SimulationTick(1), value).is_ok());
+                    }
+                }
+            });
+        }
+        start.wait();
+        hub.advance(SimulationTick(1)).unwrap();
+    });
+    let mut values: Vec<_> = receiver.read().unwrap().collect();
+    values.sort_unstable();
+    assert_eq!(values, (0..512).collect::<Vec<_>>());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn external_handles_observe_close_before_payload_cleanup_finishes() {
+    use std::{sync::mpsc, time::Duration};
+    struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(callback) = self.0.take() {
+                callback();
+            }
+        }
+    }
+
+    let mut hub = CommandHub::new().unwrap();
+    hub.register::<OnDrop>(CommandCapacity::Unbounded).unwrap();
+    let sender = hub.sender::<OnDrop>().unwrap();
+    let mut receiver = hub.receiver::<OnDrop>().unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    assert!(sender
+        .send(OnDrop(Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }))))
+        .is_ok());
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || hub.close());
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let rejected = sender.send(OnDrop(None));
+        let read_rejected = receiver.read().is_err();
+        resume_tx.send(()).unwrap();
+        assert!(rejected.is_err());
+        assert!(read_rejected);
+    });
+}
 
 #[test]
 fn registration_and_receiver_qualification_are_transactional() {
     let mut hub = CommandHub::new().unwrap();
-    let epoch = WorldEpoch::initial();
-    assert!(hub.sender::<u32>(epoch).is_err());
+    assert!(hub.sender::<u32>().is_err());
     hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
     hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
     assert!(hub
@@ -13,17 +80,17 @@ fn registration_and_receiver_qualification_are_transactional() {
             std::num::NonZeroUsize::new(1).unwrap()
         ))
         .is_err());
-    let sender = hub.sender::<u32>(epoch).unwrap();
-    let receiver = hub.receiver::<u32>(epoch).unwrap();
-    assert!(hub.receiver::<u32>(epoch).is_err());
+    let sender = hub.sender::<u32>().unwrap();
+    let receiver = hub.receiver::<u32>().unwrap();
+    assert!(hub.receiver::<u32>().is_err());
     drop(receiver);
-    let receiver = hub.receiver::<u32>(epoch).unwrap();
+    let receiver = hub.receiver::<u32>().unwrap();
     drop(receiver);
     drop(sender);
     hub.close();
     assert!(hub.register::<u64>(CommandCapacity::Unbounded).is_err());
-    assert!(hub.sender::<u32>(epoch).is_err());
-    assert!(hub.receiver::<u32>(epoch).is_err());
+    assert!(hub.sender::<u32>().is_err());
+    assert!(hub.receiver::<u32>().is_err());
 }
 
 #[test]
@@ -33,13 +100,13 @@ fn send_returns_capacity_input_and_batches_have_fixed_bounds() {
         std::num::NonZeroUsize::new(2).unwrap(),
     ))
     .unwrap();
-    let sender = hub.sender::<String>(WorldEpoch::initial()).unwrap();
+    let sender = hub.sender::<String>().unwrap();
     let clone = sender.clone();
     assert!(sender.send("first".into()).is_ok());
     assert!(clone.send("second".into()).is_ok());
     let rejected = sender.send("returned".into()).err().unwrap();
     assert_eq!(rejected.command, "returned");
-    let mut receiver = hub.receiver::<String>(WorldEpoch::initial()).unwrap();
+    let mut receiver = hub.receiver::<String>().unwrap();
     {
         let mut batch = receiver.read().unwrap();
         assert_eq!(batch.next().as_deref(), Some("first"));
@@ -48,7 +115,7 @@ fn send_returns_capacity_input_and_batches_have_fixed_bounds() {
         assert_eq!(batch.next(), None);
     }
     drop(receiver);
-    let mut receiver = hub.receiver::<String>(WorldEpoch::initial()).unwrap();
+    let mut receiver = hub.receiver::<String>().unwrap();
     assert_eq!(receiver.read().unwrap().collect::<Vec<_>>(), vec!["later"]);
     assert!(sender.send("preserved".into()).is_ok());
     {
@@ -73,8 +140,8 @@ fn timers_use_explicit_ticks_and_share_capacity_without_blocking_ready() {
         std::num::NonZeroUsize::new(3).unwrap(),
     ))
     .unwrap();
-    let sender = hub.sender::<u32>(WorldEpoch::initial()).unwrap();
-    let mut receiver = hub.receiver::<u32>(WorldEpoch::initial()).unwrap();
+    let sender = hub.sender::<u32>().unwrap();
+    let mut receiver = hub.receiver::<u32>().unwrap();
     let key = sender.schedule_at(SimulationTick(5), 50).ok().unwrap();
     let canceled = sender.schedule_at(SimulationTick(6), 60).ok().unwrap();
     assert!(sender.send(1).is_ok());
@@ -116,9 +183,9 @@ fn cancellation_keys_never_cross_services_types_or_reused_timer_slots() {
         hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
     }
     a.register::<u64>(CommandCapacity::Unbounded).unwrap();
-    let sa = a.sender::<u32>(WorldEpoch::initial()).unwrap();
-    let sb = b.sender::<u32>(WorldEpoch::initial()).unwrap();
-    let other = a.sender::<u64>(WorldEpoch::initial()).unwrap();
+    let sa = a.sender::<u32>().unwrap();
+    let sb = b.sender::<u32>().unwrap();
+    let other = a.sender::<u64>().unwrap();
     let key = sa.schedule_at(SimulationTick(100), 1).ok().unwrap();
     assert!(!sb.cancel(key).unwrap());
     assert!(!other.cancel(key).unwrap());
@@ -131,7 +198,7 @@ fn cancellation_keys_never_cross_services_types_or_reused_timer_slots() {
     assert!(sa.cancel(new).is_err());
     let mut c = CommandHub::new().unwrap();
     c.register::<u32>(CommandCapacity::Unbounded).unwrap();
-    let sc = c.sender::<u32>(WorldEpoch::initial()).unwrap();
+    let sc = c.sender::<u32>().unwrap();
     assert_ne!(key, sc.schedule_at(SimulationTick(100), 3).ok().unwrap());
 }
 
@@ -187,7 +254,7 @@ fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
             std::num::NonZeroUsize::new(3).unwrap(),
         ))
         .unwrap();
-        let sender = hub.sender::<Probe>(WorldEpoch::initial()).unwrap();
+        let sender = hub.sender::<Probe>().unwrap();
         REENTER.with(|slot| *slot.borrow_mut() = Some(sender.clone()));
         let key = sender
             .schedule_at(
@@ -202,7 +269,7 @@ fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
             .unwrap();
         assert!(sender.cancel(key).unwrap());
         assert_eq!(*drops.lock().unwrap(), vec![1]);
-        let mut receiver = hub.receiver::<Probe>(WorldEpoch::initial()).unwrap();
+        let mut receiver = hub.receiver::<Probe>().unwrap();
         drop(receiver.read().unwrap().next().unwrap());
         assert!(sender
             .send(Probe {
@@ -247,8 +314,8 @@ fn due_order_matches_dependency_and_late_registration_uses_current_clock() {
     let mut hub = CommandHub::new().unwrap();
     hub.advance(SimulationTick(300)).unwrap();
     hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
-    let sender = hub.sender::<u32>(WorldEpoch::initial()).unwrap();
-    let mut receiver = hub.receiver::<u32>(WorldEpoch::initial()).unwrap();
+    let sender = hub.sender::<u32>().unwrap();
+    let mut receiver = hub.receiver::<u32>().unwrap();
     let mut reference: pi_cancel_timer::Timer<u32, 256, 64, 3, 1> =
         pi_cancel_timer::Timer::new(300);
     for (tick, value) in [(301, 1), (560, 2), (560, 3), (561, 4)] {
@@ -273,8 +340,8 @@ fn destructor_panic_keeps_service_closed_without_retrying_removed_values() {
     let drops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut hub = CommandHub::new().unwrap();
     hub.register::<Probe>(CommandCapacity::Unbounded).unwrap();
-    let sender = hub.sender::<Probe>(WorldEpoch::initial()).unwrap();
-    let mut receiver = hub.receiver::<Probe>(WorldEpoch::initial()).unwrap();
+    let sender = hub.sender::<Probe>().unwrap();
+    let mut receiver = hub.receiver::<Probe>().unwrap();
     assert!(sender
         .send(Probe {
             id: 7,

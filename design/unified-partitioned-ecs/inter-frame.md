@@ -2,7 +2,7 @@
 
 实现根：本 workspace。宿主入口在 [App](../../crates/pi_ecs_app/src/app.rs)，端口在 [System](../../crates/pi_ecs_schedule/src/system.rs)，数据流在 [SystemFlow](../../crates/pi_ecs_schedule/src/inter_frame.rs)，阶段入口在 [Stage](../../crates/pi_ecs_schedule/src/stage.rs)。每个壳由同名 \_inner.rs 接线；新增运行路径仍是实现桩。
 
-本轮验证：cargo check --locked --workspace --lib、cargo test --locked -p pi_ecs_schedule -p pi_ecs_app --features rc、RC 工作区 Dylint 和 git diff --check 均通过。回归覆盖普通阶段和真实 Schedule 的故障出口；新版整批回调及帧间执行仍待实现与验收。
+验证入口：`cargo test -p pi_ecs_schedule -p pi_ecs_app`。回归覆盖普通阶段、Schedule 故障出口和帧间派发。
 
 ## App 与队列
 
@@ -14,7 +14,7 @@ App 接管 World 前检查组装状态、外部订阅与查询登记以及活命
 
 首次队列核验只接受同一 Some(claim)，失败不取消息且保留清偿责任；Ready 后资格缺失、变更或探针出错属于运行故障。根 Running 的追踪维护时钟耗尽由 World 标停并保留原诊断，独立 Idle 维护仍保留原门禁语义。
 
-- RC 单线程宿主持有 App，由 App 独占一个 World。空闲时可立即派发拥有型输入；也可通过 App 投递现有类型化命令队列。帧推中的应用系统可发起异步请求，完成回调只交付拥有型消息、不借 World、不重入帧推；在帧间由宿主驱动处理。
+- 串行宿主持有 App，由 App 独占一个 World。空闲时可立即派发拥有型输入；也可通过 App 投递现有类型化命令队列。帧推中的应用系统可发起异步请求，完成回调只交付拥有型消息、不借 World、不重入帧推；在帧间由宿主驱动处理。
 - 现有 CommandHub 仍持队列；绑定的帧间入口只有单位输入，通过普通 CommandReceiver 参数消费。按命令类型设「最高、高、中、低、最低」，默认「中」。App 在就绪队列间选择优先级，同级按绑定顺序，队列内按原有顺序。不再提供另外一套 InterFrameCommands。
 - 每次启动前用宿主提供的当前时间、帧推期限和让行余量判断；已到或快到则原样保留消息。运行结果区分已跑一轮、无就绪、为帧推让行。已开始的轮次同步收束，不抢占；宿主仍显式发起帧推。
 

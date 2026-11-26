@@ -1,12 +1,10 @@
-//! RC 整体关闭配对芯。
-#[cfg(all(test, feature = "rc"))]
+//! 整体关闭配对芯。
+#[cfg(test)]
 mod shutdown_lifecycle_batch {
+    use crate::component::{Component, PlainAccess, StoragePolicy};
     use crate::world::{AccessMode, World};
-    use crate::{
-        component::{Component, PlainAccess, StoragePolicy},
-        entity::{ArchetypeId, Entity},
-        ptr::OwningPtr,
-    };
+    use pi_ecs_storage::ptr::OwningPtr;
+    use pi_ecs_types::entity::{ArchetypeId, Entity};
     use std::{
         mem::ManuallyDrop,
         sync::{Arc, Mutex},
@@ -34,8 +32,14 @@ mod shutdown_lifecycle_batch {
             .entities
             .borrow_mut()
             .allocate(
-                crate::entity::AllocationDomain(0),
-                crate::entity::EntityLocation::from_parts(0, 0, row.index(), ty.table, ty.variant),
+                pi_ecs_types::entity::AllocationDomain(0),
+                pi_ecs_types::entity::EntityLocation::from_parts(
+                    0,
+                    0,
+                    row.index(),
+                    ty.table,
+                    ty.variant,
+                ),
             )
             .unwrap();
         let member = world
@@ -49,7 +53,7 @@ mod shutdown_lifecycle_batch {
             .borrow_mut()
             .relocate(
                 entity,
-                crate::entity::EntityLocation::from_parts(
+                pi_ecs_types::entity::EntityLocation::from_parts(
                     0,
                     member,
                     row.index(),
@@ -107,7 +111,7 @@ mod shutdown_lifecycle_batch {
                 };
                 // 宿主 insert_resource 仍是 T263；夹具按已审布局安装真实资源 owner。
                 let tick =
-                    crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(1).unwrap());
+                    crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(1).unwrap());
                 world
                     .resources
                     .entries
@@ -180,7 +184,7 @@ mod shutdown_lifecycle_batch {
                             .unwrap()
                             .table_mut(ty.table)
                             .unwrap()
-                            .column_mut(crate::table::ColumnId(0))
+                            .column_mut(pi_ecs_storage::table::ColumnId(0))
                             .unwrap()
                             .insert_raw(
                                 row as usize,
@@ -196,7 +200,7 @@ mod shutdown_lifecycle_batch {
                     .subscribe(id, crate::notification::NoticeKind::Removed)
                     .unwrap();
                 let tick =
-                    crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(1).unwrap());
+                    crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(1).unwrap());
                 let mut old = ManuallyDrop::new(Payload(2, log.clone()));
                 assert!(world
                     .notifications
@@ -212,10 +216,11 @@ mod shutdown_lifecycle_batch {
                         .as_mut()
                         .unwrap()
                         .get_mut()
-                        .values
-                        .push_back(OwningPtr::from_raw(
-                            std::ptr::NonNull::from(&mut *tail).cast(),
-                        ))
+                        .append(
+                            Default::default(),
+                            crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MIN),
+                            OwningPtr::from_raw(std::ptr::NonNull::from(&mut *tail).cast()),
+                        )
                 };
                 drop(reader);
                 // 只有 prepare、无活值，不能读取或析构业务字节。
@@ -277,21 +282,18 @@ mod shutdown_lifecycle_batch {
                 .register_component::<WeakEntities<2, String>>(StoragePolicy::SparseOnly)
                 .unwrap();
             let list = world
-                .registry
                 .register_component::<EntityList<String>>(StoragePolicy::SparseOnly)
                 .unwrap();
             let queue = world
-                .registry
                 .register_component::<EntityQueue<String>>(StoragePolicy::SparseOnly)
                 .unwrap();
             let deque = world
-                .registry
                 .register_component::<EntityDeque<String>>(StoragePolicy::SparseOnly)
                 .unwrap();
             world.finish_registration().unwrap();
             let empty = ArchetypeId {
-                table: crate::entity::TableId(0),
-                variant: crate::entity::VariantId(0),
+                table: pi_ecs_types::entity::TableId(0),
+                variant: pi_ecs_types::entity::VariantId(0),
             };
             let a = install(&mut world, empty);
             let b = install(&mut world, empty);
@@ -326,35 +328,31 @@ mod shutdown_lifecycle_batch {
                     marker: PhantomData,
                 },
             );
-            let mut keys = Vec::new();
-            for _ in 0..4 {
+            let pair = |links: &crate::entity_container::NodePoolLock<
+                crate::entity_container::NodePool<EntityLink>,
+            >| {
+                let mut links = links.borrow_mut();
                 world.entities.borrow_mut().acquire_strong(b).unwrap();
-                keys.push(world.entity_nodes.links.borrow_mut().insert(EntityLink {
+                world.entities.borrow_mut().acquire_strong(b).unwrap();
+                let last = links.insert(EntityLink {
                     value: b,
                     next: None,
-                }));
-            }
-            world
-                .entity_nodes
-                .links
-                .borrow_mut()
-                .get_mut(keys[0])
-                .unwrap()
-                .next = Some(keys[1]);
-            world
-                .entity_nodes
-                .links
-                .borrow_mut()
-                .get_mut(keys[2])
-                .unwrap()
-                .next = Some(keys[3]);
+                });
+                let first = links.insert(EntityLink {
+                    value: b,
+                    next: Some(last),
+                });
+                (first, last)
+            };
+            let list_keys = pair(&world.entity_nodes.get::<EntityList<String>>().links);
+            let queue_keys = pair(&world.entity_nodes.get::<EntityQueue<String>>().links);
             sparse(
                 &mut world,
                 list,
                 a,
                 EntityList::<String> {
-                    head: Some(keys[0]),
-                    tail: Some(keys[1]),
+                    head: Some(list_keys.0),
+                    tail: Some(list_keys.1),
                     len: 2,
                     marker: PhantomData,
                 },
@@ -364,8 +362,8 @@ mod shutdown_lifecycle_batch {
                 queue,
                 a,
                 EntityQueue::<String> {
-                    head: Some(keys[2]),
-                    tail: Some(keys[3]),
+                    head: Some(queue_keys.0),
+                    tail: Some(queue_keys.1),
                     len: 2,
                     marker: PhantomData,
                 },
@@ -373,8 +371,14 @@ mod shutdown_lifecycle_batch {
             let mut head = pi_slot_deque::Deque::new();
             for _ in 0..2 {
                 world.entities.borrow_mut().acquire_strong(b).unwrap();
-                head.ops(&mut world.entity_nodes.deque.borrow_mut())
-                    .push_back(EntityNode { value: b });
+                head.ops(
+                    &mut world
+                        .entity_nodes
+                        .get::<EntityDeque<String>>()
+                        .deque
+                        .borrow_mut(),
+                )
+                .push_back(EntityNode { value: b });
             }
             // Deque 的头责任保存在 Removed 中，确保节点余责检查晚于历史释放。
             let info = world.registry.component(deque).unwrap();
@@ -402,10 +406,11 @@ mod shutdown_lifecycle_batch {
                     .as_mut()
                     .unwrap()
                     .get_mut()
-                    .values
-                    .push_back(OwningPtr::from_raw(
-                        std::ptr::NonNull::from(&mut *value).cast(),
-                    ))
+                    .append(
+                        Default::default(),
+                        crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MIN),
+                        OwningPtr::from_raw(std::ptr::NonNull::from(&mut *value).cast()),
+                    )
             };
             assert_eq!(world.entities.borrow().counts(a), Some((1, 0)));
             assert_eq!(world.entities.borrow().counts(b), Some((7, 2)));
@@ -431,7 +436,7 @@ mod shutdown_lifecycle_batch {
     }
     #[test]
     fn shutdown_lifecycle_batch_commands_once() {
-        use crate::command::{CommandCapacity, SimulationTick};
+        use pi_ecs_command::command::{CommandCapacity, SimulationTick};
         for explicit in [true, false] {
             let log = Arc::new(Mutex::new(Vec::new()));
             let mut world = World::new().unwrap();
@@ -439,8 +444,8 @@ mod shutdown_lifecycle_batch {
                 .commands
                 .register::<Payload>(CommandCapacity::Unbounded)
                 .unwrap();
-            let sender = world.commands.sender::<Payload>(world.epoch).unwrap();
-            let mut receiver = world.commands.receiver::<Payload>(world.epoch).unwrap();
+            let sender = world.commands.sender::<Payload>().unwrap();
+            let mut receiver = world.commands.receiver::<Payload>().unwrap();
             assert!(sender.send(Payload(1, log.clone())).is_ok());
             assert!(sender
                 .schedule_at(SimulationTick(100), Payload(2, log.clone()))
@@ -486,8 +491,8 @@ mod shutdown_lifecycle_batch {
             let entity = install(
                 &mut world,
                 ArchetypeId {
-                    table: crate::entity::TableId(0),
-                    variant: crate::entity::VariantId(0),
+                    table: pi_ecs_types::entity::TableId(0),
+                    variant: pi_ecs_types::entity::VariantId(0),
                 },
             );
             sparse(&mut world, id, entity, Zst);
@@ -504,10 +509,11 @@ mod shutdown_lifecycle_batch {
                     .as_mut()
                     .unwrap()
                     .get_mut()
-                    .values
-                    .push_back(OwningPtr::from_raw(
-                        std::ptr::NonNull::from(&mut *value).cast(),
-                    ))
+                    .append(
+                        Default::default(),
+                        crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MIN),
+                        OwningPtr::from_raw(std::ptr::NonNull::from(&mut *value).cast()),
+                    )
             };
         }
         world.close().unwrap();
@@ -564,7 +570,7 @@ mod shutdown_lifecycle_batch {
         let shutdown = std::ptr::addr_of!(world.shutdown) as usize;
         std::panic::set_hook(Box::new(move |_| {
             let access = unsafe { &*(access as *const crate::world::AccessState) };
-            let old = access.mode.replace(AccessMode::Stopped);
+            let old = access.mode.get();
             let stopped = matches!(old, AccessMode::Stopped);
             access.mode.set(old);
             let closing = unsafe { *(shutdown as *const crate::shutdown::ShutdownState) }
@@ -581,8 +587,8 @@ mod shutdown_lifecycle_batch {
                 let entity = install(
                     &mut world,
                     ArchetypeId {
-                        table: crate::entity::TableId(0),
-                        variant: crate::entity::VariantId(0),
+                        table: pi_ecs_types::entity::TableId(0),
+                        variant: pi_ecs_types::entity::VariantId(0),
                     },
                 );
                 if case == "removed" {
@@ -599,10 +605,11 @@ mod shutdown_lifecycle_batch {
                             .as_mut()
                             .unwrap()
                             .get_mut()
-                            .values
-                            .push_back(OwningPtr::from_raw(
-                                std::ptr::NonNull::from(&mut *value).cast(),
-                            ))
+                            .append(
+                                Default::default(),
+                                crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MIN),
+                                OwningPtr::from_raw(std::ptr::NonNull::from(&mut *value).cast()),
+                            )
                     };
                 } else {
                     sparse(&mut world, id, entity, Panics);
@@ -611,11 +618,11 @@ mod shutdown_lifecycle_batch {
             "command" => {
                 world
                     .commands
-                    .register::<Panics>(crate::command::CommandCapacity::Unbounded)
+                    .register::<Panics>(pi_ecs_command::command::CommandCapacity::Unbounded)
                     .unwrap();
                 assert!(world
                     .commands
-                    .sender::<Panics>(world.epoch)
+                    .sender::<Panics>()
                     .unwrap()
                     .send(Panics)
                     .is_ok());
@@ -640,6 +647,10 @@ mod shutdown_lifecycle_batch {
             "nodes" => {
                 world
                     .entity_nodes
+                    .register::<crate::entity_container::EntityList<()>>();
+                world
+                    .entity_nodes
+                    .get::<crate::entity_container::EntityList<()>>()
                     .links
                     .borrow_mut()
                     .insert(crate::entity_container::EntityLink {
@@ -705,23 +716,24 @@ mod shutdown_lifecycle_batch {
         .enumerate()
         {
             let mut world = World::new().unwrap();
-            world.access.mode.set(mode);
+            world.access.mode.set_for_test(mode);
             assert!(world.close().is_err());
             assert_eq!(world.shutdown, crate::shutdown::ShutdownState::Open);
-            let unchanged = world.access.mode.replace(AccessMode::Stopped);
+            let unchanged = world.access.mode.get();
             assert!(matches!(
                 (expected, unchanged),
                 (0, AccessMode::Running)
                     | (1, AccessMode::Pinning(1))
                     | (2, AccessMode::Maintaining)
             ));
+            world.access.mode.set_for_test(AccessMode::Idle);
             world.close().unwrap();
         }
         let mut world = World::new().unwrap();
         world.shutdown = crate::shutdown::ShutdownState::Closing;
         assert!(world.close().is_err());
         assert!(matches!(
-            world.access.mode.replace(AccessMode::Stopped),
+            world.access.mode.get(),
             AccessMode::Idle
         ));
         assert_eq!(world.shutdown, crate::shutdown::ShutdownState::Closing);
@@ -739,7 +751,7 @@ mod shutdown_lifecycle_batch {
             world.close().unwrap();
             assert_eq!(world.change_tick, tick);
             assert!(matches!(
-                world.access.mode.replace(AccessMode::Stopped),
+                world.access.mode.get(),
                 AccessMode::Stopped
             ));
             drop(world);
@@ -756,13 +768,9 @@ mod shutdown_lifecycle_batch {
         );
     }
 }
-#[cfg(feature = "rc")]
 unsafe fn release_whole_state(world: &mut crate::world::World) {
-    use crate::{
-        destruction::{ReleaseContext, ReleaseMode},
-        ptr::OwningPtr,
-        table::TableRow,
-    };
+    use crate::destruction::{ReleaseContext, ReleaseMode};
+    use pi_ecs_storage::{ptr::OwningPtr, table::TableRow};
     let cell = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world);
     let root = cell.pointer.as_ptr();
     let context = ReleaseContext {
@@ -773,7 +781,7 @@ unsafe fn release_whole_state(world: &mut crate::world::World) {
     let table_count = unsafe { &(*root).registry }.tables.len();
     for table_id in 0..table_count {
         let table_id =
-            crate::entity::TableId(u16::try_from(table_id).expect("关闭 Table 编号损坏"));
+            pi_ecs_types::entity::TableId(u16::try_from(table_id).expect("关闭 Table 编号损坏"));
         let rows = match unsafe { &(*root).storage }.as_ref() {
             Some(storage) => storage.published_rows(table_id).expect("关闭 Table 缺失"),
             None => break,
@@ -806,7 +814,7 @@ unsafe fn release_whole_state(world: &mut crate::world::World) {
                 for (column, component) in columns.into_iter().enumerate() {
                     let pointer = unsafe {
                         table
-                            .column_mut(crate::table::ColumnId(column as u32))
+                            .column_mut(pi_ecs_storage::table::ColumnId(column as u32))
                             .expect("关闭列缺失")
                             .remove_raw(index as usize)
                     };
@@ -843,10 +851,9 @@ unsafe fn release_whole_state(world: &mut crate::world::World) {
             let pointer = {
                 let streams = &mut unsafe { &mut (*root).notifications }.components[component];
                 streams.removed.as_mut().and_then(|stream| {
+                    let stream = stream.get_mut();
                     stream
-                        .get_mut()
-                        .values
-                        .pop_front()
+                        .pop_before(stream.end())
                         .map(|value| value.into_raw())
                 })
             };
@@ -862,19 +869,7 @@ unsafe fn release_whole_state(world: &mut crate::world::World) {
             };
         }
     }
-    assert!(
-        unsafe { &(*root).entity_nodes }
-            .links
-            .borrow()
-            .slots
-            .is_empty(),
-        "关闭单链节点余责"
-    );
-    assert_eq!(
-        unsafe { &(*root).entity_nodes }.deque.borrow().len(),
-        0,
-        "关闭双链节点余责"
-    );
+    assert!(unsafe { &(*root).entity_nodes }.all_empty(), "关闭节点余责");
     // 先从目录移出唯一 owner，再在借用外普通析构；非组件不应用组件策略。
     let resources = std::mem::take(&mut unsafe { &mut (*root).resources }.entries);
     drop(resources);
@@ -907,7 +902,6 @@ unsafe fn release_whole_state(world: &mut crate::world::World) {
     registry.components.clear();
     registry.component_ids.clear();
 }
-#[cfg(feature = "rc")]
 impl crate::world::World {
     pub(super) fn drop_shutdown_inner(&mut self) {
         // Drop 即使发生在外层展开中也不得传播清理异常。
@@ -917,15 +911,14 @@ impl crate::world::World {
             std::process::abort();
         }
     }
-    pub(super) fn close_inner(&mut self) -> Result<(), crate::error::EcsError> {
+    pub(super) fn close_inner(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         use crate::{shutdown::ShutdownState, world::AccessMode};
         if self.shutdown == ShutdownState::Closed {
             return Ok(());
         }
-        let mode = self.access.mode.replace(AccessMode::Stopped);
+        let mode = self.access.mode.get();
         let allowed = matches!(mode, AccessMode::Idle | AccessMode::Stopped)
             && self.shutdown == ShutdownState::Open;
-        self.access.mode.set(mode);
         if !allowed {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,

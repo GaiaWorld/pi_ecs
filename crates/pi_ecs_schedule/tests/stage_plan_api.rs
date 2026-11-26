@@ -6,8 +6,8 @@ fn sequential_alter_query<'a, 'w>(
     set: &mut pi_ecs_schedule::param_composition::ParamSetItem<
         'a,
         'w,
-        pi_ecs_core::alter::QueryAlter<'static, pi_ecs_core::entity::Entity>,
-        pi_ecs_core::query::Query<'static, pi_ecs_core::entity::Entity>,
+        pi_ecs_core::alter::QueryAlter<'static, pi_ecs_types::entity::Entity>,
+        pi_ecs_core::query::Query<'static, pi_ecs_types::entity::Entity>,
     >,
 ) {
     {
@@ -20,13 +20,12 @@ fn sequential_alter_query<'a, 'w>(
         let _alter_again = set.p0();
     }
 }
-#[cfg(feature = "rc")]
 #[allow(dead_code)]
 fn sequential_alter_reader<'a, 'w, C: pi_ecs_core::component::Component>(
     set: &mut pi_ecs_schedule::param_composition::ParamSetItem<
         'a,
         'w,
-        pi_ecs_core::alter::QueryAlter<'static, pi_ecs_core::entity::Entity>,
+        pi_ecs_core::alter::QueryAlter<'static, pi_ecs_types::entity::Entity>,
         pi_ecs_schedule::notification_reader::RemovedReader<'static, C>,
     >,
 ) {
@@ -42,8 +41,8 @@ fn assert_sequential_system_params() {
     fn accepts<P: pi_ecs_schedule::system_param::SystemParam>() {}
     accepts::<
         pi_ecs_schedule::param_composition::ParamSet<(
-            pi_ecs_core::alter::QueryAlter<'static, pi_ecs_core::entity::Entity>,
-            pi_ecs_core::query::Query<'static, pi_ecs_core::entity::Entity>,
+            pi_ecs_core::alter::QueryAlter<'static, pi_ecs_types::entity::Entity>,
+            pi_ecs_core::query::Query<'static, pi_ecs_types::entity::Entity>,
         )>,
     >();
 }
@@ -70,7 +69,9 @@ fn external_run_parts<'a>(
 
 // 编译接缝：外部 crate 只通过公开声明取得逻辑闭包输入，不运行失败桩。
 #[allow(dead_code)]
-fn inspect_metadata(world: &pi_ecs_core::world::World) -> Result<(), pi_ecs_core::error::EcsError> {
+fn inspect_metadata(
+    world: &pi_ecs_core::world::World,
+) -> Result<(), pi_ecs_types::error::EcsError> {
     for table in world.table_layouts()? {
         let _ = (table.id(), table.columns());
     }
@@ -83,11 +84,10 @@ fn inspect_metadata(world: &pi_ecs_core::world::World) -> Result<(), pi_ecs_core
     Ok(())
 }
 
-#[cfg(feature = "rc")]
 #[allow(dead_code)]
 fn register_multi_before_freeze(
     world: &mut pi_ecs_core::world::World,
-) -> Result<(), pi_ecs_core::error::EcsError> {
+) -> Result<(), pi_ecs_types::error::EcsError> {
     let _id = world.register_multi_resource::<u32>()?;
     world.finish_registration()?;
     Ok(())

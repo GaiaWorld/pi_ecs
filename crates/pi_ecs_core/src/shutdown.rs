@@ -1,11 +1,11 @@
-//! RC 整体关闭；不依赖引用归零，不执行普通销毁级联。
+//! 整体关闭；不依赖引用归零，不执行普通销毁级联。
 #[path = "shutdown_inner.rs"]
 mod shutdown_inner;
-use crate::{error::EcsError, world::World};
+use crate::world::World;
+use pi_ecs_types::error::EcsError;
 
 /// # 用途
-/// RC 整体关闭状态，独立于运行门禁；Stopped 仍可首次关闭，Closed 不允许恢复运行。
-#[cfg(feature = "rc")]
+/// 整体关闭状态，独立于运行门禁；Stopped 仍可首次关闭，Closed 不允许恢复运行。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShutdownState {
     /// 尚未开始整体清理；允许正常运行或停止后的首次关闭。
@@ -15,10 +15,9 @@ pub(crate) enum ShutdownState {
     /// 所有业务责任已释放，保留的空字段可由 Rust 正常析构；重复 close 无动作。
     Closed,
 }
-#[cfg(feature = "rc")]
 impl World {
     /// # 用途
-    /// RC 显式整体关闭；self 为独占 World，所有参数/组件/节点/通知借用已结束。
+    /// 显式整体关闭；self 为独占 World，所有参数/组件/节点/通知借用已结束。
     /// 所属 Schedule/App 必须先注销系统参数、释放 Local/生产者/订阅责任，之后不能再运行该 World。
     /// Idle 或 Stopped 可首次关闭，Closed 幂等 Ok；Running/Pinning/Maintaining 或 Closing 前置拒绝。
     /// 不等待引用归零，强环也整体处理；不分配 tick、不发通知、不运行命令处理器、不调用 flush/settle。
@@ -44,7 +43,6 @@ impl World {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Drop for World {
     /// # 用途
     /// 遗忘显式 close 时复用同一关闭主体；Closed 无动作，不重复释放已清理值。

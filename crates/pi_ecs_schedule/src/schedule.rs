@@ -2,14 +2,15 @@
 //! 暂不引入行为图或迁移阶段归属；系统冲突图仍使用 pi_graph。
 #[path = "schedule_inner.rs"]
 mod schedule_inner;
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 /// 持有系统及其运行状态，不拥有第二套世界数据。
 pub struct Schedule {
     /// 以登记顺序运行的阶段；正常返回后才进入下一阶段，运行时不得修改。
     pub(crate) stages: Vec<crate::stage::Stage>,
     /// 可复用执行器；阶段引用此数组局部编号，不允许同时启动多个阶段。
     pub(crate) executors: Vec<crate::executor::Executor>,
-    // RC 运行门禁单源为 World::schedule_scope；不在 Schedule 再存一份 World 运行状态。
+    // 运行门禁单源为 World::schedule_scope；不在 Schedule 再存一份 World 运行状态。
 }
 /// 只允许追加调度配置，不交出已安装的 Schedule。
 pub struct ScheduleConfig<'a> {
@@ -55,7 +56,6 @@ impl StageConfig<'_> {
     }
     /// # 用途
     /// 安装阶段入口图；拒绝时连同错误归还原图。
-    #[cfg(feature = "rc")]
     pub fn set_entry_flow(
         &mut self,
         flow: crate::inter_frame::SystemFlow,
@@ -66,7 +66,6 @@ impl StageConfig<'_> {
 impl Schedule {
     /// # 用途
     /// 按 stage 与 id 在给定的所属 World 注销，配置视图不提供此操作。
-    #[cfg(feature = "rc")]
     pub fn unregister_system(
         &mut self,
         stage: crate::stage::StageId,
@@ -89,7 +88,6 @@ impl Schedule {
     /// 按 stages 显式指定的阶段序列运行，允许重复同一阶段；进根授权前校验全部阶段编号与执行器。
     /// 每次访问都运行阶段入口图及主体，复用原实例与长期参数；不推进应用模拟时间。
     /// 同 run 一样首个阶段错误停止，退出同一根授权，不重放前序阶段。
-    #[cfg(feature = "rc")]
     pub fn run_stages(
         &mut self,
         world: &mut pi_ecs_core::world::World,
@@ -98,7 +96,7 @@ impl Schedule {
         self.run_stages_inner(world, stages)
     }
     /// # 用途
-    /// 只读检查组装身份/索引：阶段/执行器归属、重复阶段身份与 RC 执行模式，并遍历阶段验证。
+    /// 只读检查组装身份/索引：阶段/执行器归属、重复阶段身份与 执行模式，并遍历阶段验证。
     /// 不访问 World，不 initialize/prepare、消费初值或构图；返回首个错误，不修改对象。
     /// 不保证参数组件/资源存在、别名合法或具有快照能力，这些由各自生命周期入口验证。
     pub fn validate_configuration(&self) -> Result<(), EcsError> {
@@ -112,10 +110,9 @@ impl Schedule {
         self.stage_mut_inner(id)
     }
     /// # 用途
-    /// RC 在所属 world 的 Idle/Stopped 静止点按阶段登记顺序注销全部系统；无活任务/参数。
+    /// 在所属 world 的 Idle/Stopped 静止点按阶段登记顺序注销全部系统；无活任务/参数。
     /// 正常诊断继续其他阶段并返回首个错误，已注销不重试；不关闭 World、不执行维护或调度。
     /// panic/内部故障停止 World，不承诺剩余注销已完成。
-    #[cfg(feature = "rc")]
     /// 清偿后保留阶段与历史系统槽，已关闭的入口图解除关联；允许再次运行或追加新系统。
     /// 未完成清偿的入口图留在原阶段，以保留原 World 的清偿责任。
     pub fn unregister(&mut self, world: &mut pi_ecs_core::world::World) -> Result<(), EcsError> {
@@ -140,8 +137,6 @@ impl Schedule {
     ) -> Result<(), crate::stage::InstallError<crate::stage::Stage>> {
         Self::add_stage_inner(self, stage)
     }
-    /// 在 world 上按登记顺序运行阶段；rc 为 &mut World，非 rc 为共享 &World。
-    /// 非 rc 的共享签名不授予任意写入；两种模式都不支持同一 World 重叠运行。
     /// 阶段前同步原型并刷新计划/冲突关系，串行与并行使用相同访问协议。
     /// 普通初始化/准备错误在无活参数后释放本入口根授权并回 Idle，保留之前成功结果，返回 Err。
     /// 不自动 flush 失败阶段、不重跑系统或进入后续阶段；已成功阶段的维护结果保留。

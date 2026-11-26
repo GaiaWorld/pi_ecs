@@ -1,5 +1,5 @@
 //! 权限配对芯；静态声明判冲突与展开权限判可并发性分开实现。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_run_authority_tests {
     use crate::{access::*, unsafe_world_cell::UnsafeWorldCell, world::World};
     fn leaf() -> AccessTree {
@@ -25,11 +25,11 @@ mod rc_run_authority_tests {
         let tree = AccessTree::Together(vec![leaf(), AccessTree::Exclusive(vec![leaf()])]);
         world
             .schedule_scope(|world| {
-                let identity = UnsafeWorldCell::from_ref(world).id();
+                let identity = UnsafeWorldCell::from_ref(world).world_binding();
                 let version = UnsafeWorldCell::from_ref(world).archetype_revision().0;
                 // SAFETY: 空声明无业务别名，根会话保活到全部描述释放。
                 let access = unsafe { RunAccess::from_executor(world, &tree, version) };
-                assert_eq!(access.world_cell().id(), identity);
+                assert_eq!(access.world_cell().world_binding(), identity);
                 assert!(access.fetch_access().is_err());
                 assert!(access.child(2).is_err());
                 let first = access.child(0).unwrap();
@@ -39,7 +39,7 @@ mod rc_run_authority_tests {
                 let exclusive = access.child(1).unwrap();
                 assert!(exclusive.child(0).is_err());
                 let selected = unsafe { exclusive.context_child(0) }.unwrap();
-                assert_eq!(selected.world_cell().id(), identity);
+                assert_eq!(selected.world_cell().world_binding(), identity);
                 assert!(selected.fetch_access().is_ok());
                 assert!(unsafe { access.context_child(2) }.is_err());
                 Ok(())
@@ -53,8 +53,7 @@ impl<'w> super::RunAccess<'w> {
     pub(super) fn refresh_query_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         self,
         _state: &mut crate::query::QueryState<Q, F>,
-    ) -> Result<Self, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         {
             self.validate_query_leaf(_state)?;
             let root = self.world.pointer.as_ptr();
@@ -63,7 +62,7 @@ impl<'w> super::RunAccess<'w> {
                 _state.refresh_cache(
                     &*std::ptr::addr_of!((*root).registry),
                     (&*std::ptr::addr_of!((*root).storage)).as_ref(),
-                    self.world.id(),
+                    self.world.world_binding(),
                 )?;
             }
             Ok(Self {
@@ -71,14 +70,11 @@ impl<'w> super::RunAccess<'w> {
                 ..self
             })
         }
-        #[cfg(not(feature = "rc"))]
-        Err(authority_tree_error())
     }
     pub(super) fn refresh_alter_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         self,
         _state: &mut crate::alter::QueryAlterState<Q, F>,
-    ) -> Result<Self, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         {
             self.validate_alter_leaf(_state)?;
             let root = self.world.pointer.as_ptr();
@@ -87,7 +83,7 @@ impl<'w> super::RunAccess<'w> {
                 _state.refresh_alter_cache(
                     &*std::ptr::addr_of!((*root).registry),
                     (&*std::ptr::addr_of!((*root).storage)).as_ref(),
-                    self.world.id(),
+                    self.world.world_binding(),
                     self.world.archetype_revision().0,
                 )?;
             }
@@ -96,12 +92,10 @@ impl<'w> super::RunAccess<'w> {
                 ..self
             })
         }
-        #[cfg(not(feature = "rc"))]
-        Err(authority_tree_error())
     }
 }
 use crate::access::{AccessDeclaration, ResolvedAccess, RunAccess};
-use crate::error::EcsError;
+use pi_ecs_types::error::EcsError;
 fn authority_tree_error() -> EcsError {
     pi_ecs_types::error::classified_error(
         pi_ecs_types::error::ErrorKind::InvalidState,
@@ -127,7 +121,7 @@ impl crate::access::NoticeAccessSource<'_> {
                 }
                 let (added, removed): (&[_], &[_]) = match &access.structure {
                     StructuralAccess::None => (&[], &[]),
-                    StructuralAccess::Spawn { components, .. } => (components, &[]),
+                    StructuralAccess::Insert { components, .. } => (components, &[]),
                     StructuralAccess::Alter { added, removed } => (added, removed),
                 };
                 (&access.observations, added, removed)
@@ -356,10 +350,7 @@ impl<'w> RunAccess<'w> {
         declaration: &'w crate::access::AccessTree,
         archetype_version: u64,
     ) -> RunAccess<'w> {
-        #[cfg(feature = "rc")]
         let world = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world);
-        #[cfg(not(feature = "rc"))]
-        let world = crate::unsafe_world_cell::UnsafeWorldCell::from_ref(world);
         RunAccess {
             world,
             declaration,
@@ -371,7 +362,7 @@ impl<'w> RunAccess<'w> {
 impl<'w> RunAccess<'w> {
     pub(crate) fn fetch_access_inner(
         _access: &RunAccess<'w>,
-    ) -> Result<crate::query_fetch::FetchAccess<'w>, crate::error::EcsError> {
+    ) -> Result<crate::query_fetch::FetchAccess<'w>, pi_ecs_types::error::EcsError> {
         let crate::access::AccessTree::Leaf(declaration) = _access.declaration else {
             return Err(authority_tree_error());
         };
@@ -380,6 +371,7 @@ impl<'w> RunAccess<'w> {
             declaration,
             window: None,
             write_tick: None,
+            table_scan_end: None,
         })
     }
 }
@@ -394,7 +386,7 @@ impl<'w> RunAccess<'w> {
     pub(super) fn child_inner(
         &self,
         _position: usize,
-    ) -> Result<RunAccess<'_>, crate::error::EcsError> {
+    ) -> Result<RunAccess<'_>, pi_ecs_types::error::EcsError> {
         let crate::access::AccessTree::Together(children) = self.declaration else {
             return Err(authority_tree_error());
         };
@@ -408,7 +400,7 @@ impl<'w> RunAccess<'w> {
     pub(super) fn context_child_inner(
         &self,
         _position: usize,
-    ) -> Result<RunAccess<'w>, crate::error::EcsError> {
+    ) -> Result<RunAccess<'w>, pi_ecs_types::error::EcsError> {
         let children = match self.declaration {
             crate::access::AccessTree::Together(children)
             | crate::access::AccessTree::Exclusive(children) => children,
@@ -423,7 +415,6 @@ impl<'w> RunAccess<'w> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl<'w> RunAccess<'w> {
     fn validate_query_leaf<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         &self,
@@ -431,7 +422,7 @@ impl<'w> RunAccess<'w> {
     ) -> Result<(), EcsError> {
         let declaration = self.fetch_access()?.declaration;
         let expected = state.declaration()?.to_access()?;
-        if state.bound_world != Some(self.world.id())
+        if state.bound_world != Some(self.world.world_binding())
             || state.tracking_unregistered
             || declaration.components != expected.components
             || declaration.tick_reads != expected.tick_reads
@@ -459,7 +450,7 @@ impl<'w> RunAccess<'w> {
         {
             return Err(authority_tree_error());
         }
-        // A frozen RC world always has at least the base table. Empty cache is valid only
+        // A frozen world always has at least the base table. Empty cache is valid only
         // when every frozen table was excluded, which does not grant any entity access.
         Ok(())
     }
@@ -530,17 +521,17 @@ impl<'w> RunAccess<'w> {
         })
     }
 
-    pub(super) fn bind_spawn_inner<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
+    pub(super) fn bind_insert_inner<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
         self,
-        state: &'w crate::spawn::SpawnState<B>,
+        state: &'w crate::insert::InsertState<B>,
         tick: crate::change_detection::ChangeTick,
-    ) -> Result<crate::spawn::Spawn<'w, B>, EcsError> {
+    ) -> Result<crate::insert::Insert<'w, B>, EcsError> {
         use crate::access::StructuralAccess;
         let declaration = self.fetch_access()?.declaration;
         let mut expected = state.ordered_components.clone();
         expected.sort_unstable();
         if !self.world.mutable
-            || self.world.id() != state.world_id
+            || self.world.world_binding() != state.world_binding
             || self.archetype_version != self.world.archetype_revision().0
             || declaration.reads_entities
             || !declaration.components.is_empty()
@@ -550,12 +541,12 @@ impl<'w> RunAccess<'w> {
             || !declaration.resources.is_empty()
             || !declaration.multi_resources.is_empty()
             || !declaration.observations.is_empty()
-            || !matches!(&declaration.structure, StructuralAccess::Spawn { components, partition }
+            || !matches!(&declaration.structure, StructuralAccess::Insert { components, partition }
                 if components == &expected && *partition == state.partition)
         {
             return Err(authority_tree_error());
         }
-        Ok(crate::spawn::Spawn {
+        Ok(crate::insert::Insert {
             state,
             access: self,
             tick,
@@ -570,8 +561,8 @@ impl<'w> RunAccess<'w> {
         let declaration = self.fetch_access()?.declaration;
         let expected = state.query.declaration()?.to_access()?;
         if !self.world.mutable
-            || state.query.bound_world != Some(self.world.id())
-            || state.alteration.cache.world_identity != self.world.id()
+            || state.query.bound_world != Some(self.world.world_binding())
+            || state.alteration.cache.world_binding != self.world.world_binding()
             || state.query.tracking_unregistered
             || declaration.components != expected.components
             || declaration.tick_reads != expected.tick_reads

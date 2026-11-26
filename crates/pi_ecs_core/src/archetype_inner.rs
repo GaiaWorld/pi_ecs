@@ -1,5 +1,5 @@
 //! 原型只读声明访问的配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
@@ -25,7 +25,7 @@ mod tests {
         assert_eq!(archetype.components()[0].component(), value);
         assert_eq!(
             archetype.components()[0].source(),
-            super::ComponentSource::Table(crate::table::ColumnId(0))
+            super::ComponentSource::Table(pi_ecs_storage::table::ColumnId(0))
         );
         world.close().unwrap();
     }

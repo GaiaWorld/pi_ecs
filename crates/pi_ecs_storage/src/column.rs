@@ -12,18 +12,14 @@ pub struct Column {
     /// 运行时 Layout 的擦除槽存储，不绑定组件 T；分配槽不等于活组件。
     /// 空槽按 MaybeUninit<C> 的擦除语义初始化，不能构造 C::default 或将空槽读为 C。
     /// RawArr 不承担业务值析构；移出后由 core 登记的释放策略消费，留下合法空槽，防止重复析构。
-    pub(crate) buffer: pi_arr::RawArr,
+    pub(crate) buffer: pi_arr::SegmentedRawArr,
     /// Added tick 列，与 buffer 行号对齐；未启用追踪时不分配。
     /// 启用后活行槽为 Some；插入/搬行时复制，settle 与值一起搬移。
-    pub(crate) added: Option<pi_arr::Arr<Option<ChangeTick>>>,
+    pub(crate) added: Option<pi_arr::SegmentedArr<Option<ChangeTick>>>,
     /// Changed tick 列，与 buffer 行号对齐；未启用追踪时不分配。
-    pub(crate) changed: Option<pi_arr::Arr<Option<ChangeTick>>>,
-    // rc 为单线程模式，允许普通新增的容量增长搬移旧值；受影响引用/迭代器须先结束，旧地址缓存失效。
-    // 非 rc 普通增删保持其他活值地址稳定；两种模式都不在增删中夹带填洞压缩。
-    // 空槽以 noop init 回调分配：RawArr 只提供分段地址和容量，不构造 C、不读取未写入字节；
-    // drop_element 为 None，本列不自动析构。insert 覆盖写入真实值，活行状态由 Table 维护，
-    // 移出值交 OwningPtr，最终由 core 登记的释放能力消费。任何空槽都不得按 C 读取或转换。
-    // 增长后旧地址失效；fetch 必须在借用结束后重绑地址，不缓存跨增长指针。
+    pub(crate) changed: Option<pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    // 分段增长不移动旧槽；维护整理与活值借用仍互斥。
+    // 空槽按擦除 MaybeUninit 语义处理，组件值只由 ECS 释放。
 }
 impl Column {
     /// component 为本 World 登记编号，layout 为已校验单值布局；只准备空槽存储，不持有析构/World 能力。
@@ -45,7 +41,7 @@ impl Column {
     }
     /// 为 row 准备无值槽，不初始化组件；所有普通容量错误在移动前返回。
     /// RawArr::alloc 的 Result 必须传播并保留原错误类型附件，不能丢弃后返回 Ok。
-    /// 部分空容量增长可保留，但不发布活值或设置追踪；失败后的缓冲地址可能已变，旧视图必须失效。
+    /// 部分空容量增长可保留，不发布活值或设置追踪，也不移动已分配槽。
     pub fn prepare(&mut self, row: usize) -> Result<(), EcsError> {
         Self::prepare_inner(self, row)
     }
@@ -100,7 +96,7 @@ impl Column {
     ) -> (*mut u8, Option<ChangeTick>, Option<ChangeTick>) {
         Self::remove_raw_with_ticks_inner(self, row)
     }
-    /// 独占同步点应用公共填洞计划再合并 pi_arr 桶，保留元数据，不重复析构。
+    /// 独占同步点应用公共填洞计划，保留元数据，不重复析构。
     /// # Safety
     /// plan 源行活、目标洞无值，全部列共用同一计划且无访问者；执行失败直接 panic。
     pub(crate) unsafe fn settle(&mut self, plan: &crate::settle::SettlePlan) {
@@ -115,11 +111,19 @@ pub struct ColumnView<'a> {
     /// 已登记组件身份；与值及 tick 数组同源。
     pub(crate) component: ComponentId,
     /// 内部可变擦除后端，只经 get 定位单槽；分配状态不代表业务活行。
-    pub(crate) values: &'a pi_arr::RawArr,
+    pub(crate) values: &'a pi_arr::SegmentedRawArr,
     /// 启用的 Added 数组，仅允许访问已初始化活行槽，不共享整个 tick 切片。
-    pub(crate) added: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
+    pub(crate) added: Option<&'a pi_arr::SegmentedArr<Option<ChangeTick>>>,
     /// 启用的 Changed 数组；写入只经后端单槽内部可变入口。
-    pub(crate) changed: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
+    pub(crate) changed: Option<&'a pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    // A scan caches only addresses, never a slice of component values.
+    pub(crate) scan: Option<ColumnScan>,
+}
+
+pub(crate) struct ColumnScan {
+    pub(crate) end: usize,
+    pub(crate) stride: usize,
+    pub(crate) segment: std::cell::Cell<Option<pi_arr::RawArrSegment>>,
 }
 impl Column {
     /// # 用途
@@ -133,6 +137,17 @@ impl Column {
     }
 }
 impl<'a> ColumnView<'a> {
+    /// Reuse slot addresses during a sequential scan of the frozen published prefix.
+    /// Slot liveness and all read/write requirements are still checked or proven by the caller.
+    pub fn scan_prefix(mut self, end: usize) -> Self {
+        self.scan = Some(ColumnScan {
+            end,
+            stride: self.values.stride(),
+            segment: std::cell::Cell::new(None),
+        });
+        self
+    }
+
     /// # 用途
     /// row 为已校验活行，返回只借该值的擦除引用；不按容量推断存活、不标记变化。
     /// # Safety
@@ -151,15 +166,13 @@ impl<'a> ColumnView<'a> {
 }
 
 /// # 用途
-/// RC 固定容器的受限独占维护能力；无 Deref/DerefMut、解包、Clone 或整体替换入口。
+/// 固定容器的受限独占维护能力；无 Deref/DerefMut、解包、Clone 或整体替换入口。
 /// 只在全部运行视图/结果结束后构造；缓存地址由原 UnsafeCell 导出，不能从临时维护引用派生。
-#[cfg(feature = "rc")]
 pub struct ColumnMaintenance<'a> {
     /// 唯一固定槽借用，槽自身不可替换；方法内部才临时访问容器内容，不向调用方交出对象引用。
-    pub(crate) slot: &'a std::cell::UnsafeCell<Column>,
+    pub(crate) slot: &'a crate::fixed_slot::FixedSlot<Column>,
 }
 
-#[cfg(feature = "rc")]
 impl ColumnMaintenance<'_> {
     /// # 用途
     /// 在受限维护期转发 Column::get，原参数、责任与失败语义不变；不交出容器引用。

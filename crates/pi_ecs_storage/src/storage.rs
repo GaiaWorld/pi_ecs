@@ -1,7 +1,4 @@
-//! 每个 World 一套全局组件存储；游戏与渲染使用独立 World。
-//! Table、列、稀疏后端和原型成员不再按分区复制；分区只用于实体分配与当前位置过滤。
-//! 非 rc 普通添加/删除不搬移其他存活值地址；rc 为单线程模式，容量增长允许搬移旧值。
-//! rc 增长前结束受影响存储的引用/迭代器/地址使用，增长后重绑地址缓存；单线程不豁免别名约束。
+//! Table、原型成员与稀疏值的固定目录；结构操作使用独占维护借用。
 //! 两种模式均不在普通增删中夹带填洞压缩。
 //! 显式迁移、settle/压缩/恢复等搬移操作必须受相应排他授权约束；地址稳定不延长已删除值寿命。
 #[path = "storage_inner.rs"]
@@ -47,28 +44,23 @@ pub struct TableArchetypes {
     /// 按 variant 直接索引；基础原型创建后可追加变体，不回填空洞。
     pub(crate) variants: Vec<crate::archetype::ArchetypeStorage>,
 }
-/// 当前 RC 冻结后固定容器位置；长期查询缓存仅指向容器，不指向可增长缓冲。
-/// RC 列/稀疏容器由私有 Rc<UnsafeCell<_>> 分配体拥有；Box 目录仅保存句柄，移动句柄不搬动容器。
-/// 禁止 Rc::get_mut/make_mut/try_unwrap 与整对象替换；结构操作只经 UnsafeCell 临时借用内部对象。
-/// 缓存从 Rc::as_ptr 指向的 UnsafeCell::get 导出，不从临时 &mut 容器派生。
+/// 当前 冻结后固定容器位置；长期查询缓存仅指向容器，不指向可增长缓冲。
+/// Box 目录持有私有固定槽；移动目录句柄不会搬动列或稀疏容器。
+/// 结构操作只临时访问固定槽内容；缓存从固定槽导出，不从临时 &mut 派生。
 /// 当前不引入恢复或存储替换能力。
 pub struct WorldStorage {
     /// 按 table 编号寻址的全局物理表。
     pub(crate) tables: Box<[Table]>,
     /// 普通组件的全局稀疏后端；不再有分区后备或显式共享之分。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) sparse: Box<[Option<SparseSetStorage>]>,
-    /// RC 私有稳定拥有句柄；不公开 Rc 克隆/解包，不从临时可变引用导出缓存。
-    #[cfg(feature = "rc")]
-    pub(crate) sparse: Box<[Option<std::rc::Rc<std::cell::UnsafeCell<SparseSetStorage>>>]>,
+    /// 私有稳定拥有句柄；不公开 固定句柄 克隆/解包，不从临时可变引用导出缓存。
+    pub(crate) sparse: Box<[Option<std::sync::Arc<crate::fixed_slot::FixedSlot<SparseSetStorage>>>]>,
     /// 按 Table 编号寻址的全局变体成员；每个条目内按 variant 直接索引。
     pub(crate) archetypes: Box<[TableArchetypes]>,
 }
 impl WorldStorage {
     /// # 用途
-    /// RC 结构入口为 component/entity 联合准备值、已启用 tick 和 owner，沿 SparseSetStorage::prepare_tracked。
+    /// 结构入口为 component/entity 联合准备值、已启用 tick 和 owner，沿 SparseSetStorage::prepare_tracked。
     /// 未登记返回错误；不发布值，不改变旧活值，调用者仍拥有输入。
-    #[cfg(feature = "rc")]
     pub fn prepare_sparse_tracked(
         &mut self,
         component: ComponentId,
@@ -78,7 +70,6 @@ impl WorldStorage {
     }
     /// # 用途
     /// 撤销本次独占维护中该组件最新、仍未写入的空稀疏预留；保留已分配容量。
-    #[cfg(feature = "rc")]
     pub fn discard_sparse_reservation(
         &mut self,
         component: ComponentId,
@@ -88,7 +79,6 @@ impl WorldStorage {
     }
     /// # 用途
     /// 移出前复制同源活槽 tick；缺组件/实体 None，启用项必须有初始化时间，不取得业务值权限。
-    #[cfg(feature = "rc")]
     pub fn sparse_ticks(
         &self,
         component: ComponentId,
@@ -99,7 +89,6 @@ impl WorldStorage {
     /// # 用途
     /// 结构入口安装已准备空槽，沿 SparseSetStorage::insert_tracked 的值→tick→owner 协议。
     /// 新增传结构 tick，共有值传移出前快照；调用方先结束所有冲突视图并保持源分配存活。
-    #[cfg(feature = "rc")]
     pub fn insert_sparse_tracked(
         &mut self,
         component: ComponentId,
@@ -111,10 +100,9 @@ impl WorldStorage {
     }
     /// # 用途
     /// targets 无重复且编号同源；未列组件保持原状，tick 为 core 本轮已取得的维护时间。
-    /// RC 独占维护且无活视图/结果；首次或重启分支初始化全部现存 Live 值，已启用不重置。
+    /// 独占维护且无活视图/结果；首次或重启分支初始化全部现存 Live 值，已启用不重置。
     /// 关闭分支撤销 tick 数组（仅元数据），重启重新初始化；不改业务值、不补通知。
     /// 先校验并准备全部列/稀疏数组，普通 Err 不改变开关或旧 tick；提交无分配，panic 由 core 标停。
-    #[cfg(feature = "rc")]
     pub fn apply_tracking(
         &mut self,
         targets: &[TrackingTarget],
@@ -123,13 +111,12 @@ impl WorldStorage {
         self.apply_tracking_inner(targets, tick)
     }
     /// # 用途
-    /// RC 独占静止点，core 已撤销准备且确认无引用/视图/批次；先准备公共动作表和返回空间。
+    /// 独占静止点，core 已撤销准备且确认无引用/视图/批次；先准备公共动作表和返回空间。
     /// 按 Table/variant 顺序，尾 Live 行填前洞，各列及 tick 同移；同步成员 table_row，再紧缩成员。
     /// 移动只转移活值不析构；合并缓冲，提交认领/发布长度并清待整理项；稀疏不参与。
     /// 返回每个位置发生改变实体的最终记录（去重，含 Table 行和成员行），core 在任何业务访问前全部应用。
     /// core 应用记录不分配，不改变当前分区；未完成交接或任意搬移后 panic 必须标停，不重试旧动作。
     /// 普通 Err 仅发生在首次搬移前，物理和逻辑均保持不变；幂等调用允许只合并缓冲，返回空记录。
-    #[cfg(feature = "rc")]
     pub fn settle(&mut self) -> Result<Vec<SettledLocation>, pi_ecs_types::error::EcsError> {
         self.settle_inner()
     }
@@ -183,19 +170,9 @@ impl WorldStorage {
     pub fn table(&self, table: pi_ecs_types::entity::TableId) -> Option<&Table> {
         self.tables.get(usize::from(table))
     }
-    /// 按 Table 编号取得可变物理表；越界返回 None。
-    #[cfg(not(feature = "rc"))]
-    pub fn table_mut(&mut self, table: pi_ecs_types::entity::TableId) -> Option<&mut Table> {
-        self.tables.get_mut(usize::from(table))
-    }
     /// 按组件编号取得只读稀疏后端；未登记或编号越界返回 None。
     pub fn sparse(&self, component: ComponentId) -> Option<&SparseSetStorage> {
         Self::sparse_inner(self, component)
-    }
-    /// 按组件编号取得可变稀疏后端；未登记或编号越界返回 None。
-    #[cfg(not(feature = "rc"))]
-    pub fn sparse_mut(&mut self, component: ComponentId) -> Option<&mut SparseSetStorage> {
-        Self::sparse_mut_inner(self, component)
     }
     /// 在目标原型尾部追加成员并返回成员行号；调用前该行组件值已写入。
     /// 成员行严格小于 2^20，与 EntityLocation 编码一致；尾后界可等于 2^20，此时拒绝继续追加。
@@ -224,7 +201,6 @@ impl WorldStorage {
     }
 }
 
-#[cfg(feature = "rc")]
 impl WorldStorage {
     /// # 用途
     /// 维护 table 的行和列；返回受限借用而非可替换 Table 的 &mut，不提供 DerefMut/解包。
@@ -237,13 +213,11 @@ impl WorldStorage {
     }
 }
 /// # 用途
-/// RC 固定 Table 的独占维护能力；只提供行/列操作，不提供替换 Table 或其列数组的能力。
-#[cfg(feature = "rc")]
+/// 固定 Table 的独占维护能力；只提供行/列操作，不提供替换 Table 或其列数组的能力。
 pub struct TableMaintenance<'a> {
     /// 固定 Table 私有借用；不能穿过公开签名逃逸，调用结束归还原 WorldStorage。
     pub(crate) table: &'a mut Table,
 }
-#[cfg(feature = "rc")]
 impl TableMaintenance<'_> {
     /// # 用途
     /// 认领空行并准备各列，失败沿 Table::claim_row，不返回业务组件引用。
@@ -274,11 +248,10 @@ impl TableMaintenance<'_> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl WorldStorage {
     /// # 用途
     /// 仅关闭时扫描真实非 null dense owner，核验双向映射并撤销一份责任；prepare 空槽跳过。
-    /// 返回组件编号及唯一拥有值地址；取尽 None，损坏 panic，不分配、不析构、不缩容或替换固定 Rc。
+    /// 返回组件编号及唯一拥有值地址；取尽 None，损坏 panic，不分配、不析构、不缩容或替换固定分配。
     /// # Safety
     /// World 已 Closing/Stopped，全部借用/视图结束且局部移出责任已收束，之后不恢复普通存储操作。
     /// 调用者逐份接管返回值（ZST 不按地址去重），不得覆盖/增长来源；源 storage 分配保活至 WholeState 释放完成。

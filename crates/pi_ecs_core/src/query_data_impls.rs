@@ -1,9 +1,7 @@
-//! 内置 QueryData 适配：RC 通过受限 fetch 访问活槽。
+//! 内置 QueryData 适配：通过受限 fetch 访问活槽。
 use crate::{
     archetype::Archetype,
     component::{Component, ComponentRead, ComponentWrite, PlainAccess},
-    entity::{Entity, EntityLocation},
-    error::EcsError,
     query::{
         private::{DataSealed, Sealed},
         QueryData, QueryDataDeclaration, ReadOnlyQueryData,
@@ -11,6 +9,10 @@ use crate::{
     query_data::*,
     query_fetch::*,
     world::World,
+};
+use pi_ecs_types::{
+    entity::{Entity, EntityLocation},
+    error::EcsError,
 };
 use std::marker::PhantomData;
 #[path = "query_data_impls_inner.rs"]

@@ -1,5 +1,5 @@
 //! 参数集借用配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -7,9 +7,10 @@ mod tests {
         system_param::{ParamRegistration, SystemParam},
     };
     use pi_ecs_core::{
-        access::*, change_detection::ChangeWindow, error::EcsError, resource::ResourceId,
+        access::*, change_detection::ChangeWindow, resource::ResourceId,
         unsafe_world_cell::UnsafeWorldCell, world::World,
     };
+    use pi_ecs_types::error::EcsError;
 
     struct Counter;
     struct State {

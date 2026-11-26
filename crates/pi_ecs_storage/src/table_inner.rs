@@ -1,5 +1,5 @@
 //! Table 布局配对芯；只构造空物理布局与 Table。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod capacity_tests {
     use crate::table::{Table, TableLayout};
     use pi_ecs_types::entity::ArchetypeId;
@@ -55,14 +55,12 @@ mod capacity_tests {
         table.claimed_rows = u32::MAX;
         assert!(table.claim_row().is_err());
         assert_eq!(table.claimed_rows, u32::MAX);
-        assert_eq!(table.rows.contiguous_len(), 0);
+        assert!(table.rows.get(0).is_none());
     }
 }
 
 use crate::table::{PendingTableRemovals, Table, TableLayout};
 use pi_ecs_types::{component::ComponentId, entity::ArchetypeId, error::EcsError};
-#[cfg(not(feature = "rc"))]
-use std::sync::atomic::AtomicU32;
 impl Table {
     pub(super) fn new_inner(
         layout: &TableLayout,
@@ -82,30 +80,16 @@ impl Table {
                 ));
             }
         }
-        #[cfg(feature = "rc")]
         let pending_removals = PendingTableRemovals { rows: Vec::new() };
-        #[cfg(not(feature = "rc"))]
-        let pending_removals = PendingTableRemovals {
-            rows: Default::default(),
-        };
         Ok(Table {
             id: layout.id,
-            rows: pi_arr::Arr::new(),
-            #[cfg(feature = "rc")]
+            rows: pi_arr::SegmentedArr::new(),
             claimed_rows: 0,
-            #[cfg(not(feature = "rc"))]
-            claimed_rows: AtomicU32::new(0),
-            #[cfg(feature = "rc")]
             published_rows: 0,
-            #[cfg(not(feature = "rc"))]
-            published_rows: AtomicU32::new(0),
-            #[cfg(not(feature = "rc"))]
-            columns,
-            #[cfg(feature = "rc")]
             columns: columns
                 .into_vec()
                 .into_iter()
-                .map(|value| std::rc::Rc::new(std::cell::UnsafeCell::new(value)))
+                .map(|value| std::sync::Arc::new(crate::fixed_slot::FixedSlot::new(value)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             pending_removals,
@@ -143,7 +127,6 @@ impl TableLayout {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Table {
     /// Returns a raw, untyped destination in a claimed, unpublished row.
     /// The address is invalidated by table maintenance. It must only be written
@@ -180,14 +163,7 @@ impl Table {
         Ok(crate::table::TableRow::new(row))
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Table {
-    pub(super) fn claim_row_inner(_table: &mut Table) -> Result<crate::table::TableRow, EcsError> {
-        todo!("编号：T126，尚未实现， 非 rc 行认领")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Table {
     pub(super) fn publish_row_inner(
         table: &mut Table,
@@ -218,18 +194,7 @@ impl Table {
         Ok(())
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Table {
-    pub(super) fn publish_row_inner(
-        _table: &mut Table,
-        _row: crate::table::TableRow,
-        _entity: pi_ecs_types::entity::Entity,
-    ) -> Result<(), EcsError> {
-        todo!("编号：T127，尚未实现， 非 rc 行发布")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Table {
     pub(super) fn retire_row_inner(table: &mut Table, row: crate::table::TableRow) {
         let index = row.index() as usize;
@@ -239,14 +204,7 @@ impl Table {
         table.pending_removals.rows.push(row);
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Table {
-    pub(super) fn retire_row_inner(_table: &mut Table, _row: crate::table::TableRow) {
-        todo!("编号：T128，尚未实现， 非 rc 行退休")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Table {
     pub(super) fn column_maintenance_inner(
         &mut self,
@@ -260,14 +218,13 @@ impl Table {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Table {
     pub(super) fn column_address_inner(
         &self,
         column: crate::table::ColumnId,
     ) -> Option<std::ptr::NonNull<crate::column::Column>> {
         let slot = self.columns.get(column.0 as usize)?;
-        // SAFETY: Rc 保活固定分配体，UnsafeCell 根指针不经临时可变引用派生。
-        Some(unsafe { std::ptr::NonNull::new_unchecked((*std::rc::Rc::as_ptr(slot)).get()) })
+        // SAFETY: 固定句柄 保活固定分配体，UnsafeCell 根指针不经临时可变引用派生。
+        Some(unsafe { std::ptr::NonNull::new_unchecked((*std::sync::Arc::as_ptr(slot)).get()) })
     }
 }

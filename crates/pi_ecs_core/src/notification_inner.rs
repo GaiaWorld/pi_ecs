@@ -1,5 +1,55 @@
-//! 每流内部可变通知芯；RC 旧值责任由调用方在静止点统一释放。
-#[cfg(all(test, feature = "rc"))]
+//! 按流直接发布通知；旧值由调用方在静止点统一释放。
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn notifications_allow_same_stream_readers_and_publish_to_other_streams() {
+    use pi_ecs_types::{change_detection::ChangeTick, entity::Entity};
+    let mut notices = Notifications {
+        subscriptions: pi_slotmap::SlotMap::with_key(),
+        components: Vec::new(),
+        layouts: vec![Some(std::alloc::Layout::new::<u32>())],
+        type_ids: vec![Some(std::any::TypeId::of::<u32>())],
+    };
+    let id = ComponentId(0);
+    let mut first = notices.subscribe(id, NoticeKind::Changed).unwrap();
+    let mut second = notices.subscribe(id, NoticeKind::Changed).unwrap();
+    let mut added = notices.subscribe(id, NoticeKind::Added).unwrap();
+    let tick = ChangeTick::new(std::num::NonZeroU32::MIN);
+    notices.append_change(id, NoticeKind::Changed, Entity::default(), tick);
+
+    std::thread::scope(|scope| {
+        let mut batch = notices.read(&mut first).unwrap();
+        let notices = &notices;
+        scope
+            .spawn(move || {
+                assert_eq!(
+                    notices
+                        .read(&mut second)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .sequence
+                        .0,
+                    0
+                );
+                assert!(notices.components[0]
+                    .changed
+                    .as_ref()
+                    .unwrap()
+                    .try_borrow_mut()
+                    .is_err());
+                notices.append_change(id, NoticeKind::Added, Entity::default(), tick);
+            })
+            .join()
+            .unwrap();
+        assert_eq!(batch.next().unwrap().sequence.0, 0);
+        assert_eq!(
+            notices.read(&mut added).unwrap().next().unwrap().sequence.0,
+            0
+        );
+    });
+}
+#[cfg(test)]
 mod removed_lifecycle_batch {
     use super::*;
     use std::{alloc::Layout, any::TypeId, mem::ManuallyDrop, ptr::NonNull};
@@ -17,10 +67,9 @@ mod removed_lifecycle_batch {
             // 空世界的全部合法字段逐一清理，避免尚未实现的 World::drop。
             clear!(
                 tracking,
-                identity,
+                binding,
                 entities,
                 commands,
-                epoch,
                 simulation_tick,
                 resources,
                 query_defaults,
@@ -68,7 +117,7 @@ mod removed_lifecycle_batch {
         let mut source = ManuallyDrop::new(Counted(83, count.clone()));
         assert!(notices
             .append_removed(id, Default::default(), tick(), unsafe {
-                crate::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
             })
             .is_ok());
         assert!(notices.read(&mut reader).is_err());
@@ -93,7 +142,7 @@ mod removed_lifecycle_batch {
                 crate::destruction::release_value(
                     &context,
                     world.0.registry.component(component).unwrap(),
-                    crate::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
                 )
             };
         }
@@ -163,7 +212,6 @@ mod removed_lifecycle_batch {
         let mut world = EmptyWorld::new();
         let id = world
             .0
-            .registry
             .register_component::<EntityList<String>>(StoragePolicy::SparseOnly)
             .unwrap();
         let info = world.0.registry.component(id).unwrap();
@@ -180,18 +228,17 @@ mod removed_lifecycle_batch {
             .entities
             .borrow_mut()
             .allocate(
-                crate::entity::AllocationDomain(0),
-                crate::entity::EntityLocation::from_parts(
+                pi_ecs_types::entity::AllocationDomain(0),
+                pi_ecs_types::entity::EntityLocation::from_parts(
                     0,
                     0,
                     0,
-                    crate::entity::TableId(0),
-                    crate::entity::VariantId(0),
+                    pi_ecs_types::entity::TableId(0),
+                    pi_ecs_types::entity::VariantId(0),
                 ),
             )
             .unwrap();
         let owner = crate::owned_entity::OwnedEntity {
-            world_identity: world.0.identity,
             entity,
             entities: &world.0.entities,
             pending_destruction: &world.0.pending_destruction,
@@ -223,7 +270,7 @@ mod removed_lifecycle_batch {
         .unwrap();
         assert!(notices
             .append_removed(id, entity, tick(), unsafe {
-                crate::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
             })
             .is_ok());
         assert!(notices
@@ -253,13 +300,13 @@ mod removed_lifecycle_batch {
                         mode: crate::destruction::ReleaseMode::Normal,
                     },
                     world.0.registry.component(id).unwrap(),
-                    crate::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
                 )
             };
         }
         assert_eq!(world.0.entities.borrow().counts(entity), Some((0, 0)));
         assert_eq!(world.0.pending_destruction.pending.len(), 1);
-        assert_eq!(world.0.entity_nodes.links.borrow().slots.len(), 0);
+        assert_eq!(world.0.entity_nodes.get::<EntityList<String>>().links.borrow().slots.len(), 0);
         assert!(unsafe { notices.reclaim_removed_raw() }.is_empty());
         let stale = NoticeSubscription { id: first.id };
         notices.unsubscribe(first).unwrap();
@@ -311,7 +358,7 @@ mod removed_lifecycle_batch {
             });
             assert!(notices
                 .append_removed(id, Default::default(), tick(), unsafe {
-                    crate::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
                 })
                 .is_ok());
         }
@@ -325,7 +372,7 @@ mod removed_lifecycle_batch {
             crate::destruction::release_value(
                 &context,
                 info,
-                crate::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
+                pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::new(pointer).unwrap()),
             )
         };
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -354,7 +401,7 @@ mod removed_lifecycle_batch {
         }
     }
     fn tick() -> crate::change_detection::ChangeTick {
-        crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(2).unwrap())
+        crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(2).unwrap())
     }
     #[test]
     fn removed_lifecycle_batch_slow_reader_and_unsubscribe_retain_all_sources() {
@@ -369,7 +416,7 @@ mod removed_lifecycle_batch {
             let mut source = ManuallyDrop::new(n);
             assert!(notices
                 .append_removed(ComponentId(0), Default::default(), tick(), unsafe {
-                    crate::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
                 })
                 .is_ok());
         }
@@ -400,7 +447,7 @@ mod removed_lifecycle_batch {
         let notices = notifications();
         let mut value = ManuallyDrop::new(73u64);
         let address = NonNull::from(&mut *value).cast();
-        let pointer = unsafe { crate::ptr::OwningPtr::from_raw(address) };
+        let pointer = unsafe { pi_ecs_storage::ptr::OwningPtr::from_raw(address) };
         let returned = notices
             .append_removed(ComponentId(0), Default::default(), tick(), pointer)
             .err()
@@ -416,16 +463,14 @@ use crate::notification::{
     NoticeStreamRange, NoticeSubscription, RemovedBatch, RemovedNotice, RemovedNoticeStream,
     SubscriptionState,
 };
-use crate::{component::ComponentId, error::EcsError, notification::Notifications};
-#[cfg(feature = "rc")]
+use crate::{component::ComponentId, notification::Notifications};
+use pi_ecs_types::error::EcsError;
 use std::collections::VecDeque;
 
-#[cfg(feature = "rc")]
 fn error(kind: pi_ecs_types::error::ErrorKind, message: &str) -> EcsError {
     pi_ecs_types::error::classified_error(kind, message)
 }
 
-#[cfg(feature = "rc")]
 fn empty_stream() -> NoticeStream {
     NoticeStream {
         headers: VecDeque::new(),
@@ -436,7 +481,6 @@ fn empty_stream() -> NoticeStream {
     }
 }
 
-#[cfg(feature = "rc")]
 fn empty_component_streams() -> ComponentNoticeStreams {
     ComponentNoticeStreams {
         added: None,
@@ -445,7 +489,6 @@ fn empty_component_streams() -> ComponentNoticeStreams {
     }
 }
 
-#[cfg(feature = "rc")]
 fn has_subscribers(
     notifications: &Notifications,
     component: ComponentId,
@@ -457,10 +500,9 @@ fn has_subscribers(
         .any(|state| state.stream == (component, kind))
 }
 
-#[cfg(feature = "rc")]
 fn append_header_inner(
     stream: &mut NoticeStream,
-    entity: crate::entity::Entity,
+    entity: pi_ecs_types::entity::Entity,
     tick: crate::change_detection::ChangeTick,
 ) -> NoticeSequence {
     let sequence = stream.range.end;
@@ -477,13 +519,12 @@ fn append_header_inner(
     sequence
 }
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn append_change_inner(
         notifications: &Notifications,
         component: ComponentId,
         kind: NoticeKind,
-        entity: crate::entity::Entity,
+        entity: pi_ecs_types::entity::Entity,
         tick: crate::change_detection::ChangeTick,
     ) {
         if !has_subscribers(notifications, component, kind) {
@@ -502,88 +543,29 @@ impl Notifications {
         };
         let mut stream = stream
             .try_borrow_mut()
-            .expect("同流通知借用冲突，运行边界必须停止");
+            .unwrap_or_else(|_| std::panic::panic_any(super::NoticeWriteConflict));
+        if stream.range.end.0 == u64::MAX {
+            drop(stream);
+            panic!("通知序号耗尽");
+        }
         append_header_inner(&mut stream, entity, tick);
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn append_change_inner(
-        _notifications: &Notifications,
-        _component: ComponentId,
-        _kind: NoticeKind,
-        _entity: crate::entity::Entity,
-        _tick: crate::change_detection::ChangeTick,
-    ) {
-        todo!("编号：T39，尚未实现， 每流内部可变通知协议：append_change_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
-impl RemovedNoticeStream {
-    pub(crate) fn append_removed_rc_inner<'a>(
-        stream: &mut RemovedNoticeStream,
-        entity: crate::entity::Entity,
-        tick: crate::change_detection::ChangeTick,
-        value: crate::ptr::OwningPtr<'a>,
-    ) -> NoticeSequence {
-        let sequence = stream.notices.range.end;
-        let next = sequence
-            .0
-            .checked_add(1)
-            .expect("通知序号耗尽，World 必须停止");
-        // 头分配必须在值接管前完成；失败时来源责任仍由调用者持有。
-        stream.notices.headers.reserve(1);
-        // SAFETY: 订阅创建时已用组件 Layout 初始化值队列，value 类型由组件登记保证。
-        // RawVecDeque::push_back 的 reserve/容量检查均在复制前；提交 len 后无可展开操作。
-        // 成功接管后头已有容量，以下仅无分配发布头和 end，不能再 panic。
-        unsafe { stream.values.push_back(value) };
-        stream.notices.headers.push_back(NoticeHeader {
-            entity,
-            tick,
-            sequence,
-        });
-        stream.notices.range.end = NoticeSequence(next);
-        sequence
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl RemovedNoticeStream {
-    pub(crate) fn append_removed_rc_inner<'a>(
-        _stream: &mut crate::notification::RemovedNoticeStream,
-        _entity: crate::entity::Entity,
-        _tick: crate::change_detection::ChangeTick,
-        _value: crate::ptr::OwningPtr<'a>,
-    ) -> NoticeSequence {
-        todo!("编号：T40，尚未实现， 非 rc Removed 通知追加尚未实现")
-    }
-}
-
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn has_removed_inner(notifications: &Notifications, component: ComponentId) -> bool {
         has_subscribers(notifications, component, NoticeKind::Removed)
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn has_removed_inner(
-        _notifications: &Notifications,
-        _component: ComponentId,
-    ) -> bool {
-        todo!("编号：T41，尚未实现， 非 rc Removed 订阅判断尚未实现")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn append_removed_component_inner<'a>(
         notifications: &Notifications,
         component: ComponentId,
-        entity: crate::entity::Entity,
+        entity: pi_ecs_types::entity::Entity,
         tick: crate::change_detection::ChangeTick,
-        value: crate::ptr::OwningPtr<'a>,
-    ) -> Result<NoticeSequence, crate::ptr::OwningPtr<'a>> {
+        value: pi_ecs_storage::ptr::OwningPtr<'a>,
+    ) -> Result<NoticeSequence, pi_ecs_storage::ptr::OwningPtr<'a>> {
         if !has_subscribers(notifications, component, NoticeKind::Removed) {
             return Err(value);
         }
@@ -593,24 +575,17 @@ impl Notifications {
             .expect("Removed 订阅必须有流");
         let mut stream = stream
             .try_borrow_mut()
-            .expect("同流通知借用冲突，运行边界必须停止");
-        Ok(stream.append(entity, tick, value))
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn append_removed_component_inner<'a>(
-        _notifications: &Notifications,
-        _component: ComponentId,
-        _entity: crate::entity::Entity,
-        _tick: crate::change_detection::ChangeTick,
-        _value: crate::ptr::OwningPtr<'a>,
-    ) -> Result<NoticeSequence, crate::ptr::OwningPtr<'a>> {
-        todo!("编号：T42，尚未实现， 每流内部可变通知协议：append_removed_component_inner")
+            .unwrap_or_else(|_| std::panic::panic_any(super::NoticeWriteConflict));
+        // Exhaustion leaves the stream untouched and must not poison its lock.
+        if stream.end().0 == u64::MAX {
+            drop(stream);
+            panic!("通知序号耗尽");
+        }
+        // SAFETY: 来源值与该流的组件布局匹配，且不来自通知缓冲。
+        Ok(unsafe { stream.append(entity, tick, value) })
     }
 }
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn subscribe_inner(
         notifications: &mut Notifications,
@@ -646,7 +621,7 @@ impl Notifications {
             NoticeKind::Added => {
                 streams
                     .added
-                    .get_or_insert_with(|| std::cell::RefCell::new(empty_stream()))
+                    .get_or_insert_with(|| super::NoticeLock::new(empty_stream()))
                     .get_mut()
                     .range
                     .end
@@ -655,7 +630,7 @@ impl Notifications {
             NoticeKind::Changed => {
                 streams
                     .changed
-                    .get_or_insert_with(|| std::cell::RefCell::new(empty_stream()))
+                    .get_or_insert_with(|| super::NoticeLock::new(empty_stream()))
                     .get_mut()
                     .range
                     .end
@@ -665,40 +640,24 @@ impl Notifications {
                 streams
                     .removed
                     .get_or_insert_with(|| {
-                        std::cell::RefCell::new(RemovedNoticeStream {
-                            notices: empty_stream(),
-                            // SAFETY: layout 来自真实组件登记，唯一值责任由 World 清偿。
-                            values: unsafe {
-                                pi_ecs_storage::raw_vec_deque::RawVecDeque::new(layout)
-                            },
+                        // SAFETY: layout 来自组件登记，旧值由 World 清偿。
+                        super::NoticeLock::new(unsafe {
+                            RemovedNoticeStream::new(layout, NoticeSequence(0))
                         })
                     })
                     .get_mut()
-                    .notices
-                    .range
-                    .end
+                    .end()
                     .0
             }
         };
         let id = notifications.subscriptions.insert(SubscriptionState {
             stream: (component, kind),
-            next: std::cell::Cell::new(end),
+            next: super::NoticeCursor::new(end),
         });
         Ok(NoticeSubscription { id })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn subscribe_inner(
-        _notifications: &mut Notifications,
-        _component: ComponentId,
-        _kind: NoticeKind,
-    ) -> Result<NoticeSubscription, EcsError> {
-        todo!("编号：T43，尚未实现， 每流内部可变通知协议：subscribe_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn read_inner<'a>(
         notifications: &'a Notifications,
@@ -739,17 +698,7 @@ impl Notifications {
         })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn read_inner<'a>(
-        _notifications: &'a Notifications,
-        _reader: &'a mut NoticeSubscription,
-    ) -> Result<NoticeBatch<'a>, EcsError> {
-        todo!("编号：T44，尚未实现， 每流内部可变通知协议：read_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn unsubscribe_inner(
         notifications: &mut Notifications,
@@ -767,17 +716,7 @@ impl Notifications {
             })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn unsubscribe_inner(
-        _notifications: &mut Notifications,
-        _reader: NoticeSubscription,
-    ) -> Result<(), EcsError> {
-        todo!("编号：T45，尚未实现， 非 rc 通知注销尚未实现")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl NoticeBatch<'_> {
     pub(crate) fn next_inner(batch: &mut NoticeBatch<'_>) -> Option<NoticeHeader> {
         let next = batch.state.next.get();
@@ -797,14 +736,7 @@ impl NoticeBatch<'_> {
         Some(header)
     }
 }
-#[cfg(not(feature = "rc"))]
-impl NoticeBatch<'_> {
-    pub(crate) fn next_inner(_batch: &mut NoticeBatch<'_>) -> Option<NoticeHeader> {
-        todo!("编号：T46，尚未实现， 每流内部可变通知协议：next_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn read_removed_inner<'a, T: crate::component::Component>(
         notifications: &'a Notifications,
@@ -838,7 +770,7 @@ impl Notifications {
                     "通知流借用冲突",
                 )
             })?;
-        let end = stream.notices.range.end;
+        let end = stream.end();
         Ok(RemovedBatch {
             notifications,
             reader,
@@ -850,18 +782,7 @@ impl Notifications {
         })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn read_removed_inner<'a, T: crate::component::Component>(
-        _notifications: &'a Notifications,
-        _world: &'a crate::world::World,
-        _reader: &'a mut NoticeSubscription,
-    ) -> Result<RemovedBatch<'a, T>, EcsError> {
-        todo!("编号：T47，尚未实现， 每流内部可变通知协议：read_removed_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl<T: crate::component::Component> RemovedBatch<'_, T> {
     pub(crate) fn removed_next_inner<'a>(
         batch: &'a mut RemovedBatch<'_, T>,
@@ -870,22 +791,14 @@ impl<T: crate::component::Component> RemovedBatch<'_, T> {
         if next >= batch.end.0 {
             return None;
         }
-        let index = usize::try_from(
-            next.checked_sub(batch.stream.notices.range.first.0)
-                .expect("读者落后于保留范围"),
-        )
-        .expect("通知下标溢出");
-        let header = *batch.stream.notices.headers.get(index).expect("通知头缺失");
-        let pointer = batch
+        let (header, pointer) = batch
             .stream
-            .values
-            .get(index)
-            .expect("Removed 旧值缺失")
-            .as_non_null();
+            .get(NoticeSequence(next))
+            .expect("Removed 通知缺失");
         // SAFETY: 登记 TypeId 已验证，守卫保活不可变旧值；world 短借同一批次。
         let value = unsafe {
             <T::Access as crate::component::ComponentPolicy<T>>::read_removed(
-                pointer.cast::<T>().as_ref(),
+                pointer.as_non_null().cast::<T>().as_ref(),
                 batch.world.reborrow(),
             )
         };
@@ -896,16 +809,7 @@ impl<T: crate::component::Component> RemovedBatch<'_, T> {
         Some(RemovedNotice { header, value })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<T: crate::component::Component> RemovedBatch<'_, T> {
-    pub(crate) fn removed_next_inner<'a>(
-        _batch: &'a mut RemovedBatch<'_, T>,
-    ) -> Option<RemovedNotice<'a, T>> {
-        todo!("编号：T48，尚未实现， 每流内部可变通知协议：removed_next_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn reclaim_inner(notifications: &mut Notifications) {
         for index in 0..notifications.components.len() {
@@ -922,14 +826,7 @@ impl Notifications {
         }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn reclaim_inner(_notifications: &mut Notifications) {
-        todo!("编号：T49，尚未实现， 每流内部可变通知协议：reclaim_inner")
-    }
-}
 
-#[cfg(feature = "rc")]
 fn minimum_reader(
     notifications: &Notifications,
     component: ComponentId,
@@ -943,7 +840,6 @@ fn minimum_reader(
         .min()
 }
 
-#[cfg(feature = "rc")]
 fn reclaim_headers(stream: &mut NoticeStream, minimum: Option<u64>) {
     let target = minimum
         .unwrap_or(stream.range.end.0)
@@ -958,7 +854,6 @@ fn reclaim_headers(stream: &mut NoticeStream, minimum: Option<u64>) {
     stream.range.first = NoticeSequence(first);
 }
 
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn is_empty_inner(
         notifications: &Notifications,
@@ -968,7 +863,10 @@ impl Notifications {
         Ok(state.next.get() >= end)
     }
 
-    fn published_tail(&self, reader: &NoticeSubscription) -> Result<(&SubscriptionState, u64), EcsError> {
+    fn published_tail(
+        &self,
+        reader: &NoticeSubscription,
+    ) -> Result<(&SubscriptionState, u64), EcsError> {
         let state = self.subscriptions.get(reader.id).ok_or_else(|| {
             error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
@@ -982,19 +880,22 @@ impl Notifications {
                 .as_ref()
                 .expect("订阅必须有流")
                 .try_borrow()
-                .map(|s| s.range.end.0),
+                .map(|s| s.range.end.0)
+                .map_err(|_| ()),
             NoticeKind::Changed => streams
                 .changed
                 .as_ref()
                 .expect("订阅必须有流")
                 .try_borrow()
-                .map(|s| s.range.end.0),
+                .map(|s| s.range.end.0)
+                .map_err(|_| ()),
             NoticeKind::Removed => streams
                 .removed
                 .as_ref()
                 .expect("订阅必须有流")
                 .try_borrow()
-                .map(|s| s.notices.range.end.0),
+                .map(|s| s.end().0)
+                .map_err(|_| ()),
         }
         .map_err(|_| {
             error(
@@ -1005,24 +906,6 @@ impl Notifications {
         Ok((state, end))
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn is_empty_inner(
-        _notifications: &Notifications,
-        _reader: &NoticeSubscription,
-    ) -> Result<bool, EcsError> {
-        todo!("编号：T50，尚未实现， 每流内部可变通知协议：is_empty_inner")
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl Notifications {
-    pub(crate) fn reclaim_removed_raw_inner(
-        _notifications: &mut Notifications,
-    ) -> Vec<(ComponentId, *mut u8)> {
-        todo!("编号：T51，尚未实现， 每流内部可变通知协议：reclaim_removed_raw_inner")
-    }
-}
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(crate) fn reclaim_removed_raw_inner(
         notifications: &mut Notifications,
@@ -1030,9 +913,9 @@ impl Notifications {
         // 分配在撤销首份责任前完成；pop 不搬移、不收缩任何来源分配。
         let count = notifications
             .components
-            .iter()
-            .filter_map(|streams| streams.removed.as_ref())
-            .map(|stream| stream.borrow().values.len())
+            .iter_mut()
+            .filter_map(|streams| streams.removed.as_mut())
+            .map(|stream| stream.get_mut().len())
             .try_fold(0usize, |total, len| total.checked_add(len))
             .expect("通知回收数量溢出");
         let mut released = Vec::with_capacity(count);
@@ -1043,22 +926,15 @@ impl Notifications {
                 continue;
             };
             let stream = stream.get_mut();
-            let target = minimum
-                .unwrap_or(stream.notices.range.end.0)
-                .min(stream.notices.range.end.0);
-            assert_eq!(stream.notices.headers.len(), stream.values.len());
-            while stream.notices.range.first.0 < target {
-                let value = stream.values.pop_front().expect("Removed 旧值与头不一致");
+            let target = minimum.map(NoticeSequence).unwrap_or_else(|| stream.end());
+            while let Some(value) = stream.pop_before(target) {
                 // SAFETY: unsafe 调用者保活全部来源分配，接收全部唯一责任。
                 released.push((component, unsafe { value.into_raw() }));
-                stream.notices.headers.pop_front().expect("Removed 头缺失");
-                stream.notices.range.first.0 += 1;
             }
         }
         released
     }
 }
-#[cfg(feature = "rc")]
 impl Notifications {
     pub(super) fn acknowledge_published_inner(
         &self,

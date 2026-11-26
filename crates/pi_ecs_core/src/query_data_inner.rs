@@ -5,8 +5,8 @@ mod value_ref_tests {
         change_detection::{ChangeTick, ChangeWindow},
         query_data::ValueRef,
     };
-    fn tick(value: u64) -> ChangeTick {
-        ChangeTick::new(std::num::NonZeroU64::new(value).unwrap())
+    fn tick(value: u32) -> ChangeTick {
+        ChangeTick::new(std::num::NonZeroU32::new(value).unwrap())
     }
     // Seam: is_added 的首次窗口、左开右闭边界和默认来源。
     #[test]
@@ -97,7 +97,7 @@ mod value_ref_tests {
         assert!(std::ptr::eq::<String>(&*view, &value));
     }
 }
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod default_tests {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
@@ -169,23 +169,13 @@ impl crate::world::World {
     >(
         _world: &mut crate::world::World,
         _value: T,
-    ) -> Result<Option<T>, crate::error::EcsError> {
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (_world, _value);
-            Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::InvalidState,
-                "非 RC 默认值维护授权尚未接通",
-            ))
-        }
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<T>, pi_ecs_types::error::EcsError> {
         {
             let mode = _world
                 .access
                 .mode
-                .replace(crate::world::AccessMode::Stopped);
+                .get();
             let idle = matches!(mode, crate::world::AccessMode::Idle);
-            _world.access.mode.set(mode);
             if !idle || _world.shutdown != crate::shutdown::ShutdownState::Open {
                 return Err(pi_ecs_types::error::classified_error(
                     pi_ecs_types::error::ErrorKind::InvalidState,
@@ -211,13 +201,20 @@ impl crate::world::World {
                 ));
             }
             // 独占字段借用；所有普通拒绝先完成，展开时保持停止态。
-            _world.access.mode.set(crate::world::AccessMode::Stopped);
+            struct StopOnUnwind<'a>(&'a crate::world::AccessState);
+            impl Drop for StopOnUnwind<'_> {
+                fn drop(&mut self) {
+                    if std::thread::panicking() {
+                        self.0.stop();
+                    }
+                }
+            }
+            let _guard = StopOnUnwind(&_world.access);
             let old = _world.query_defaults.values.insert(ty, Box::new(_value));
             let old = old.map(|old| {
                 *old.downcast::<T>()
                     .unwrap_or_else(|_| unreachable!("已核对默认值类型"))
             });
-            _world.access.mode.set(crate::world::AccessMode::Idle);
             Ok(old)
         }
     }
@@ -246,7 +243,6 @@ impl<'w, Q, C: crate::component::Component> super::ComponentFetch<'w, Q, C> {
                 notifications,
                 // SAFETY: the fetch's original authorization keeps this disjoint field
                 // alive for the same lifetime as the notification directory.
-                #[cfg(feature = "rc")]
                 access: unsafe {
                     &*std::ptr::addr_of!((*self.access.world.pointer.as_ptr()).access)
                 },

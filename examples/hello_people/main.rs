@@ -1,42 +1,24 @@
-use std::sync::Arc;
+use pi_ecs::{entity::AllocationDomain, prelude::*};
 
-use pi_async::prelude::multi_thread::{MultiTaskRuntimeBuilder, StealableTaskPool};
-use pi_ecs::prelude::{World, StageBuilder, IntoSystem, SingleDispatcher, Dispatcher, Query};
+struct Name(&'static str);
 
-struct Person;
-struct Name(String);
-
-fn add_people(world: &mut World) {
-	world.spawn::<Person>().insert(Name("Elaina Proctor".to_string()));
-	world.spawn::<Person>().insert(Name("Renzo Hume".to_string()));
-	world.spawn::<Person>().insert(Name("Zayna Nieves".to_string()));
+impl Component for Name {
+    type Access = PlainAccess;
 }
 
-fn greet_people(query: Query<Person, &Name>) {
-	for name in query.iter() {
-		println!("hello {}!", name.0);
-	}
-}
+fn main() -> Result<(), EcsError> {
+    let mut world = World::new()?;
+    world.register_component::<Name>(StoragePolicy::SparseOnly)?;
+    world.finish_registration()?;
 
-fn main() {
-	let mut world = World::new();
-	// 添加People
-	add_people(&mut world);
+    for name in ["Elaina Proctor", "Renzo Hume", "Zayna Nieves"] {
+        let person = world.insert(AllocationDomain(0), ComponentValue(Name(name)))?;
+        let entity = person.forget();
+        world.read_scope(|pin| {
+            let name = pin.get::<Name>(entity).expect("newly inserted person");
+            println!("hello {}!", name.0);
+        })?;
+    }
 
-	let pool = MultiTaskRuntimeBuilder::<(), StealableTaskPool<()>>::default();
-	// 创建一个运行时
-	let rt = pool.build();
-
-	// 创建阶段
-	let mut stage = StageBuilder::new();
-	stage.add_node(greet_people.system(&mut world));
-
-	// 创建派发器
-	let mut dispatcher = SingleDispatcher::new(rt);
-	let mut stages = Vec::new();
-	stages.push(Arc::new(stage.build(&world)));
-	dispatcher.init(stages, &world);
-
-	// 运行派发器，通常每帧推动
-	dispatcher.run();
+    world.close()
 }

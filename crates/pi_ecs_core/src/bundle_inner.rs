@@ -1,6 +1,6 @@
-//! 类型化组合配对芯；RC 直接写入已准备的槽，不收集擦除值。
+//! 类型化组合配对芯；直接写入已准备的槽，不收集擦除值。
 use super::*;
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod bundle_install_tests {
     use super::*;
     use crate::{component::Component, unsafe_world_cell::UnsafeWorldCell, world::World};
@@ -38,7 +38,6 @@ mod bundle_install_tests {
         let mut written = 0;
         let values = ((ComponentValue(Number(37)), ()), ComponentValue(Flag(true)));
         let context = BundleContext {
-            world_identity: world.identity,
             entities: &world.entities,
             pending: &world.pending_destruction,
             access: &world.access,
@@ -76,21 +75,13 @@ impl BundleWriter<'_> {
     pub(super) fn write_input_inner<I: crate::bundle_input::ComponentInput>(&mut self, _input: I) {
         let index = *self.written;
         let reject = || -> ! {
-            #[cfg(feature = "rc")]
-            self.context
-                .access
-                .mode
-                .set(crate::world::AccessMode::Stopped);
-            #[cfg(not(feature = "rc"))]
-            self.context
-                .access
-                .0
-                .store(4, std::sync::atomic::Ordering::Release);
+            self.context.access.stop();
             panic!("Bundle 实际输入与已准备槽不匹配");
         };
         let layout = std::alloc::Layout::new::<I::Component>();
-        if self.world.id() != self.context.world_identity
-            || self.components.get(index).is_none()
+        if !std::ptr::eq(self.context.access, unsafe {
+            &*std::ptr::addr_of!((*self.world.pointer.as_ptr()).access)
+        }) || self.components.get(index).is_none()
             || self.types.get(index) != Some(&TypeId::of::<I::Component>())
             || self.layouts.get(index) != Some(&layout)
         {
@@ -355,15 +346,11 @@ impl<C: Component<Access = PlainAccess>> BundleParts for ComponentValue<C> {
         vec![TypeId::of::<C>()]
     }
     fn validate_parts(&self, _context: &BundleContext<'_>) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         let stopped = {
-            let mode = _context.access.mode.replace(crate::world::AccessMode::Idle);
+            let mode = _context.access.mode.get();
             let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-            _context.access.mode.set(mode);
             stopped
         };
-        #[cfg(not(feature = "rc"))]
-        let stopped = _context.access.0.load(std::sync::atomic::Ordering::Acquire) & 0xff == 4;
         if stopped {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,

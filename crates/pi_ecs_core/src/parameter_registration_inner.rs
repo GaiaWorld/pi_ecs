@@ -1,5 +1,5 @@
 //! 参数登记能力配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_parameter_notice_tests {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
@@ -12,7 +12,7 @@ mod rc_parameter_notice_tests {
         let mut world = World::new().unwrap();
         world.register_multi_resource::<u32>().unwrap();
         world.finish_registration().unwrap();
-        world.change_tick = u64::MAX - 1;
+        world.change_tick = u32::MAX - 1;
         let error = world
             .schedule_scope(|world| {
                 world.parameter_registration_scope(|mut registration| {
@@ -39,7 +39,7 @@ mod rc_parameter_notice_tests {
         let resource = world.register_multi_resource::<u32>().unwrap();
         world.register_multi_resource::<u64>().unwrap();
         world.finish_registration().unwrap();
-        world.change_tick = u64::MAX - 1;
+        world.change_tick = u32::MAX - 1;
         world.multi_resources.entries[resource.0 as usize]
             .downcast_mut::<crate::resource::MultiResourceCore<u32>>()
             .unwrap()
@@ -78,7 +78,7 @@ mod rc_parameter_notice_tests {
     // Seam: Running 初始化从已登记 Hub 领取资格，失败和 Drop 不清空 payload。
     #[test]
     fn rc_restricted_receiver_claim_matches_live_queue_without_consuming() {
-        use crate::command::CommandCapacity;
+        use pi_ecs_command::command::CommandCapacity;
         use std::any::TypeId;
         let mut world = World::new().unwrap();
         world
@@ -114,7 +114,7 @@ mod rc_parameter_notice_tests {
 
     #[test]
     fn rc_parameter_command_unique_receiver_and_rollback() {
-        use crate::command::CommandCapacity;
+        use pi_ecs_command::command::CommandCapacity;
         let mut world = World::new().unwrap();
         world
             .register_command::<u32>(CommandCapacity::Unbounded)
@@ -228,16 +228,14 @@ mod rc_parameter_notice_tests {
         world.close().unwrap();
     }
 }
-#[cfg(feature = "rc")]
-fn registration_error(message: &'static str) -> crate::error::EcsError {
+fn registration_error(message: &'static str) -> pi_ecs_types::error::EcsError {
     pi_ecs_types::error::classified_error(pi_ecs_types::error::ErrorKind::InvalidState, message)
 }
-#[cfg(feature = "rc")]
 fn check_scope(
     world: &crate::world::World,
     initialize: bool,
-) -> Result<(), crate::error::EcsError> {
-    let mode = world.access.mode.replace(crate::world::AccessMode::Stopped);
+) -> Result<(), pi_ecs_types::error::EcsError> {
+    let mode = world.access.mode.get();
     let allowed = if initialize {
         matches!(mode, crate::world::AccessMode::Running)
     } else {
@@ -246,7 +244,6 @@ fn check_scope(
             crate::world::AccessMode::Idle | crate::world::AccessMode::Stopped
         )
     };
-    world.access.mode.set(mode);
     let open = if initialize {
         world.shutdown == crate::shutdown::ShutdownState::Open
     } else {
@@ -277,20 +274,18 @@ fn check_scope(
 }
 use super::*;
 impl ParameterRegistration<'_> {
-    #[cfg(feature = "rc")]
     pub(super) fn command_sender_inner<C: Send + 'static>(
         &mut self,
-    ) -> Result<crate::command::CommandSender<C>, EcsError> {
+    ) -> Result<pi_ecs_command::command::CommandSender<C>, EcsError> {
         check_scope(self.world, true)?;
         if !matches!(self.mode, RegistrationMode::Initialize) {
             return Err(registration_error("清偿能力不能创建命令发送端"));
         }
-        self.world.commands.sender::<C>(self.world.epoch)
+        self.world.commands.sender::<C>()
     }
-    #[cfg(feature = "rc")]
     pub(super) fn command_receiver_inner<C: Send + 'static>(
         &mut self,
-    ) -> Result<crate::command::CommandReceiver<C>, EcsError> {
+    ) -> Result<pi_ecs_command::command::CommandReceiver<C>, EcsError> {
         check_scope(self.world, true)?;
         if !matches!(self.mode, RegistrationMode::Initialize) {
             return Err(registration_error("清偿能力不能领取命令消费资格"));
@@ -302,14 +297,14 @@ impl ParameterRegistration<'_> {
                 return Err(registration_error("本系统未获准领取此命令消费资格"));
             }
         }
-        let receiver = self.world.commands.receiver::<C>(self.world.epoch)?;
+        let receiver = self.world.commands.receiver::<C>()?;
         if let Some(ReceiverRegistration::Bound { claim, .. }) = &mut self.receiver_policy {
             *claim = Some(receiver.claim_id());
         }
         Ok(receiver)
     }
-    pub(super) fn world_id_inner(&self) -> u64 {
-        self.world.identity
+    pub(super) fn world_binding_inner(&self) -> crate::world::WorldBinding {
+        self.world.binding
     }
     pub(super) fn component_id_inner<T: crate::component::Component>(&self) -> Option<ComponentId> {
         self.world
@@ -319,7 +314,6 @@ impl ParameterRegistration<'_> {
             .copied()
     }
     pub(super) fn resource_id_inner<T: Send + Sync + 'static>(&self) -> Option<ResourceId> {
-        #[cfg(feature = "rc")]
         {
             self.world
                 .resources
@@ -327,14 +321,8 @@ impl ParameterRegistration<'_> {
                 .get(&std::any::TypeId::of::<T>())
                 .copied()
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            // 非 RC 尚无资源类型目录，因而不存在可解析的登记。
-            None
-        }
     }
     pub(super) fn multi_resource_id_inner<T: Send + Sync + 'static>(&self) -> Option<ResourceId> {
-        #[cfg(feature = "rc")]
         {
             self.world
                 .multi_resources
@@ -342,10 +330,7 @@ impl ParameterRegistration<'_> {
                 .get(&std::any::TypeId::of::<T>())
                 .copied()
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T58，尚未实现， 非 RC 多例类型解析")
     }
-    #[cfg(feature = "rc")]
     pub(super) fn query_state_inner<Q: QueryData, F: QueryFilter>(
         &mut self,
     ) -> Result<QueryState<Q, F>, EcsError> {
@@ -355,18 +340,17 @@ impl ParameterRegistration<'_> {
         }
         QueryState::register_in_scope(self.world)
     }
-    #[cfg(feature = "rc")]
-    pub(super) fn spawn_state_inner<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
+    pub(super) fn insert_state_inner<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
         &mut self,
-        partition: crate::entity::PartitionId,
-    ) -> Result<crate::spawn::SpawnState<B>, EcsError> {
-        use crate::error::{classified_error, ErrorKind};
+        partition: pi_ecs_types::entity::PartitionId,
+    ) -> Result<crate::insert::InsertState<B>, EcsError> {
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         check_scope(self.world, true)?;
         if !matches!(self.mode, RegistrationMode::Initialize) {
-            return Err(registration_error("清偿能力不能登记 Spawn"));
+            return Err(registration_error("清偿能力不能登记 Insert"));
         }
         if partition.0 as usize >= self.world.partition_count {
-            return Err(classified_error(ErrorKind::InvalidInput, "Spawn 分区无效"));
+            return Err(classified_error(ErrorKind::InvalidInput, "Insert 分区无效"));
         }
         let ordered_components = B::component_types()
             .into_iter()
@@ -376,19 +360,18 @@ impl ParameterRegistration<'_> {
                     .component_ids
                     .get(&ty)
                     .copied()
-                    .ok_or_else(|| classified_error(ErrorKind::NotFound, "Spawn 组件未登记"))
+                    .ok_or_else(|| classified_error(ErrorKind::NotFound, "Insert 组件未登记"))
             })
             .collect::<Result<Box<[_]>, _>>()?;
         // Validate the frozen target without publishing a variant.
         self.world.registry.plan_archetype(&ordered_components)?;
-        Ok(crate::spawn::SpawnState {
-            world_id: self.world.identity,
+        Ok(crate::insert::InsertState {
+            world_binding: self.world.binding,
             partition,
             ordered_components,
             shape: std::marker::PhantomData,
         })
     }
-    #[cfg(feature = "rc")]
     pub(super) fn typed_query_alter_state_inner<Q, F, Add, Remove>(
         &mut self,
     ) -> Result<crate::alter::QueryAlterState<Q, F>, EcsError>
@@ -412,8 +395,8 @@ impl ParameterRegistration<'_> {
                         .get(&ty)
                         .copied()
                         .ok_or_else(|| {
-                            crate::error::classified_error(
-                                crate::error::ErrorKind::NotFound,
+                            pi_ecs_types::error::classified_error(
+                                pi_ecs_types::error::ErrorKind::NotFound,
                                 "QueryAlter 增删组件未登记",
                             )
                         })
@@ -432,14 +415,12 @@ impl ParameterRegistration<'_> {
             table_order: None,
         })
     }
-    #[cfg(feature = "rc")]
     pub(super) fn unregister_query_alter_inner<Q: QueryData, F: QueryFilter>(
         &mut self,
         state: &mut crate::alter::QueryAlterState<Q, F>,
     ) -> Result<(), EcsError> {
         self.unregister_query_inner(&mut state.query)
     }
-    #[cfg(feature = "rc")]
     pub(super) fn unregister_query_inner<Q: QueryData, F: QueryFilter>(
         &mut self,
         _state: &mut QueryState<Q, F>,
@@ -450,7 +431,6 @@ impl ParameterRegistration<'_> {
         )?;
         QueryState::unregister_in_scope(_state, self.world)
     }
-    #[cfg(feature = "rc")]
     pub(super) fn subscribe_notice_inner(
         &mut self,
         _component: ComponentId,
@@ -462,7 +442,6 @@ impl ParameterRegistration<'_> {
         }
         self.world.notifications.subscribe(_component, _kind)
     }
-    #[cfg(feature = "rc")]
     pub(super) fn unsubscribe_notice_inner(
         &mut self,
         _subscription: NoticeSubscription,
@@ -473,7 +452,6 @@ impl ParameterRegistration<'_> {
         )?;
         self.world.notifications.unsubscribe(_subscription)
     }
-    #[cfg(feature = "rc")]
     pub(super) fn register_producer_inner<T: Send + Sync + 'static>(
         &mut self,
         initial: T,
@@ -509,7 +487,7 @@ impl ParameterRegistration<'_> {
                 record_fault(self.fatal, super::RegistrationFault::ClockExhausted)
             })?;
         let tick_value = crate::change_detection::ChangeTick::new(
-            std::num::NonZeroU64::new(tick).expect("非零时钟"),
+            std::num::NonZeroU32::new(tick).expect("非零时钟"),
         );
         let producer = crate::resource::ProducerId(core.next_producer);
         // 维护作用域排除所有值/tick 借用；缓存根不是拥有者，重定位后一起发布。
@@ -533,12 +511,11 @@ impl ParameterRegistration<'_> {
         core.structure_version = version;
         self.world.change_tick = tick;
         Ok(ProducerRegistration {
-            world_identity: self.world.identity,
+            world_binding: self.world.binding,
             resource,
             producer: producer.0,
         })
     }
-    #[cfg(feature = "rc")]
     pub(super) fn unregister_producer_inner<T: Send + Sync + 'static>(
         &mut self,
         registration: ProducerRegistration,
@@ -547,7 +524,7 @@ impl ParameterRegistration<'_> {
             self.world,
             matches!(self.mode, RegistrationMode::Initialize),
         )?;
-        if registration.world_identity != self.world.identity {
+        if registration.world_binding != self.world.binding {
             return Err(registration_error("生产者来自其他 World"));
         }
         let resource = self
@@ -595,7 +572,6 @@ impl ParameterRegistration<'_> {
         Ok(())
     }
 }
-#[cfg(feature = "rc")]
 impl World {
     pub(super) fn parameter_registration_scope_inner<R>(
         &mut self,
@@ -659,7 +635,6 @@ impl World {
         }
     }
 }
-#[cfg(feature = "rc")]
 fn fault_error(fault: super::RegistrationFault) -> EcsError {
     let message = match fault {
         super::RegistrationFault::ClockExhausted => "变化时钟耗尽",
@@ -671,7 +646,6 @@ fn fault_error(fault: super::RegistrationFault) -> EcsError {
     )
 }
 
-#[cfg(feature = "rc")]
 fn record_fault(
     fatal: &std::cell::Cell<Option<super::RegistrationFault>>,
     fault: super::RegistrationFault,
@@ -681,7 +655,6 @@ fn record_fault(
     }
     fault_error(fault)
 }
-#[cfg(feature = "rc")]
 impl ParameterRegistration<'_> {
     pub(super) fn restrict_receivers_inner(
         &mut self,

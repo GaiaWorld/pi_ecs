@@ -1,9 +1,7 @@
 //! 内置数组特殊释放配对芯。
-use crate::{
-    destruction::{ReleaseContext, ReleaseMode},
-    entity::Entity,
-    ptr::OwningPtr,
-};
+use crate::destruction::{ReleaseContext, ReleaseMode};
+use pi_ecs_storage::ptr::OwningPtr;
+use pi_ecs_types::entity::Entity;
 
 pub(super) unsafe fn release_strong_inner<const N: usize, T>(
     context: &ReleaseContext<'_>,
@@ -48,10 +46,7 @@ fn release_members(
         )
     };
     let failure = || -> ! {
-        #[cfg(feature = "rc")]
         access.mode.set(crate::world::AccessMode::Stopped);
-        #[cfg(not(feature = "rc"))]
-        access.0.store(4, std::sync::atomic::Ordering::Release);
         std::process::abort()
     };
     for entity in members {
@@ -59,10 +54,7 @@ fn release_members(
             continue;
         }
         let released = {
-            #[cfg(feature = "rc")]
             let mut store = entities.try_borrow_mut().unwrap_or_else(|_| failure());
-            #[cfg(not(feature = "rc"))]
-            let store = entities;
             if weak {
                 store.release_weak(entity)
             } else {

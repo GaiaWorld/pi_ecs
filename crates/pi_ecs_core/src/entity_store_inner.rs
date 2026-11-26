@@ -1,20 +1,17 @@
 //! 固定身份映射配对芯；出生分区键与本地槽表在此转换。
-#[cfg(feature = "rc")]
 use crate::entity_store::EntityRecord;
-use crate::{
+use crate::entity_store::EntityStore;
+use pi_ecs_types::{
     entity::{
         domain_bits, slot_index, AllocationDomain, Entity, EntityLocation, LOCAL_SLOT_MASK,
         MAX_PARTITIONS,
     },
-    entity_store::EntityStore,
     error::EcsError,
 };
 use pi_key::Key;
 
-const STRONG_SHIFT: u32 = 32;
-
-#[cfg(all(test, feature = "rc"))]
-mod rc_identity_tests {
+#[cfg(test)]
+mod identity_tests {
     use super::*;
 
     fn location(partition: u32) -> EntityLocation {
@@ -22,8 +19,8 @@ mod rc_identity_tests {
             partition,
             7,
             11,
-            crate::entity::TableId(2),
-            crate::entity::VariantId(3),
+            pi_ecs_types::entity::TableId(2),
+            pi_ecs_types::entity::VariantId(3),
         )
     }
 
@@ -258,7 +255,7 @@ fn error(kind: pi_ecs_types::error::ErrorKind, message: &str) -> EcsError {
 }
 
 fn external(birth: u32, local: Entity) -> Entity {
-    let index = (birth << crate::entity::DOMAIN_SHIFT) | local.data().index();
+    let index = (birth << pi_ecs_types::entity::DOMAIN_SHIFT) | local.data().index();
     Entity::from(pi_key::KeyData::new(index, local.data().version()))
 }
 
@@ -269,102 +266,6 @@ fn local_key(entity: Entity) -> Entity {
     ))
 }
 
-#[cfg(not(feature = "rc"))]
-fn link_value(strong: u32, weak: u32) -> u64 {
-    ((strong as u64) << STRONG_SHIFT) | weak as u64
-}
-
-#[cfg(not(feature = "rc"))]
-fn link_counts(link: u64) -> (u32, u32) {
-    ((link >> STRONG_SHIFT) as u32, link as u32)
-}
-
-#[cfg(not(feature = "rc"))]
-fn add_strong(link: &pi_slot::ShareU64) -> Result<(), EcsError> {
-    use std::sync::atomic::Ordering;
-    let mut current = link.load(Ordering::Acquire);
-    loop {
-        let (strong, weak) = link_counts(current);
-        if strong == 0 {
-            return Err(error(
-                pi_ecs_types::error::ErrorKind::InvalidState,
-                "实体强引用已归零",
-            ));
-        }
-        if strong == u32::MAX {
-            return Err(error(
-                pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                "实体强引用计数溢出",
-            ));
-        }
-        let next = link_value(strong + 1, weak);
-        match link.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(()),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-#[cfg(not(feature = "rc"))]
-fn release_strong(link: &pi_slot::ShareU64) -> Result<bool, EcsError> {
-    use std::sync::atomic::Ordering;
-    let mut current = link.load(Ordering::Acquire);
-    loop {
-        let (strong, weak) = link_counts(current);
-        if strong == 0 {
-            return Err(error(
-                pi_ecs_types::error::ErrorKind::InvalidState,
-                "实体强引用已归零",
-            ));
-        }
-        let next = link_value(strong - 1, weak);
-        match link.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(strong == 1),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-#[cfg(not(feature = "rc"))]
-fn add_weak(link: &pi_slot::ShareU64) -> Result<(), EcsError> {
-    use std::sync::atomic::Ordering;
-    let mut current = link.load(Ordering::Acquire);
-    loop {
-        let (strong, weak) = link_counts(current);
-        if weak == u32::MAX {
-            return Err(error(
-                pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                "实体弱引用计数溢出",
-            ));
-        }
-        let next = link_value(strong, weak + 1);
-        match link.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(()),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-#[cfg(not(feature = "rc"))]
-fn release_weak(link: &pi_slot::ShareU64) -> Result<bool, EcsError> {
-    use std::sync::atomic::Ordering;
-    let mut current = link.load(Ordering::Acquire);
-    loop {
-        let (strong, weak) = link_counts(current);
-        if weak == 0 {
-            return Err(error(
-                pi_ecs_types::error::ErrorKind::InvalidState,
-                "实体弱引用已归零",
-            ));
-        }
-        let next = link_value(strong, weak - 1);
-        match link.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Ok(strong == 0 && weak == 1),
-            Err(actual) => current = actual,
-        }
-    }
-}
-
 impl EntityStore {
     pub(crate) fn new_inner(partition_count: usize) -> Result<EntityStore, EcsError> {
         if !(1..=MAX_PARTITIONS).contains(&partition_count) {
@@ -373,11 +274,7 @@ impl EntityStore {
                 "分区数量超出允许范围",
             ));
         }
-        #[cfg(feature = "rc")]
         let slots: Vec<pi_slotmap::SlotMap<Entity, EntityRecord>> =
-            (0..partition_count).map(|_| Default::default()).collect();
-        #[cfg(not(feature = "rc"))]
-        let slots: Vec<pi_slot::SlotMap<Entity, EntityLocation>> =
             (0..partition_count).map(|_| Default::default()).collect();
         Ok(EntityStore {
             slots: slots.into_boxed_slice(),
@@ -398,14 +295,11 @@ impl EntityStore {
                 "出生分区超出已配置分区数",
             )
         })?;
-        #[cfg(feature = "rc")]
         let local = map.insert(EntityRecord {
             location,
             strong: 1,
             weak: 0,
         });
-        #[cfg(not(feature = "rc"))]
-        let local = map.insert_with_version_bits(location, link_value(1, 0), 0);
         if local.data().index() > LOCAL_SLOT_MASK {
             map.remove(local);
             return Err(error(
@@ -422,15 +316,10 @@ impl EntityStore {
         let birth = domain_bits(&entity);
         let map = store.slots.get(birth as usize)?;
         let local = local_key(entity);
-        #[cfg(feature = "rc")]
         {
             map.get(local)
                 .filter(|record| record.location != EntityLocation::NULL)
                 .map(|record| record.location)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            map.get(local).map(|(location, _)| *location)
         }
     }
 }
@@ -449,7 +338,6 @@ impl EntityStore {
             )
         })?;
         let local = local_key(entity);
-        #[cfg(feature = "rc")]
         {
             let record = map.get_mut(local).ok_or_else(|| {
                 error(
@@ -471,23 +359,12 @@ impl EntityStore {
             }
             record.location = location;
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let (current, _) = map.get_mut(local).ok_or_else(|| {
-                error(
-                    pi_ecs_types::error::ErrorKind::NotFound,
-                    "实体身份无效或代际已失效",
-                )
-            })?;
-            *current = location;
-        }
         Ok(())
     }
 }
 
-#[cfg(feature = "rc")]
 impl EntityStore {
-    pub(crate) fn publish_spawn(&mut self, entity: Entity, location: EntityLocation) {
+    pub(crate) fn publish_insert(&mut self, entity: Entity, location: EntityLocation) {
         let map = &mut self.slots[domain_bits(&entity) as usize];
         let record = map.get_mut(local_key(entity)).expect("未发布身份缺失");
         assert_eq!((record.strong, record.weak), (1, 0));
@@ -495,8 +372,8 @@ impl EntityStore {
         record.location = location;
     }
 
-    /// Clears the provisional identity of a spawn that never published a row.
-    pub(crate) fn discard_unpublished_spawn(&mut self, entity: Entity) {
+    /// Clears the provisional identity of a insert that never published a row.
+    pub(crate) fn discard_unpublished_insert(&mut self, entity: Entity) {
         let map = &mut self.slots[domain_bits(&entity) as usize];
         let key = local_key(entity);
         let record = map.get(key).expect("未发布身份缺失");
@@ -505,7 +382,6 @@ impl EntityStore {
     }
 }
 
-#[cfg(feature = "rc")]
 fn record_mut(store: &mut EntityStore, entity: Entity) -> Result<&mut EntityRecord, EcsError> {
     let map = store
         .slots
@@ -524,7 +400,6 @@ fn record_mut(store: &mut EntityStore, entity: Entity) -> Result<&mut EntityReco
     })
 }
 
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn acquire_strong_inner(
         store: &mut EntityStore,
@@ -547,30 +422,6 @@ impl EntityStore {
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl EntityStore {
-    pub(crate) fn acquire_strong_inner(
-        store: &EntityStore,
-        entity: Entity,
-    ) -> Result<(), EcsError> {
-        let birth = domain_bits(&entity);
-        let map = store.slots.get(birth as usize).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::InvalidInput,
-                "出生分区超出已配置分区数",
-            )
-        })?;
-        let (_, link) = map.get(local_key(entity)).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::NotFound,
-                "实体身份无效或代际已失效",
-            )
-        })?;
-        add_strong(link)
-    }
-}
-
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn release_strong_inner(
         store: &mut EntityStore,
@@ -587,30 +438,6 @@ impl EntityStore {
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl EntityStore {
-    pub(crate) fn release_strong_inner(
-        store: &EntityStore,
-        entity: Entity,
-    ) -> Result<bool, EcsError> {
-        let birth = domain_bits(&entity);
-        let map = store.slots.get(birth as usize).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::InvalidInput,
-                "出生分区超出已配置分区数",
-            )
-        })?;
-        let (_, link) = map.get(local_key(entity)).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::NotFound,
-                "实体身份无效或代际已失效",
-            )
-        })?;
-        release_strong(link)
-    }
-}
-
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn acquire_weak_inner(
         store: &mut EntityStore,
@@ -633,27 +460,6 @@ impl EntityStore {
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl EntityStore {
-    pub(crate) fn acquire_weak_inner(store: &EntityStore, entity: Entity) -> Result<(), EcsError> {
-        let birth = domain_bits(&entity);
-        let map = store.slots.get(birth as usize).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::InvalidInput,
-                "出生分区超出已配置分区数",
-            )
-        })?;
-        let (_, link) = map.get(local_key(entity)).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::NotFound,
-                "实体身份无效或代际已失效",
-            )
-        })?;
-        add_weak(link)
-    }
-}
-
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn release_weak_inner(
         store: &mut EntityStore,
@@ -670,64 +476,17 @@ impl EntityStore {
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl EntityStore {
-    pub(crate) fn release_weak_inner(
-        store: &EntityStore,
-        entity: Entity,
-    ) -> Result<bool, EcsError> {
-        let birth = domain_bits(&entity);
-        let map = store.slots.get(birth as usize).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::InvalidInput,
-                "出生分区超出已配置分区数",
-            )
-        })?;
-        let (_, link) = map.get(local_key(entity)).ok_or_else(|| {
-            error(
-                pi_ecs_types::error::ErrorKind::NotFound,
-                "实体身份无效或代际已失效",
-            )
-        })?;
-        release_weak(link)
-    }
-}
-
 impl EntityStore {
     pub(crate) fn counts_inner(store: &EntityStore, entity: Entity) -> Option<(u32, u32)> {
         let birth = domain_bits(&entity);
         let map = store.slots.get(birth as usize)?;
         let local = local_key(entity);
-        #[cfg(feature = "rc")]
         {
             map.get(local).map(|record| (record.strong, record.weak))
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            map.get(local)
-                .map(|(_, link)| link_counts(link.load(std::sync::atomic::Ordering::Acquire)))
-        }
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl EntityStore {
-    pub(crate) fn remove_inner(store: &mut EntityStore, entity: Entity) -> Option<EntityLocation> {
-        let birth = domain_bits(&entity);
-        let map = store.slots.get_mut(birth as usize)?;
-        let local = local_key(entity);
-        #[cfg(feature = "rc")]
-        {
-            map.remove(local).map(|record| record.location)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            map.remove(local)
-        }
-    }
-}
-
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn begin_destroy_inner(
         store: &mut EntityStore,
@@ -746,7 +505,6 @@ impl EntityStore {
         ))
     }
 }
-#[cfg(feature = "rc")]
 impl EntityStore {
     pub(crate) fn finish_destroy_inner(
         store: &mut EntityStore,
@@ -763,9 +521,8 @@ impl EntityStore {
         Ok(record.weak == 0)
     }
 }
-#[cfg(feature = "rc")]
 impl EntityStore {
-    pub(crate) fn remove_rc_inner(store: &mut EntityStore, entity: Entity) -> bool {
+    pub(crate) fn reclaim_inner(store: &mut EntityStore, entity: Entity) -> bool {
         let Some(map) = store.slots.get_mut(domain_bits(&entity) as usize) else {
             return false;
         };

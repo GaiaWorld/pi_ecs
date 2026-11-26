@@ -12,7 +12,7 @@ pub(crate) struct ArchetypeStorage {
     /// 共享的原型声明编号。
     pub(crate) id: ArchetypeId,
     /// 0..len 中 Some 为活成员，None 为洞；不假设 Table 行等于原型行。
-    pub(crate) members: pi_arr::Arr<Option<ArchetypeMember>>,
+    pub(crate) members: pi_arr::SegmentedArr<Option<ArchetypeMember>>,
     /// 已使用的原型行范围，含待整理洞，不能取数组容量代替。
     pub(crate) len: usize,
     /// 已移除成员行；阶段末填洞并修正被移动 Entity 的 archetype_row。
@@ -24,7 +24,7 @@ impl ArchetypeStorage {
     pub(crate) fn new(id: ArchetypeId) -> Self {
         Self {
             id,
-            members: pi_arr::Arr::new(),
+            members: pi_arr::SegmentedArr::new(),
             len: 0,
             pending_removals: Vec::new(),
         }

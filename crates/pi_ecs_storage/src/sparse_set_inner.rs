@@ -1,5 +1,4 @@
-//! 稀疏数组映射维护配对芯；rc 路径实现两级目录、紧凑 owner 与点查，非 rc 仍为失败桩。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 #[test]
 fn prepared_sparse_slot_is_invisible_until_in_place_publication() {
     use pi_ecs_types::entity::KeyData;
@@ -28,7 +27,6 @@ fn prepared_sparse_slot_is_invisible_until_in_place_publication() {
     // SAFETY: the removed slot contains the u64 installed above, with one owner.
     assert_eq!(unsafe { value.read::<u64>() }, 317);
 }
-#[cfg(feature = "rc")]
 impl super::SparseSetStorage {
     /// Returns the raw destination of an already prepared, unpublished slot.
     /// Maintenance may invalidate it; only the original initializer may write it.
@@ -234,75 +232,32 @@ impl<const P: usize> super::RawSparseArray<P> {
 
 impl super::SparseOwner {
     pub(super) fn empty_inner() -> Self {
-        #[cfg(feature = "rc")]
         {
             Self { key: u64::MAX }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            Self {
-                key: std::sync::atomic::AtomicU64::new(u64::MAX),
-            }
         }
     }
 }
 
 impl super::SparseDenseIndex {
     pub(super) fn empty_inner() -> Self {
-        #[cfg(feature = "rc")]
         {
             Self { index: u32::MAX }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            Self {
-                index: std::sync::atomic::AtomicU32::new(u32::MAX),
-            }
         }
     }
 }
 
 impl<const P: usize> super::SparseOwners<P> {
     pub(super) fn new_inner() -> Self {
-        #[cfg(feature = "rc")]
         {
             Self {
-                dense: pi_arr::Arr::new(),
+                dense: pi_arr::SegmentedArr::new(),
                 indices: RawSparseArray::new(),
                 len: 0,
             }
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            Self {
-                dense: pi_arr::Arr::new(),
-                indices: RawSparseArray::new(),
-                len: std::sync::atomic::AtomicUsize::new(0),
-                pending_removals: super::PendingSparseRemovals::default(),
-            }
-        }
     }
 }
 
-#[cfg(not(feature = "rc"))]
-impl super::PendingSparseRemovals {
-    pub(super) fn default_inner() -> Self {
-        Self {
-            indices: Default::default(),
-        }
-    }
-}
-
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> super::SparseArrayDirectory<P> {
-    pub(super) fn new_inner() -> Self {
-        Self {
-            pages: pi_buckets::Pages::new(),
-        }
-    }
-}
-
-#[cfg(feature = "rc")]
 impl<const P: usize> super::SparseArrayDirectory<P> {
     pub(super) fn new_inner() -> Self {
         Self {
@@ -316,9 +271,7 @@ impl<const P: usize> SparseArraySparseSet<P> {
         set.component
     }
 }
-#[cfg(feature = "rc")]
 unsafe fn noop_init(_value: *mut u8) {}
-#[cfg(feature = "rc")]
 unsafe fn init_tick(value: *mut u8) {
     // SAFETY: 仅用于 Option<ChangeTick> 布局的未初始化槽。
     unsafe {
@@ -327,7 +280,6 @@ unsafe fn init_tick(value: *mut u8) {
             .write(None)
     };
 }
-#[cfg(feature = "rc")]
 unsafe fn init_dense_index(value: *mut u8) {
     // SAFETY: RawArr 只在未初始化槽调用本回调，槽布局为 SparseDenseIndex。
     unsafe {
@@ -336,13 +288,12 @@ unsafe fn init_dense_index(value: *mut u8) {
             .write(SparseDenseIndex::empty())
     }
 }
-#[cfg(feature = "rc")]
 fn ensure_domain<'a, const P: usize>(
     array: &'a mut RawSparseArray<P>,
     domain: usize,
     layout: std::alloc::Layout,
     init: unsafe fn(*mut u8),
-) -> &'a mut pi_arr::RawArr {
+) -> &'a mut pi_arr::SegmentedRawArr {
     if array.directory.entries.len() <= domain {
         array
             .directory
@@ -352,9 +303,8 @@ fn ensure_domain<'a, const P: usize>(
     let entry = &mut array.directory.entries[domain];
     entry
         .values
-        .get_or_insert_with(|| unsafe { pi_arr::RawArr::new(layout, init, None) })
+        .get_or_insert_with(|| unsafe { pi_arr::SegmentedRawArr::new(layout, init, None) })
 }
-#[cfg(feature = "rc")]
 fn raw_error(error: pi_arr::RawArrError) -> EcsError {
     {
         use pi_ecs_types::error::{ErrorKind, Report};
@@ -371,10 +321,7 @@ fn raw_error(error: pi_arr::RawArrError) -> EcsError {
     }
 }
 fn raw_slot<const P: usize>(array: &RawSparseArray<P>, entity: Entity) -> Option<*mut u8> {
-    #[cfg(feature = "rc")]
     let domain = array.directory.entries.get(domain_bits(&entity) as usize)?;
-    #[cfg(not(feature = "rc"))]
-    let domain = array.directory.pages.get(domain_bits(&entity) as usize)?;
     domain.values.as_ref()?.get(slot_index(&entity) as usize)
 }
 fn tick_slot<const P: usize>(
@@ -399,7 +346,6 @@ fn read_tick<const P: usize>(
             .expect("活稀疏 tick 未初始化")
     }
 }
-#[cfg(feature = "rc")]
 fn value_slot_ptr<const P: usize>(
     set: &SparseArraySparseSet<P>,
     entity: Entity,
@@ -412,7 +358,6 @@ fn value_slot_ptr<const P: usize>(
     // SAFETY: RawArr::get 只返回已初始化槽的非空地址。
     Some(unsafe { NonNull::new_unchecked(pointer) })
 }
-#[cfg(feature = "rc")]
 fn prepared_index<const P: usize>(set: &SparseArraySparseSet<P>, entity: Entity) -> Option<u32> {
     let domain = domain_bits(&entity) as usize;
     let slot = slot_index(&entity) as usize;
@@ -423,13 +368,11 @@ fn prepared_index<const P: usize>(set: &SparseArraySparseSet<P>, entity: Entity)
     let index = unsafe { (*pointer).index };
     (index != u32::MAX).then_some(index)
 }
-#[cfg(feature = "rc")]
 fn live_index<const P: usize>(set: &SparseArraySparseSet<P>, entity: Entity) -> Option<u32> {
     let index = prepared_index(set, entity)?;
     let owner = set.owners.members.dense.get(index as usize)?;
     (owner.key == entity.data().as_ffi()).then_some(index)
 }
-#[cfg(feature = "rc")]
 fn update_index<const P: usize>(set: &mut SparseArraySparseSet<P>, entity: Entity, index: u32) {
     let domain = domain_bits(&entity) as usize;
     let slot = slot_index(&entity) as usize;
@@ -443,7 +386,6 @@ fn update_index<const P: usize>(set: &mut SparseArraySparseSet<P>, entity: Entit
     // SAFETY: 该槽属于本实体，移动 owner 时独占访问。
     unsafe { (*pointer).index = index }
 }
-#[cfg(feature = "rc")]
 fn set_owner<const P: usize>(set: &mut SparseArraySparseSet<P>, index: u32, key: u64) {
     let owner = set
         .owners
@@ -453,7 +395,6 @@ fn set_owner<const P: usize>(set: &mut SparseArraySparseSet<P>, index: u32, key:
         .expect("稀疏 owner 下标必须已分配");
     owner.key = key;
 }
-#[cfg(feature = "rc")]
 fn take_value<const P: usize>(
     set: &mut SparseArraySparseSet<P>,
     entity: Entity,
@@ -497,7 +438,9 @@ fn take_value<const P: usize>(
             let mut repaired = false;
             for entry in &set.owners.members.indices.directory.entries {
                 if let Some(indices) = &entry.values {
-                    for (_, pointer) in indices.slice(0..indices.contiguous_len()) {
+                    // The contiguous prefix excludes all extension buckets.
+                    let domain_len = pi_ecs_types::entity::LOCAL_SLOT_MASK as usize + 1;
+                    for (_, pointer) in indices.slice(0..domain_len) {
                         let pointer = pointer.cast::<SparseDenseIndex>();
                         // SAFETY: 映射槽经 init_dense_index 初始化，当前独占整个 set，
                         // 扫描期间不增长数组，且不构造映射槽引用。
@@ -520,7 +463,6 @@ fn take_value<const P: usize>(
     Some(pointer)
 }
 /// 按完整键点查；域由键代际低位解码，槽为键索引。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) fn get_inner(set: &SparseArraySparseSet<P>, entity: Entity) -> Option<Ptr<'_>> {
         live_index(set, entity)?;
@@ -529,14 +471,7 @@ impl<const P: usize> SparseArraySparseSet<P> {
         Some(unsafe { Ptr::new(pointer) })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) fn get_inner(_set: &SparseArraySparseSet<P>, _entity: Entity) -> Option<Ptr<'_>> {
-        todo!("编号：T118，尚未实现， 非 rc 稀疏点查")
-    }
-}
 /// 按完整键取得独占引用；调用方负责同位置无冲突写授权。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) fn get_mut_inner(
         set: &mut SparseArraySparseSet<P>,
@@ -546,15 +481,6 @@ impl<const P: usize> SparseArraySparseSet<P> {
         let pointer = value_slot_ptr(set, entity)?;
         // SAFETY: &mut set 保证独占，owner 已核对完整 Entity。
         Some(unsafe { PtrMut::new(pointer) })
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) fn get_mut_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-    ) -> Option<PtrMut<'_>> {
-        todo!("编号：T119，尚未实现， 非 rc 稀疏独占点查")
     }
 }
 /// 同时取得独占值与已启用 tick 槽；未启用对应 tick 为 None。
@@ -588,7 +514,6 @@ impl<const P: usize> SparseArraySparseSet<P> {
     }
 }
 /// 预留目标槽；普通容量失败在认领前返回。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) fn prepare_inner(
         set: &mut SparseArraySparseSet<P>,
@@ -640,17 +565,7 @@ impl<const P: usize> SparseArraySparseSet<P> {
         Ok(())
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) fn prepare_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-    ) -> Result<(), EcsError> {
-        todo!("编号：T120，尚未实现， 非 rc 稀疏预留")
-    }
-}
 /// 安装已校验类型的值；不隐式替换现有值。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) fn insert_inner(
         set: &mut SparseArraySparseSet<P>,
@@ -676,18 +591,7 @@ impl<const P: usize> SparseArraySparseSet<P> {
         set_owner(set, index, entity.data().as_ffi());
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) fn insert_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-        _value: OwningPtr<'_>,
-    ) {
-        todo!("编号：T121，尚未实现， 非 rc 稀疏安装")
-    }
-}
 /// 把原始字节值移入已准备槽；不析构 source。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) unsafe fn insert_raw_inner(
         set: &mut SparseArraySparseSet<P>,
@@ -712,19 +616,7 @@ impl<const P: usize> SparseArraySparseSet<P> {
         set_owner(set, index, entity.data().as_ffi());
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) unsafe fn insert_raw_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-        _source: *mut u8,
-        _layout: std::alloc::Layout,
-    ) {
-        todo!("编号：T122，尚未实现， 非 rc 稀疏原始安装")
-    }
-}
 /// 移出拥有值；不析构、不移动其他实体。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) fn remove_inner(
         set: &mut SparseArraySparseSet<P>,
@@ -735,32 +627,13 @@ impl<const P: usize> SparseArraySparseSet<P> {
         Some(unsafe { OwningPtr::new(NonNull::new_unchecked(pointer)) })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) fn remove_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-    ) -> Option<OwningPtr<'_>> {
-        todo!("编号：T123，尚未实现， 非 rc 稀疏移出")
-    }
-}
 /// 移出原始地址；不析构，供 core 按登记析构能力处理。
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArraySparseSet<P> {
     pub(super) unsafe fn remove_raw_inner(
         set: &mut SparseArraySparseSet<P>,
         entity: Entity,
     ) -> Option<*mut u8> {
         take_value(set, entity)
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArraySparseSet<P> {
-    pub(super) unsafe fn remove_raw_inner(
-        _set: &mut SparseArraySparseSet<P>,
-        _entity: Entity,
-    ) -> Option<*mut u8> {
-        todo!("编号：T124，尚未实现， 非 rc 稀疏原始移出")
     }
 }
 /// 枚举分派：当前只有两级 SparseArray 一个变体。
@@ -852,15 +725,11 @@ impl SparseSetStorage {
         }
     }
 }
-/// 非 rc 在独占收束点整理退休洞；rc 删除已即时填洞，本函数为空操作。
 impl<const P: usize> SparseOwners<P> {
-    pub(super) fn compact_inner(_owners: &mut SparseOwners<P>) {
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T125，尚未实现， 非 rc 延迟映射整理")
-    }
+    pub(super) fn compact_inner(_owners: &mut SparseOwners<P>) {}
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use pi_ecs_types::entity::{Entity, KeyData};
@@ -881,8 +750,8 @@ mod tests {
         };
     }
 
-    fn tick(value: u64) -> pi_ecs_types::change_detection::ChangeTick {
-        pi_ecs_types::change_detection::ChangeTick::new(std::num::NonZeroU64::new(value).unwrap())
+    fn tick(value: u32) -> pi_ecs_types::change_detection::ChangeTick {
+        pi_ecs_types::change_detection::ChangeTick::new(std::num::NonZeroU32::new(value).unwrap())
     }
     fn tracked() -> SparseSetStorage {
         let mut storage =
@@ -945,6 +814,35 @@ mod tests {
             assert_eq!(*value.as_mut::<u32>(), 23);
         }
         assert_eq!(*ticks.changed.unwrap(), Some(tick(12)));
+    }
+
+    #[test]
+    fn sparse_growth_preserves_live_slot_and_full_key() {
+        let mut storage =
+            SparseSetStorage::sparse_array(ComponentId(0), std::alloc::Layout::new::<u32>())
+                .unwrap();
+        let first = entity(0, 1);
+        storage.prepare(first).unwrap();
+        let mut n = 41u32;
+        storage.insert(first, unsafe {
+            OwningPtr::from_raw(NonNull::from(&mut n).cast())
+        });
+        let address = storage.get(first).unwrap().as_non_null();
+
+        // Grow the dense owner list, the same domain's value buckets and the domain directory.
+        for index in 1024..1152 {
+            let key = entity(0, index);
+            storage.prepare(key).unwrap();
+            let mut value = index;
+            storage.insert(key, unsafe {
+                OwningPtr::from_raw(NonNull::from(&mut value).cast())
+            });
+        }
+        storage.prepare(entity(7, 0)).unwrap();
+        let value = storage.get(first).unwrap();
+        assert_eq!(value.as_non_null(), address);
+        assert_eq!(unsafe { *value.as_ref::<u32>() }, 41);
+        assert!(storage.get(Entity::from(KeyData::new(1, 2))).is_none());
     }
 
     #[test]
@@ -1251,15 +1149,7 @@ impl<'a> super::SparseView<'a> {
         let Some(pointer) = raw_slot(&self.owners.indices, entity) else {
             return false;
         };
-        // SAFETY: 映射槽已初始化，冻结期间只读；非 RC 使用同一原子表示。
-        #[cfg(feature = "rc")]
         let index = unsafe { (*pointer.cast::<SparseDenseIndex>()).index };
-        #[cfg(not(feature = "rc"))]
-        let index = unsafe {
-            (*pointer.cast::<SparseDenseIndex>())
-                .index
-                .load(std::sync::atomic::Ordering::Acquire)
-        };
         if index == u32::MAX {
             return false;
         }
@@ -1268,10 +1158,7 @@ impl<'a> super::SparseView<'a> {
             .dense
             .get(index as usize)
             .expect("稀疏 owner 下标损坏");
-        #[cfg(feature = "rc")]
         let key = owner.key;
-        #[cfg(not(feature = "rc"))]
-        let key = owner.key.load(std::sync::atomic::Ordering::Acquire);
         key == entity.data().as_ffi()
     }
     pub(super) fn read_inner(&self, entity: Entity) -> Option<Ptr<'a>> {

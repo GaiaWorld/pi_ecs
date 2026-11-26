@@ -3,11 +3,11 @@ use crate::{
     archetype::Archetype,
     change_detection::ChangeWindow,
     component::ComponentId,
-    error::EcsError,
     query::{QueryFilter, QueryFilterDeclaration},
     query_fetch::{FetchAccess, FetchEntity, FetchScope, FilterFetch},
     world::World,
 };
+use pi_ecs_types::error::EcsError;
 use std::marker::PhantomData;
 /// 仅要求存在，不读取 T 值。
 pub struct With<T: 'static>(PhantomData<fn() -> T>);

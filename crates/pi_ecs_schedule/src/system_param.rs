@@ -1,12 +1,12 @@
 //! 参数长期状态与本次借用分离；开放 unsafe 实现协议，不在此构建执行图。
 #[path = "system_param_inner.rs"]
 mod system_param_inner;
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 /// 参数登记上下文，包装 core 受限能力，不授予业务值访问或整份 World 借用。
 pub struct ParamRegistration<'a> {
     /// 阶段首遍登记或静止点清偿作用域交付；不可复制、不保存到长期 State。
     access: pi_ecs_core::parameter_registration::ParameterRegistration<'a>,
-    #[cfg(feature = "rc")]
     system: Option<(crate::system::SystemId, usize)>,
 }
 /// 框架参数生命周期协议；具体关联类型和委托见 system_param_impls.rs。
@@ -35,7 +35,7 @@ pub unsafe trait SystemParam {
     /// 组合清理复用 unregister 的完整清偿契约，不因清理诊断跳过其余已初始化成员；返回最初初始化错误。
     /// 查询参数初始化经 QueryState::new 登记逐组件 tick 需求；QueryAlter/Lookup 同样归查询状态拥有。
     /// Reader 只登记真实 NoticeSubscription，不额外登记通知需求副本，不强制开启活值 tick。
-    /// RC 命令借用参数通过 registration 取得已登记队列句柄，Receiver 为 State 的唯一消费资格。
+    /// 命令借用参数通过 registration 取得已登记队列句柄，Receiver 为 State 的唯一消费资格。
     /// 清理无法完成或析构 panic 时停止 World，不把残留责任作为普通 Err 返回。
     fn initialize(
         config: Self::Config,
@@ -82,7 +82,7 @@ pub unsafe trait SystemParam {
     /// # Safety
     /// 调用者已检查全部参数组合和并发冲突，线程能力合法，授权覆盖所有返回引用及 finish。
     /// 组合 fetch 按位置派生并按值传递子描述，只引用原声明/World，禁止借用局部临时 context，叶子只接收自身授权；NamedParam 不改树形。
-    /// RC 经 context.access 的统一 UnsafeWorldCell 取值，不重建整份 &World/&mut World。
+    /// 经 context.access 的统一 UnsafeWorldCell 取值，不重建整份 &World/&mut World。
     /// ParamSet 按值保存轻量描述，经 &mut self 短借 State/Pending 并缩短描述寿命，不构造上下文树。
     /// 句柄复制不放宽参数声明；ParamSet 轮流 fetch，结果和物理缓存不得跨切换保留。
     /// 父/子描述不是可独立兑现的线性授权：Together 每位置只 fetch 一次，不能重复同一位置，
@@ -127,7 +127,6 @@ impl<'a> ParamRegistration<'a> {
     ) -> Self {
         Self {
             access,
-            #[cfg(feature = "rc")]
             system: None,
         }
     }
@@ -153,7 +152,6 @@ impl<'a> ParamRegistration<'a> {
 
     /// # 用途
     /// 领取当前生产参数位置并前移游标；没有系统登记上下文时返回错误。
-    #[cfg(feature = "rc")]
     pub(crate) fn producer_position(
         &mut self,
     ) -> Result<(crate::system::SystemId, usize), EcsError> {
@@ -178,6 +176,5 @@ pub(crate) mod private {
 // 条件跳过不执行 begin/fetch/finish，不推进 last_run 或通知游标；配置仅首次初始化消费。
 // 普通元组同时可用，NamedParam 不扩权限，ParamSet 按需短借用且对外使用权限并集。
 // 具体参数、1..8 元组、ParamSet 和 NamedParam 的关联类型及委托见 system_param_impls.rs。
-// State/Pending 为拥有型 static 状态，禁止借用运行上下文；非 rc 由系统对象 Send 传递要求其 Send，
-// 不要求 Sync；rc 不要求 Send。不为并行伪造证明。
-// RC 跨包绑定、登记授权与派生引用收束见各参数壳及 core 受限入口；配对芯明确失败，不提供假成功默认实现。
+// 不要求 Sync；不要求 Send。不为并行伪造证明。
+// 跨包绑定、登记授权与派生引用收束见各参数壳及 core 受限入口；配对芯明确失败，不提供假成功默认实现。

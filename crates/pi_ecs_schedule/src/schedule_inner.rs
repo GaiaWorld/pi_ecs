@@ -44,7 +44,6 @@ mod configuration_tests {
         assert_eq!(std::sync::Arc::strong_count(&calls), 1);
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn configuration_schedule_rejects_parallel_before_world_access() {
         let mut schedule = Schedule::new();
@@ -54,7 +53,6 @@ mod configuration_tests {
         assert!(schedule.validate_configuration().is_err());
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_schedule_runs_serial_stages_in_order_on_every_run() {
         use pi_ecs_core::world::World;
@@ -129,25 +127,24 @@ impl crate::schedule::Schedule {
     pub(super) fn stage_mut_inner(
         &mut self,
         _id: crate::stage::StageId,
-    ) -> Result<crate::schedule::StageConfig<'_>, pi_ecs_core::error::EcsError> {
+    ) -> Result<crate::schedule::StageConfig<'_>, pi_ecs_types::error::EcsError> {
         self.stages
             .iter_mut()
             .find(|stage| stage.id == _id)
             .map(|stage| crate::schedule::StageConfig { stage })
             .ok_or_else(|| {
-                pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::NotFound,
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
                     "阶段身份未登记",
                 )
             })
     }
 }
-#[cfg(feature = "rc")]
 impl crate::schedule::Schedule {
     pub(super) fn unregister_inner(
         &mut self,
         _world: &mut pi_ecs_core::world::World,
-    ) -> Result<(), pi_ecs_core::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         _world.parameter_unregistration_scope(|_| Ok(()))?;
         let mut first = None;
         for stage in &mut self.stages {
@@ -178,7 +175,6 @@ impl Schedule {
         }
         Ok(())
     }
-    #[cfg(feature = "rc")]
     pub(super) fn unregister_system_inner(
         &mut self,
         stage: crate::stage::StageId,
@@ -203,8 +199,8 @@ impl Schedule {
         if schedule.stages.iter().any(|value| value.id == stage.id) {
             return Err(InstallError {
                 value: stage,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::AlreadyExists,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::AlreadyExists,
                     "阶段身份重复",
                 ),
             });
@@ -212,8 +208,8 @@ impl Schedule {
         if stage.executor.0 >= schedule.executors.len() {
             return Err(InstallError {
                 value: stage,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::NotFound,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
                     "阶段引用了不存在的执行器",
                 ),
             });
@@ -223,7 +219,8 @@ impl Schedule {
     }
 }
 use crate::schedule::Schedule;
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 impl Schedule {
     pub(crate) fn new_inner() -> Schedule {
         Schedule {
@@ -232,7 +229,6 @@ impl Schedule {
         }
     }
 }
-#[cfg(feature = "rc")]
 impl Schedule {
     pub(crate) fn run_inner(schedule: &mut Schedule, world: WorldRef<'_>) -> Result<(), EcsError> {
         schedule.validate_configuration()?;
@@ -245,7 +241,7 @@ impl Schedule {
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 #[test]
 fn rc_schedule_runs_ordinary_system_with_an_empty_entry_flow() {
     use crate::{
@@ -298,7 +294,7 @@ fn rc_schedule_runs_ordinary_system_with_an_empty_entry_flow() {
     world.close().unwrap();
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 #[test]
 fn rc_schedule_stops_on_invalid_published_slot_and_keeps_original_diagnostic() {
     use crate::{
@@ -339,53 +335,30 @@ fn rc_schedule_stops_on_invalid_published_slot_and_keeps_original_diagnostic() {
     schedule.unregister(&mut world).unwrap();
     world.close().unwrap();
 }
-#[cfg(not(feature = "rc"))]
-impl Schedule {
-    pub(crate) fn run_inner(
-        schedule: &mut Schedule,
-        mut world: WorldRef<'_>,
-    ) -> Result<(), EcsError> {
-        for index in 0..schedule.stages.len() {
-            let executor_id = schedule.stages[index].executor.0;
-            let executor = schedule.executors.get_mut(executor_id).ok_or_else(|| {
-                pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::Internal,
-                    "阶段执行器缺失",
-                )
-            })?;
-            #[cfg(feature = "rc")]
-            schedule.stages[index].run(&mut *world, executor)?;
-            #[cfg(not(feature = "rc"))]
-            schedule.stages[index].run(world, executor)?;
-        }
-        Ok(())
-    }
-}
 
 impl crate::schedule::Schedule {
-    pub(super) fn validate_configuration_inner(&self) -> Result<(), pi_ecs_core::error::EcsError> {
-        #[cfg(feature = "rc")]
+    pub(super) fn validate_configuration_inner(&self) -> Result<(), pi_ecs_types::error::EcsError> {
         if self
             .executors
             .iter()
             .any(|executor| matches!(executor.mode, crate::executor::ExecutionMode::Parallel))
         {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::Unsupported,
-                "rc 模式不支持并行执行器",
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::Unsupported,
+                "当前执行器尚不支持并行执行器",
             ));
         }
         let mut identities = std::collections::HashSet::new();
         for stage in &self.stages {
             if !identities.insert(stage.id) {
-                return Err(pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::AlreadyExists,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::AlreadyExists,
                     "阶段身份重复",
                 ));
             }
             if stage.executor.0 >= self.executors.len() {
-                return Err(pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::NotFound,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
                     "阶段执行器未登记",
                 ));
             }
@@ -394,7 +367,6 @@ impl crate::schedule::Schedule {
         Ok(())
     }
 }
-#[cfg(feature = "rc")]
 impl Schedule {
     pub(super) fn run_stages_inner(
         &mut self,
@@ -402,11 +374,20 @@ impl Schedule {
         _stages: &[crate::stage::StageId],
     ) -> Result<(), EcsError> {
         self.validate_configuration()?;
-        let indices = _stages.iter().map(|id| {
-            self.stages.iter().position(|stage| stage.id == *id).ok_or_else(|| {
-                pi_ecs_core::error::classified_error(pi_ecs_core::error::ErrorKind::NotFound, "阶段序列包含未登记身份")
+        let indices = _stages
+            .iter()
+            .map(|id| {
+                self.stages
+                    .iter()
+                    .position(|stage| stage.id == *id)
+                    .ok_or_else(|| {
+                        pi_ecs_types::error::classified_error(
+                            pi_ecs_types::error::ErrorKind::NotFound,
+                            "阶段序列包含未登记身份",
+                        )
+                    })
             })
-        }).collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         _world.schedule_scope(|world| {
             for index in indices {
                 let stage = &mut self.stages[index];

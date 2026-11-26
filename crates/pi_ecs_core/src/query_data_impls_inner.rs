@@ -3,10 +3,10 @@ use super::*;
 use crate::{
     access::AccessMode,
     archetype::ComponentSource,
-    error::{classified_error, ErrorKind},
     query::{FetchStateResult, QueryComponentAccess, QueryItemPresence},
     tracking::ComponentTickDemand,
 };
+use pi_ecs_types::error::{classified_error, ErrorKind};
 use FetchStateResult::{NeedsVariants, NotMatched, Ready};
 
 pub(super) trait DataParts: QueryData {
@@ -67,9 +67,9 @@ fn component_bind(
 ) -> Result<FetchStateResult<ComponentQueryFetchState>, EcsError> {
     let (archetype, uniform) = match scope {
         FetchScope::Table { table } => (
-            crate::entity::ArchetypeId {
+            pi_ecs_types::entity::ArchetypeId {
                 table,
-                variant: crate::entity::VariantId(0),
+                variant: pi_ecs_types::entity::VariantId(0),
             },
             true,
         ),
@@ -251,7 +251,12 @@ unsafe fn bind_live_component<'w, Q, C: Component>(
         let storage = match &plan.storage {
             ComponentStorageBinding::Missing => ComponentView::Missing,
             ComponentStorageBinding::Column(column) => {
-                ComponentView::Column(column.as_ref().bind_view())
+                let view = column.as_ref().bind_view();
+                let view = match access.table_scan_end {
+                    Some(end) => view.scan_prefix(end),
+                    None => view,
+                };
+                ComponentView::Column(view)
             }
             ComponentStorageBinding::Sparse(sparse) => {
                 ComponentView::Sparse(sparse.as_ref().bind_view())
@@ -517,14 +522,15 @@ impl<'w, C: crate::component::Component> crate::query_data::PresenceFetch<'w, C>
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_metadata_tests {
     use super::*;
     use crate::{access::AccessTree, query::NoFilter, unsafe_world_cell::UnsafeWorldCell};
 
     #[test]
     fn rc_typed_read_fetch_keeps_bound_slot_after_descriptor_drop() {
-        use crate::{bundle::ComponentValue, component::StoragePolicy, entity::AllocationDomain};
+        use crate::{bundle::ComponentValue, component::StoragePolicy};
+        use pi_ecs_types::entity::AllocationDomain;
         struct Value(u64);
         impl Component for Value {
             type Access = PlainAccess;
@@ -535,7 +541,7 @@ mod rc_metadata_tests {
             .unwrap();
         world.finish_registration().unwrap();
         let entity = world
-            .spawn(AllocationDomain(0), ComponentValue(Value(317)))
+            .insert(AllocationDomain(0), ComponentValue(Value(317)))
             .unwrap()
             .entity();
         let state = <&Value as QueryData>::init_state(&world).unwrap();
@@ -550,7 +556,6 @@ mod rc_metadata_tests {
             scope,
             &FetchBinding {
                 storage: world.storage.as_ref().unwrap(),
-                world_identity: world.identity,
                 archetypes: &world.registry.archetypes,
             },
         )
@@ -605,7 +610,7 @@ mod rc_metadata_tests {
         let mut world = World::new().unwrap();
         world.finish_registration().unwrap();
         let entity = world
-            .spawn(crate::entity::AllocationDomain(0), ())
+            .insert(pi_ecs_types::entity::AllocationDomain(0), ())
             .unwrap()
             .entity();
         let location = world.locate(entity).unwrap();
@@ -620,7 +625,7 @@ mod rc_metadata_tests {
                     world.system_scope(&tree, version, |access| {
                         let fetch = access.fetch_access()?;
                         let scope = FetchScope::Table {
-                            table: crate::entity::TableId(0),
+                            table: pi_ecs_types::entity::TableId(0),
                         };
                         let prepared = <<&Archetype as QueryData>::Fetch<'_> as QueryFetch<
                             '_,
@@ -629,10 +634,13 @@ mod rc_metadata_tests {
                         // Retained authorization must not borrow the descriptor object.
                         drop(fetch);
                         assert_eq!(prepared.scope, scope);
-                        assert_eq!(prepared.access.world.id(), access.world_cell().id());
+                        assert_eq!(
+                            prepared.access.world.world_binding(),
+                            access.world_cell().world_binding()
+                        );
                         assert_eq!(
                             prepared.archetypes.unwrap()[0].id().table,
-                            crate::entity::TableId(0)
+                            pi_ecs_types::entity::TableId(0)
                         );
                         let target = FetchEntity { entity, location };
                         let result = <&Archetype as MetadataResult>::fetch(&prepared, &target);

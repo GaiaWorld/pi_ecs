@@ -1,11 +1,10 @@
-#![cfg(feature = "rc")]
 
 use pi_ecs_core::{
     bundle::ComponentValue,
     component::{Component, PlainAccess, StoragePolicy},
-    entity::AllocationDomain,
     world::World,
 };
+use pi_ecs_types::entity::AllocationDomain;
 
 struct TableValue(u32);
 impl Component for TableValue {
@@ -32,7 +31,7 @@ fn scope_reads_and_writes_table_and_sparse_components() {
     world.register_table(&[table]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(
+        .insert(
             AllocationDomain(0),
             (
                 ComponentValue(TableValue(12)),
@@ -64,7 +63,7 @@ fn scope_reads_and_writes_table_and_sparse_components() {
 }
 
 #[test]
-fn scope_transfers_queue_ownership_across_a_short_borrow_into_spawn() {
+fn scope_transfers_queue_ownership_across_a_short_borrow_into_insert() {
     use pi_ecs_core::{
         bundle_input::{EmptyQueue, StrongArrayInput},
         entity_container::EntityQueue,
@@ -80,9 +79,9 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_spawn() {
     world.finish_registration().unwrap();
     let (target, queue, owner) = world
         .entity_scope(|scope| {
-            let target = scope.spawn(AllocationDomain(0), ())?;
+            let target = scope.insert(AllocationDomain(0), ())?;
             let id = target.entity();
-            let queue = scope.spawn(AllocationDomain(0), EmptyQueue::<()>::new())?;
+            let queue = scope.insert(AllocationDomain(0), EmptyQueue::<()>::new())?;
             let queue_id = queue.entity();
             scope
                 .get_mut::<EntityQueue<()>>(queue_id)?
@@ -102,7 +101,7 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_spawn() {
                 .is_none());
             let bundle =
                 StrongArrayInput::<1, ()>::new([popped]).map_err(|rejected| rejected.error)?;
-            let owner = scope.spawn(AllocationDomain(0), bundle)?;
+            let owner = scope.insert(AllocationDomain(0), bundle)?;
             Ok((id, queue.forget(), owner.forget()))
         })
         .unwrap();
@@ -123,7 +122,7 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_spawn() {
 
 #[test]
 fn scope_changes_archetype_without_leaving_maintenance_on_success_or_error() {
-    use pi_ecs_core::error::{classified_error, EcsError, ErrorKind};
+    use pi_ecs_types::error::{classified_error, EcsError, ErrorKind};
     let mut world = World::new().unwrap();
     let table = world
         .register_component::<TableValue>(StoragePolicy::TableEligible)
@@ -134,7 +133,7 @@ fn scope_changes_archetype_without_leaving_maintenance_on_success_or_error() {
     world.register_table(&[table]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(AllocationDomain(0), ComponentValue(TableValue(8)))
+        .insert(AllocationDomain(0), ComponentValue(TableValue(8)))
         .unwrap()
         .forget();
     let before = world.read_change_tick();

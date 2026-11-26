@@ -13,7 +13,7 @@ pub enum ParamAccess {
     Exclusive(Vec<ParamAccess>),
 }
 /// # 用途
-/// 可在 ParamSet 内反复短借的参数，包括即时 Spawn/Alter、查询、资源与通知 Reader。
+/// 可在 ParamSet 内反复短借的参数，包括即时 Insert/Alter、查询、资源与通知 Reader。
 /// # Safety
 /// Item 及所有派生引用/物理视图必须受成员短借限制；State/Pending 不留跨切换缓冲引用。
 /// 每次取参前 rebind 同步当前结构，不增加静态权限，不提交旧成员或重新初始化登记。
@@ -30,7 +30,7 @@ pub unsafe trait SequentialParam: SystemParam {
     unsafe fn rebind<'r>(
         state: &mut Self::State,
         context: SystemRunContext<'r>,
-    ) -> Result<SystemRunContext<'r>, pi_ecs_core::error::EcsError>;
+    ) -> Result<SystemRunContext<'r>, pi_ecs_types::error::EcsError>;
 }
 /// 参数集描述：两项起步，后续元组扩展复用相同短借用规则。
 pub struct ParamSet<P>(
@@ -131,7 +131,7 @@ mod value_context_compile_checks {
         state: &'r mut (A::State, B::State),
         pending: &'r mut (A::Pending, B::Pending),
         context: SystemRunContext<'r>,
-    ) -> Result<(A::Item<'r>, B::Item<'r>), pi_ecs_core::error::EcsError> {
+    ) -> Result<(A::Item<'r>, B::Item<'r>), pi_ecs_types::error::EcsError> {
         let first = context.child(0)?;
         let second = context.child(1)?;
         Ok((
@@ -142,7 +142,7 @@ mod value_context_compile_checks {
     // ParamSet 成员描述来自 self，但按值交出；返回仍由 self 的独占短借约束。
     unsafe fn first<'r, A: SequentialParam, B: SequentialParam>(
         set: &'r mut ParamSetItem<'_, '_, A, B>,
-    ) -> Result<A::Item<'r>, pi_ecs_core::error::EcsError> {
+    ) -> Result<A::Item<'r>, pi_ecs_types::error::EcsError> {
         let context = unsafe { set.context.exclusive_child(0)? };
         Ok(unsafe { A::fetch(&mut *set.first, &mut *set.first_pending, context) })
     }

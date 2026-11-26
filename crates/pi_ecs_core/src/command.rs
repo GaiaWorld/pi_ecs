@@ -1,12 +1,12 @@
 //! World 命令适配；队列服务由 pi_ecs_command 单源定义。
 #[path = "command_inner.rs"]
 mod command_inner;
-use crate::{error::EcsError, world::World};
-pub use pi_ecs_command::command::*;
+use crate::world::World;
+use pi_ecs_command::command::*;
+use pi_ecs_types::error::EcsError;
 impl World {
     /// # 用途
     /// 从原 CommandHub 查询 C 的队列状态，供静止点或根运行的无活参数边界使用。
-    #[cfg(feature = "rc")]
     pub fn command_queue_status<C: Send + 'static>(&self) -> Result<CommandQueueStatus, EcsError> {
         self.command_queue_status_inner::<C>()
     }
@@ -20,7 +20,7 @@ impl World {
     ) -> Result<(), EcsError> {
         Self::command_register_inner::<C>(self, capacity)
     }
-    /// 返回捕获当前 epoch 的发送端，未登记或关闭返回错误，不隐式登记。
+    /// 返回当前队列的发送端，未登记或关闭返回错误，不隐式登记。
     pub fn command_sender<C: Send + 'static>(&self) -> Result<CommandSender<C>, EcsError> {
         Self::command_sender_inner::<C>(self)
     }

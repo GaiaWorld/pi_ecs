@@ -5,15 +5,12 @@ use crate::ptr::{OwningPtr, Ptr, PtrMut};
 use pi_ecs_types::component::ComponentId;
 use pi_ecs_types::entity::Entity;
 use pi_ecs_types::error::EcsError;
-#[cfg(not(feature = "rc"))]
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 /// 稀疏一级目录固定页容量（出生分区条目数）；Pages 要求非零二次幂。
 /// 每页 64 个分区条目；DOMAIN_BITS=12 的 4096 个分区共 64 页。
 pub const SPARSE_PAGE: usize = 64;
 /// 单组件稀疏存储接口，调用方先校验身份并准备空间；执行失败直接 panic。
 /// 同一稀疏位置的冲突操作由调用者保证不重叠；系统调度的冲突管理负责满足此前提。
-/// 共享读取只依赖 Release/Acquire 发布和稳定槽地址，不持有额外 guard：
-/// 非 rc 分段地址稳定，段增长不搬移旧槽；rc 增长需要独占，借用期内无法增长。
+/// 查询期间目录和 owner 冻结；结构修改要求独占借用。
 /// 写入必须持有互斥授权；移出必须证明无冲突借用。本后端不做逐槽冲突检测/仲裁。
 pub trait SparseSet {
     /// 返回本存储组件编号，不改变状态。
@@ -33,8 +30,7 @@ pub trait SparseSet {
 }
 /// 两级稀疏数组；一级按出生分区寻址，二级 RawArr 直接按分区内本地槽索引寻址。
 /// 不拼接域和槽，不引入固定 B 分块；代际不参与寻址，以槽元数据的完整 Entity 校验。
-/// 多线程配置一级必须使用 Pages，不以固定域数为理由改用 Vec；rc 单线程一级才使用 Vec。
-/// P 为 Pages 的物理页长，非零二次幂；后端固定取 SPARSE_PAGE，不由组件单独配置。
+/// 一级目录只在独占维护时增长。
 pub(crate) struct RawSparseArray<const P: usize> {
     /// 一级目录按出生分区编号索引；分区条目按需初始化，不默认构造业务组件。
     pub(crate) directory: SparseArrayDirectory<P>,
@@ -52,59 +48,28 @@ impl SparseElement for Option<pi_ecs_types::change_detection::ChangeTick> {
 }
 /// owner null 同时代表尚未发布/已退休；不另存发布状态数组，不据 null 判断洞可复用。
 /// pi_key::KeyData::as_ffi/from_ffi 无损转换完整键，null 编码是 u64::MAX，不是零。
-/// 非 rc 目标需要原生 64 位原子；不支持时的目标策略仍待定，不以锁模拟无锁保证。
 pub(crate) struct SparseOwner {
-    /// 两种模式统一保存完整键编码，显式初始化为 u64::MAX，不使用零。
-    #[cfg(feature = "rc")]
+    /// 保存完整键编码，显式初始化为 u64::MAX，不使用零。
     pub(crate) key: u64,
-    /// 非 rc 为 AtomicU64；Release/Acquire 只在本模式生效。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) key: AtomicU64,
 }
 /// 稀疏位置到紧凑 owner 下标的槽；合法值为 0..u32::MAX，u32::MAX 唯一表示不可用。
-/// 不存运行时判别码：rc 为普通 u32，非 rc 为原子 u32。
 /// 发布约定：先填组件值/tick/owner，再发布 owner，最后发布本下标；
 /// 点查先读下标，再读 owner 并核对完整 Entity；删除先失效本下标。
 pub(crate) struct SparseDenseIndex {
-    /// rc 显式初始化为 u32::MAX；独占写入，无原子开销。
-    #[cfg(feature = "rc")]
+    /// 显式初始化为 u32::MAX；独占写入，无原子开销。
     pub(crate) index: u32,
-    /// 非 rc 显式初始化为 u32::MAX；Acquire 读、Release 写，删除先失效。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) index: AtomicU32,
-}
-/// 非 rc 待整理列表；当前使用本地 pi_append_vec，不自行实现链表。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct PendingSparseRemovals {
-    /// 每项为退休紧凑下标，不是 Entity；同一活成员删除只登记一次，旧洞 compact 前不复用。
-    /// 当前依赖 push 使用短提交锁，不是无锁写入；只串行化记录追加，不保护本库组件值/映射。
-    /// len 是已发布前缀，但 compact/清空仍必须等所有追加者收束，不能只观察长度替代等待。
-    pub(crate) indices: pi_append_vec::AppendVec<usize>,
 }
 /// 组件成员集合的唯一拥有者；仅 SparseArray<Entity> 持有，值和 tick 数组不复制本结构。
 pub(crate) struct SparseOwners<const P: usize> {
     /// 紧凑完整 Entity/发布标记；null 为未发布或退休，反向映射单一来源。
-    pub(crate) dense: pi_arr::Arr<SparseOwner>,
-    /// 域/槽到紧凑下标的两级数组；非 rc 一级必须 Pages，二级 RawArr 保存原子 u32 槽。
+    pub(crate) dense: pi_arr::SegmentedArr<SparseOwner>,
     /// 编码遵守 SparseDenseIndex；本数组仅存映射，不再包含自己的成员集合。
     pub(crate) indices: RawSparseArray<P>,
     /// 预留上界而非有效前缀，最多 u32::MAX 项。
-    /// 退休洞 compact 前仍占范围，不回绕、不分配空码、不隐式整理。
-    #[cfg(feature = "rc")]
     pub(crate) len: usize,
-    /// 非 rc 使用原子长度，支持并发预留；rc 使用普通 usize。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) len: AtomicUsize,
-    /// 唯一待整理退休下标列表；rc 编译期消除，不保留无用列表字段。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) pending_removals: PendingSparseRemovals,
 }
 impl<const P: usize> SparseOwners<P> {
-    /// 在独占安全收束点整理本集合的非 rc 待删除洞，联合更新 dense/indices/len。
-    /// 非 rc：全部追加线程退出后读取退休下标、跳过失效尾项，用存活尾 Entity 填洞并修复下标。
-    /// 完成后才清理记录及截短范围；此前不复用任何旧洞，不搬移组件值、不承诺组件值连续化。
-    /// rc：空操作，不分配、不修改映射；删除已立即用尾部 owner 填洞、修复下标并缩短范围。
-    /// 全过程须结束受影响借用，保持业务 tick/通知不变；提交失败停止，不假成功。
+    /// 删除已同步填补 owner 表，整理不需要再次移动。
     pub(crate) fn compact(&mut self) {
         Self::compact_inner(self)
     }
@@ -112,7 +77,7 @@ impl<const P: usize> SparseOwners<P> {
 /// 类型化两级数组，复用 RawSparseArray 的布局、分配和域/槽寻址，不复制算法。
 /// T 的有效值/空槽及析构规则须由类型化接口约束，不能只凭 Layout 将任意字节转换为 T。
 pub(crate) struct SparseArray<T: SparseElement, const P: usize> {
-    /// 擦除存储的真实拥有者，二级仍统一使用 pi_arr::RawArr。
+    /// 擦除存储的真实拥有者，二级仍统一使用 pi_arr::SegmentedRawArr。
     pub(crate) storage: RawSparseArray<P>,
     /// Entity 对应 SparseOwners，ChangeTick 对应零大小 ()；值/tick 不再复制长度、紧凑表或退休记录。
     pub(crate) members: T::Members<P>,
@@ -130,8 +95,7 @@ pub(crate) struct SparseArraySparseSet<const P: usize> {
     /// 必存的完整身份数组，同时承担紧凑反向映射；Lookup-only 也不省略，不增加注册开关。
     /// owners.members.dense 在 0..len 的已发布活项保存完整 Entity；未发布/退休位置不可读取。
     /// 由已发布 Entity 解码出生分区/本地槽修复稀疏反向下标，compact 后恢复紧凑前缀。
-    /// 非 rc 删除仅失效/登记无锁待整理链表，compact 才用尾 Entity 补洞并修复下标。
-    /// rc 删除立即用尾部 owner 填洞并修复下标、缩短范围，compact 为空；不搬移组件值。
+    /// 删除立即用尾部 owner 填洞并修复下标、缩短范围，compact 为空；不搬移组件值。
     pub(crate) owners: SparseArray<Entity, P>,
     /// 仅 Added 跟踪启用时存在；活槽为 Some(ChangeTick)，空槽不得读取。
     pub(crate) added: Option<SparseArray<Option<pi_ecs_types::change_detection::ChangeTick>, P>>,
@@ -187,33 +151,11 @@ impl<const P: usize> SparseSet for SparseArraySparseSet<P> {
 #[derive(Default)]
 pub(crate) struct SparseArrayDomain {
     /// None 尚未创建分区内值数组；Some 的索引直接为实体本地槽索引，无固定块容量。
-    /// rc 增长可搬移旧值，增长前结束受影响借用，增长后重绑 fetch 地址。
+    /// 分段增长保留已分配槽地址；目录变更仍需维护授权。
     /// 空槽为擦除 MaybeUninit 语义；活组件经 ECS 释放，RawArr 不重复析构。
-    pub(crate) values: Option<pi_arr::RawArr>,
+    pub(crate) values: Option<pi_arr::SegmentedRawArr>,
 }
-// 有效槽由稀疏下标/owners.members.dense 双向一致性及完整身份匹配定义，不以分配状态判断。
-// 插入追加完整 Entity；非 rc 移除只失效并无锁登记，compact 再填洞/修复，无独立反向地址表。
-// 不增加结构修改锁；并发删除不交换尾项。无锁登记、追加/发布与安全截点的原子协议按以下约定：
-// - 预留计数只分配下标，不产生可读成员；owner 槽先初始化为 null，稀疏下标先置 u32::MAX；
-// - 填好组件值、完整 owner、启用的 tick 及双向映射后 Release 发布 owner，再 Release 发布下标；
-// - 点查 Acquire 读下标，再 Acquire 读 owner 并核对完整 Entity；不匹配或未发布则缺失；
-// - 删除先失效下标，再置空 owner 并登记退休下标；旧洞 compact 前不复用；
-// - 多写者可乱序完成，不以最后预留下标或裸长度假定此前全部完成；
-// - 可恢复准备错误在认领前返回；认领后失败不得伪发布/读取未初始化项，不复用该位置；
-// - compact/捕获等待全部写者及借用收束，不能用预留长度替代收束证明；
-// - rc 顺序完成安装后更新有效范围，不新增并发发布成本。
-// 相同身份重复插入拒绝；不同代际残留活值是内部一致性错误，不自动覆盖/析构。
-// 移除撤销活状态并交接一次 OwningPtr；责任消费前不能覆盖原槽，Removed 独立保活旧值。
-// 一级页面存在不代表二级域已初始化，二级槽已分配也不代表包含活组件。
-/// 默认版使用 pi_buckets::Pages；rc 版由本库提供 Vec 一级目录，不借用并发 Pages。
-/// 非 rc 多线程必须使用 Pages；既有页面不搬迁，初始化冲突由调用者/ECS 排除。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct SparseArrayDirectory<const P: usize> {
-    /// 按出生分区寻址的稳定页面，不新增分区初始化锁。
-    pub(crate) pages: pi_buckets::Pages<SparseArrayDomain, P>,
-}
-/// rc 一级由本库使用 Vec；P 只为统一类型形状，不参与索引或 Vec 分配策略。
-#[cfg(feature = "rc")]
+// 完整 owner 键决定活值；空分配和准备槽均不可读。
 pub(crate) struct SparseArrayDirectory<const P: usize> {
     /// 按出生分区寻址；增长前结束旧条目借用，增长允许搬移。
     pub(crate) entries: Vec<SparseArrayDomain>,
@@ -226,16 +168,14 @@ pub enum SparseSetStorage {
 }
 impl SparseSetStorage {
     /// # 用途
-    /// RC 结构安装前准备空值槽、全部已启用 Added/Changed 槽及 owner 空标记；不发布活值。
+    /// 结构安装前准备空值槽、全部已启用 Added/Changed 槽及 owner 空标记；不发布活值。
     /// 普通失败发生在源值仍持责时，可保留空容量，不改变旧活值及已发布 owner；禁止复用旧视图。
-    #[cfg(feature = "rc")]
     pub fn prepare_tracked(&mut self, entity: Entity) -> Result<(), EcsError> {
         self.prepare_tracked_inner(entity)
     }
     /// # 用途
     /// 为完整活身份复制当前 tick；缺失 None，未启用项为 None，启用而缺槽属于内部故障。
     /// 结构搬移须在移出值前取得此快照，不保留 tick 引用。
-    #[cfg(feature = "rc")]
     pub fn ticks(&self, entity: Entity) -> Option<pi_ecs_types::change_detection::ComponentTicks> {
         self.ticks_inner(entity)
     }
@@ -244,7 +184,6 @@ impl SparseSetStorage {
     /// 新增的启用项均为结构操作 tick，共有值搬移逐项保留源快照，不重新赋当前 tick。
     /// 移值前验证身份、类型、准备状态和 tick 形状；开始移值后无分配地写值、写 tick，最后发布 owner。
     /// 安装期异常由 core 标停并依局部进度清偿，不返回普通错误或重复析构，源分配仍由调用者管理。
-    #[cfg(feature = "rc")]
     pub fn insert_tracked(
         &mut self,
         entity: Entity,
@@ -344,22 +283,6 @@ impl<const P: usize> SparseOwners<P> {
         Self::new_inner()
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Default for PendingSparseRemovals {
-    /// # 用途
-    /// 创建本类型规范空状态，不安装业务活值或分配实体身份。
-    fn default() -> Self {
-        Self::default_inner()
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<const P: usize> SparseArrayDirectory<P> {
-    /// 创建空分区目录；页面按需初始化。
-    pub(crate) fn new() -> Self {
-        Self::new_inner()
-    }
-}
-#[cfg(feature = "rc")]
 impl<const P: usize> SparseArrayDirectory<P> {
     /// 创建空分区目录；分区条目按需增长。
     pub(crate) fn new() -> Self {

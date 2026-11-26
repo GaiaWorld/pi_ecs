@@ -2,14 +2,12 @@
 #[path = "app_inner.rs"]
 mod app_inner;
 use crate::plugin::Plugin;
-use pi_ecs_core::{error::EcsError, world::World};
-#[cfg(feature = "rc")]
+use pi_ecs_core::world::World;
 use pi_ecs_schedule::inter_frame::{
     FrameBudget, InterFrameTarget, QueuePriority, ReadyRun, SystemFlow,
 };
 use pi_ecs_schedule::schedule::Schedule;
-#[cfg(not(feature = "rc"))]
-use pi_share::Share;
+use pi_ecs_types::error::EcsError;
 use std::any::TypeId;
 /// 类型化调度标签，仅进程内有效，不是序列化身份。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,15 +37,13 @@ pub(crate) enum AppState {
     Failed,
 }
 /// # 用途
-/// RC App 运行展开守卫，只借生命周期字段；先于 World 根会话建立，最后释放。
-#[cfg(feature = "rc")]
+/// App 运行展开守卫，只借生命周期字段；先于 World 根会话建立，最后释放。
 pub(crate) struct AppRunGuard<'a> {
     /// 来源 App 的 Ready 状态，独占字段借用，不借 World/调度或整个 App。
     pub(crate) state: &'a mut AppState,
     /// 正常返回含 Err 后显式置位；未完成退出一律 Failed，不吞 panic。
     pub(crate) completed: bool,
 }
-#[cfg(feature = "rc")]
 impl AppRunGuard<'_> {
     /// # 用途
     /// stopped 为根会话退出后的 World::is_stopped；健康普通 Err 保持 Ready，停止则 Failed。
@@ -56,7 +52,6 @@ impl AppRunGuard<'_> {
         self.complete_inner(stopped)
     }
 }
-#[cfg(feature = "rc")]
 impl Drop for AppRunGuard<'_> {
     /// # 用途
     /// 未完成展开记 Failed，已完成无动作；不调用用户代码或再次 panic。
@@ -83,17 +78,12 @@ pub(crate) struct InstalledPlugin {
 }
 /// 一个 App 管一个 World；游戏/渲染各一 App，服务器无需渲染 App。
 pub struct App {
-    /// RC 直接拥有唯一 World；运行时与 schedules 拆分独占借用，不复制共享所有权。
+    /// 直接拥有唯一 World；运行时与 schedules 拆分独占借用，不复制共享所有权。
     /// 长期参数只保留逻辑身份/计划，不保留 World 自引用地址；运行句柄限于本次借用。
-    #[cfg(feature = "rc")]
     pub(crate) world: World,
-    /// 非 RC 稳定分配并保活；不公开可替换 Share 或不受控解包入口。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) world: Share<World>,
     /// 命名调度；Schedule 当前直接拥有 Stage/Executor，App 不另存重复阶段表。
     pub(crate) schedules: Vec<(ScheduleLabel, Schedule)>,
     /// App 所有的帧间图；复用唯一 World，关闭时先清偿图再关闭 World。
-    #[cfg(feature = "rc")]
     pub(crate) inter_frame: SystemFlow,
     /// 按成功安装顺序保留插件配置；业务运行数据归资源、组件或 Local。
     pub(crate) plugins: Vec<InstalledPlugin>,
@@ -124,7 +114,7 @@ impl WorldConfig<'_> {
     pub fn register_table(
         &mut self,
         components: &[pi_ecs_core::component::ComponentId],
-    ) -> Result<pi_ecs_core::entity::ArchetypeId, EcsError> {
+    ) -> Result<pi_ecs_types::entity::ArchetypeId, EcsError> {
         self.world.register_table(components)
     }
     /// # 用途
@@ -136,7 +126,6 @@ impl WorldConfig<'_> {
     }
     /// # 用途
     /// 登记空多例资源集合，不领取生产者资格。
-    #[cfg(feature = "rc")]
     pub fn register_multi_resource<T: Send + Sync + 'static>(
         &mut self,
     ) -> Result<pi_ecs_core::resource::ResourceId, EcsError> {
@@ -155,7 +144,7 @@ impl WorldConfig<'_> {
     /// 登记命令队列与容量，不领取消费资格。
     pub fn register_command<C: Send + 'static>(
         &mut self,
-        capacity: pi_ecs_core::command::CommandCapacity,
+        capacity: pi_ecs_command::command::CommandCapacity,
     ) -> Result<(), EcsError> {
         self.world.register_command::<C>(capacity)
     }
@@ -163,7 +152,6 @@ impl WorldConfig<'_> {
 impl App {
     /// # 用途
     /// 仅 Building/Finishing 配置帧间入口、消费者及通知；返回借用不开放 World。
-    #[cfg(feature = "rc")]
     pub fn inter_frame_mut(
         &mut self,
     ) -> Result<pi_ecs_schedule::inter_frame::FlowConfig<'_>, EcsError> {
@@ -173,7 +161,6 @@ impl App {
     /// # 用途
     /// Ready/Idle 时立即从 target 启动一轮，App 内部借用所属 World；异源目标拒绝。
     /// 本次 input 可是一整批拥有值；同线程不允许重入，忙碌不转为隐式入队。
-    #[cfg(feature = "rc")]
     pub fn dispatch<I: 'static>(
         &mut self,
         target: &InterFrameTarget<I>,
@@ -185,17 +172,15 @@ impl App {
     /// # 用途
     /// 将 command 投入 World 已有类型化队列，不执行系统。拒绝时交还原值。
     /// 帧推期间产生的拥有型 RPC 完成消息经宿主交付；不要求在帧推调用栈里重借 App。
-    #[cfg(feature = "rc")]
     pub fn post<C: Send + 'static>(
         &mut self,
         command: C,
-    ) -> Result<(), pi_ecs_core::command::CommandSendError<C>> {
+    ) -> Result<(), pi_ecs_command::command::CommandSendError<C>> {
         self.post_inner(command)
     }
 
     /// # 用途
     /// 组装期或 Ready/Idle 为已绑定的 C 修改五级优先级，未设置默认中。
-    #[cfg(feature = "rc")]
     pub fn set_queue_priority<C: Send + 'static>(
         &mut self,
         priority: QueuePriority,
@@ -206,14 +191,12 @@ impl App {
     /// # 用途
     /// Ready/Idle 的帧间入口；budget 已到或进入让行窗则不消费消息，否则最多选一个入口跑完。
     /// 宿主负责采样时钟、驱动帧推及再次调用；本方法不抢占已启动轮次。
-    #[cfg(feature = "rc")]
     pub fn run_next_ready(&mut self, budget: FrameBudget) -> Result<ReadyRun, EcsError> {
         self.run_next_ready_inner(budget)
     }
 
     /// # 用途
     /// 在 App 自有 World 上显式运行 label 的阶段序列；允许重复同一阶段，按 run 的状态协议收束。
-    #[cfg(feature = "rc")]
     pub fn run_stages(
         &mut self,
         label: ScheduleLabel,
@@ -222,11 +205,10 @@ impl App {
         self.run_stages_inner(label, stages)
     }
     /// # 用途
-    /// RC 宿主仅 Ready/World Idle 下补齐或替换已登记 T，返回旧值所有权；不登记新类型。
+    /// 宿主仅 Ready/World Idle 下补齐或替换已登记 T，返回旧值所有权；不登记新类型。
     /// label/调度无关；错误不自动运行系统，状态/类型前置拒绝不改资源，value 按普通拥有值释放。
     /// tick/恢复能力及替换语义沿 World::insert_resource，不改变稳定编号，不使排序失效。
     /// 用于修正缺必需资源等准备错误；不开放整份可变 World，停止态拒绝。
-    #[cfg(feature = "rc")]
     pub fn insert_resource<T: Send + Sync + 'static>(
         &mut self,
         value: T,
@@ -234,12 +216,11 @@ impl App {
         self.insert_resource_inner(value)
     }
     /// # 用途
-    /// RC 宿主在 Ready 且 World Idle 时向 label/stage 登记 system；不重新开放类型/Table/插件配置。
+    /// 宿主在 Ready 且 World Idle 时向 label/stage 登记 system；不重新开放类型/Table/插件配置。
     /// 标签/阶段/状态前置拒绝不改登记，身份冲突由 Stage::add_system 检查；消费 system，不初始化。
     /// 只接收未初始化实例；拒绝时返回原 system 及错误。
     /// 成功返回稳定槽位并使阶段排序失效，下一次准备初始化；新参数只能使用已有冻结登记。
     /// 初始化失败遵守 System::initialize 失败协议，不撤销已成功登记，不自动重建实例。
-    #[cfg(feature = "rc")]
     pub fn add_system<S: pi_ecs_schedule::stage::StageSystemBound + 'static>(
         &mut self,
         label: ScheduleLabel,
@@ -249,11 +230,10 @@ impl App {
         self.add_system_inner(label, stage, system)
     }
     /// # 用途
-    /// RC 宿主在 Ready 且 World Idle 时注销 label/stage/system，内部拆分借用 World 与 Schedule。
+    /// 宿主在 Ready 且 World Idle 时注销 label/stage/system，内部拆分借用 World 与 Schedule。
     /// 标签/阶段/未知系统/状态前置拒绝不改排序；已注销幂等，主体遵守 Stage::unregister_system。
     /// 正常清偿诊断返回 Err 但系统已注销，App 可继续；内部故障/panic 停止，不以 Err 隐藏未清责任。
     /// 不返回 &mut World，不运行维护；Failed 下清理使用 close，不从本入口恢复运行。
-    #[cfg(feature = "rc")]
     pub fn unregister_system(
         &mut self,
         label: ScheduleLabel,
@@ -263,18 +243,16 @@ impl App {
         self.unregister_system_inner(label, stage, system)
     }
     /// # 用途
-    /// RC 在 World Idle/Stopped 且无活参数时关闭；Closed 幂等，Running/维护/Closing 前置拒绝。
+    /// 在 World Idle/Stopped 且无活参数时关闭；Closed 幂等，Running/维护/Closing 前置拒绝。
     /// 先进入 Closing，按调度/阶段/系统登记顺序注销所有参数，释放 Local/生产者/订阅。
     /// 同源帧间图与阶段入口图也须在 World 仍存活时清偿；功能接通后沿用首错继续协议。
     /// 正常注销诊断继续收齐其他系统，清空调度及插件配置后调用 World::close；保留首个诊断返回。
     /// 注销过程中 World 元数据和存储必须存活；不运行系统、命令、flush 或 settle。
     /// 完成后进入 Closed；内部故障或析构 panic 标记 Failed/Stopped，不重试已消费状态。
-    #[cfg(feature = "rc")]
     pub fn close(&mut self) -> Result<(), EcsError> {
         self.close_inner()
     }
     /// # 用途
-    /// 接管 world，进入 Building；RC 直接保存其所有权，非 RC 沿用 Share 稳定分配。
     /// 不安装插件或运行系统；构建后不提供提取/替换 World 的入口。
     /// 仅接管开放、未冻结且无外部订阅、查询登记或活命令接收者的 World；拒绝归还原 World 及诊断。
     /// 已取得的命令发送端不阻止接管。
@@ -359,7 +337,7 @@ impl App {
     /// 再次显式调用从该 Schedule 开头作为新一轮执行，不是失败位置续跑；可能再次运行先前成功系统。
     /// World::is_stopped 为真则 Failed；不按 EcsError 字符串判断。panic 由展开守卫记 Failed 并原样传播。
     /// 不自动运行其他调度、重演、网络或渲染，无内置 update 主循环。
-    /// RC 拆分借用自身 world 与选中的 schedule，以 &mut World 调用 Schedule::run，借用限本次运行。
+    /// 拆分借用自身 world 与选中的 schedule，以 &mut World 调用 Schedule::run，借用限本次运行。
     /// 不克隆 World 所有权、不取出替换占位 World，不缓存跨运行 World 地址或业务缓冲地址。
     /// 查询状态的同源冻结容器根缓存沿 core 的独立契约，不由 App 缓存运行授权。
     pub fn run(&mut self, label: ScheduleLabel) -> Result<(), EcsError> {
@@ -372,7 +350,6 @@ impl App {
         Self::run_inner(self, label)
     }
 }
-#[cfg(feature = "rc")]
 impl Drop for App {
     /// # 用途
     /// 自动复用 close 的注销再关闭顺序；关闭失败无法完整清偿、残留 Closing 或析构 panic 时 abort。

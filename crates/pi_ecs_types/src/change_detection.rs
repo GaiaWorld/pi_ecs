@@ -6,16 +6,16 @@ mod change_detection_inner;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct ChangeTick(
-    /// 非零 u64 时钟，合法范围 1..=u64::MAX；耗尽停止模拟并报错，不静默回绕；恢复按历史分配进度继续。
-    pub(crate) std::num::NonZeroU64,
+    /// 非零 u32 时钟，合法范围 1..=u32::MAX；耗尽停止模拟并报错，不静默回绕。
+    pub(crate) std::num::NonZeroU32,
 );
 impl ChangeTick {
     /// 从非零值构造；零值在类型上不可表示。
-    pub fn new(value: std::num::NonZeroU64) -> Self {
+    pub fn new(value: std::num::NonZeroU32) -> Self {
         Self::new_inner(value)
     }
-    /// 返回底层非零 u64，用于窗口比较与恢复进度。
-    pub fn get(self) -> u64 {
+    /// 返回底层非零 u32，用于窗口比较与恢复进度。
+    pub fn get(self) -> u32 {
         self.get_inner()
     }
 }

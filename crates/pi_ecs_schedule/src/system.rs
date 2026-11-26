@@ -5,8 +5,8 @@ use crate::system_param::{ParamRegistration, SystemParam};
 use pi_ecs_core::{
     access::{ResolvedAccess, RunAccess},
     change_detection::{ChangeTick, ChangeWindow},
-    error::EcsError,
 };
+use pi_ecs_types::error::EcsError;
 use std::any::{Any, TypeId};
 
 /// 本次调用的输入模式；引用仅借上游拥有值，不借 World。
@@ -278,7 +278,6 @@ pub trait System: private::Sealed {
     /// 输入协议须在参数借用前校验；失败无输出，不推进 last_run，不补运行。
     /// # Safety
     /// 持有同源最新准备、刚分配的 this_run 和唯一串行执行权，无其他活参数借用。
-    #[cfg(feature = "rc")]
     unsafe fn run_with_input(
         &mut self,
         world: &mut pi_ecs_core::world::World,
@@ -288,7 +287,6 @@ pub trait System: private::Sealed {
     /// # 用途
     /// 在冻结且同源的 world 中从已初始化参数生成用于计划分析的声明树；不要求 prepare 成功。
     /// 不绑定值、检查必需资源实例是否存在或改变运行缓存；错误使候选计划不可用，不改变已有运行授权。
-    #[cfg(feature = "rc")]
     fn planning_declaration(
         &self,
         world: pi_ecs_core::world::WorldRef<'_>,
@@ -296,7 +294,6 @@ pub trait System: private::Sealed {
     /// # 用途
     /// 将已初始化同源状态的声明按 logical 展开，保留真实参数的匹配和范围，不要求 prepare 成功。
     /// 调用者先以 planning_declaration 校验来源并从同一 World 构建 logical；不产生运行授权。
-    #[cfg(feature = "rc")]
     fn planning_ordering_access(
         &self,
         logical: &pi_ecs_core::access::OrderingArchetypes,
@@ -317,7 +314,6 @@ pub trait System: private::Sealed {
     /// 不重新排序/初始化/分配 tick；准备无效或来源不符拒绝，不调用用户函数。
     /// # Safety
     /// 调用者持唯一串行运行权，准备已成功，tick 属于本 World 本次派发，无其他活参数引用。
-    #[cfg(feature = "rc")]
     unsafe fn run_prepared(
         &mut self,
         world: &mut pi_ecs_core::world::World,
@@ -374,7 +370,7 @@ pub(crate) enum FunctionSystemState<P: SystemParam> {
     Initialized {
         /// 首次成功初始化所属 World 的非复用身份，包含零参数/纯 Local 系统；不是地址或布局代次。
         /// 后续初始化/准备/运行/注销先核对；异源拒绝不能消费状态或解除原登记。
-        world_identity: u64,
+        world_binding: pi_ecs_core::world::WorldBinding,
         /// 每参数位置的长期状态，不包含本次运行借用。
         state: P::State,
         /// 最近一次阶段准备是否成功；准备开始即失效，成功后才允许运行。
@@ -404,7 +400,7 @@ pub struct FunctionSystem<F, P: SystemParam, Marker = P> {
     pub(crate) state: FunctionSystemState<P>,
     /// 仅成功执行及完成提交后推进；None 表示尚未成功运行。
     pub(crate) last_run: Option<ChangeTick>,
-    // RC 使用 core::unsafe_world_cell 的统一句柄与 SystemSession；普通参数不持独立字段能力包。
+    // 使用 core::unsafe_world_cell 的统一句柄与 SystemSession；普通参数不持独立字段能力包。
     // panic 按 Rust 展开释放拥有型工作区；擦除存储仍须记录初始化责任，不另造通用恢复状态机。
 }
 impl<F, P: SystemParam, Marker> private::Sealed for FunctionSystem<F, P, Marker> {}
@@ -426,7 +422,6 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
     /// 复用参数生命周期执行带输入的普通函数，结束授权之后才交付输出。
     /// # Safety
     /// 调用者持同源有效准备与唯一串行运行权。
-    #[cfg(feature = "rc")]
     unsafe fn run_with_input(
         &mut self,
         world: &mut pi_ecs_core::world::World,
@@ -440,7 +435,6 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
     }
     /// # 用途
     /// 从同源初始化状态取得计划声明，不绑定运行数据。
-    #[cfg(feature = "rc")]
     fn planning_declaration(
         &self,
         world: pi_ecs_core::world::WorldRef<'_>,
@@ -450,7 +444,6 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
 
     /// # 用途
     /// 在同源逻辑全集展开已初始化系统的静态排序访问。
-    #[cfg(feature = "rc")]
     fn planning_ordering_access(
         &self,
         logical: &pi_ecs_core::access::OrderingArchetypes,
@@ -458,7 +451,6 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
         self.planning_ordering_access_inner(logical)
     }
 
-    #[cfg(feature = "rc")]
     /// # 用途
     /// 在根 Running 内执行已准备系统；会话成功后才推进上次运行观察点。
     /// # Safety
@@ -469,7 +461,7 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
         this_run: ChangeTick,
     ) -> Result<(), EcsError> {
         /* 设计已确认：
-        先核对 Initialized.world_identity 与来源 World，再检查准备有效；拆分借用 prepared_access、function 与参数 state。
+        先核对 Initialized.world_binding 与来源 World，再检查准备有效；拆分借用 prepared_access、function 与参数 state。
         window 使用 self.last_run 和 this_run；以完整树调用 World::system_scope。
         会话内构造按值轻量描述，组合参数按位置派生无分配子描述，执行 begin/fetch/call/finish 并清理。
         scope 返回 Err 或 panic 不推进 last_run；只有 scope 成功才写入 this_run。
@@ -498,7 +490,7 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
     /// 消费完整配置并登记本参数责任；失败按参数协议清偿本次部分登记。
     fn initialize(&mut self, registration: &mut ParamRegistration<'_>) -> Result<(), EcsError> {
         /* 设计已确认：
-        已初始化先核对 world_identity，异源原样拒绝，同源返回且不重复登记。
+        已初始化先核对 world_binding，异源原样拒绝，同源返回且不重复登记。
         未初始化消费配置初始化，全部成功后保存 World 身份及 State，prepared=false。
         失败由参数清偿本次部分登记，保存 InitializationFailed，保留其他系统成功结果。
         */
@@ -511,7 +503,7 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
         world: pi_ecs_core::world::WorldRef<'_>,
     ) -> Result<Vec<ResolvedAccess>, EcsError> {
         /* 设计已确认：
-        先核对 Initialized.world_identity，异源原样拒绝；同源才使本次 prepared 失效。
+        先核对 Initialized.world_binding，异源原样拒绝；同源才使本次 prepared 失效。
         登记屏障已经完成；Uninitialized 直接拒绝，不消费配置或新增登记。
         Initialized：先使 prepared 失效；调用参数 prepare 并校验组合，成功才恢复 prepared。
         刷新失败保留长期状态和登记责任，不推进 last_run，可在条件修正后重试。
@@ -538,7 +530,7 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> System
     /// 在静止点清偿同源登记责任；全部成员清理后报告诊断，异源拒绝保留责任。
     fn unregister(&mut self, registration: &mut ParamRegistration<'_>) -> Result<(), EcsError> {
         /* 设计已确认：
-        先核对 Initialized.world_identity，异源不消费状态也不撤销准备；同源确认全部借用收束后撤销准备。
+        先核对 Initialized.world_binding，异源不消费状态也不撤销准备；同源确认全部借用收束后撤销准备。
         Initialized：消费长期状态，委托 P::unregister；其正常返回保证登记全部清偿。
         Uninitialized：只释放未消费配置；InitializationFailed/Unregistered 没有参数登记可重复解除。
         正常清理结束后记 Unregistered，保留原 last_run，不推进变化窗口；向调用者传回清理诊断。
@@ -554,6 +546,6 @@ pub(crate) mod private {
     /// 框架封闭适配边界，避免外部绕过参数声明与运行授权协议。
     pub trait Sealed {}
 }
-// RC 构造与函数签名适配见 SystemBuilder/FunctionSignature，参数注入见 SystemParam，门禁见 World 运行作用域。
+// 构造与函数签名适配见 SystemBuilder/FunctionSignature，参数注入见 SystemParam，门禁见 World 运行作用域。
 // 运行期系统动态增删/启停请求协议延期；首轮只保留既有静止点登记、注销与关闭。
 // World 仅作为参数准备目标，不向用户函数注入任意共享可写 World。

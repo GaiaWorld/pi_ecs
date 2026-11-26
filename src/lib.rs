@@ -8,15 +8,15 @@
 //! #[derive(Bundle)]
 //! struct Related<'a, const N: usize>(#[bundle(nested)] StrongArrayInput<'a, N, ()>);
 //! type Shape = Related<'static, 1>;
-//! fn short_spawn<'v>(mut create: Spawn<'_, Shape>, input: Related<'v, 1>) {
-//!     let _ = create.spawn(input).unwrap();
+//! fn short_insert<'v>(mut create: Insert<'_, Shape>, input: Related<'v, 1>) {
+//!     let _ = create.insert(input).unwrap();
 //! }
 //! fn short_alter<'v>(mut edit: QueryAlter<'_, Entity, (), Shape>, id: Entity, input: Related<'v, 1>) {
 //!     edit.alter(id, input).unwrap();
 //! }
-//! fn configured(_create: Spawn<'_, Shape>) {}
+//! fn configured(_create: Insert<'_, Shape>) {}
 //! let _ = SystemBuilder::new(configured);
-//! let _ = SystemBuilder::with_config(configured, (SpawnConfig { partition: PartitionId(1) },));
+//! let _ = SystemBuilder::with_config(configured, (InsertConfig { partition: PartitionId(1) },));
 //! ```
 //!
 //! 两个独立派生的静态 Bundle 各自生成 Shape；即使组件清单相同，下面的调用也不满足 Shape 约束。
@@ -24,7 +24,7 @@
 //! use pi_ecs::prelude::*;
 //! #[derive(Bundle)] struct Declared;
 //! #[derive(Bundle)] struct Other;
-//! fn wrong(mut spawn: Spawn<'_, Declared>) { let _ = spawn.spawn(Other); }
+//! fn wrong(mut insert: Insert<'_, Declared>) { let _ = insert.insert(Other); }
 //! ```
 //!
 //! Use a named query description to give its results field names:
@@ -55,11 +55,13 @@
 pub use pi_ecs_app as app;
 pub use pi_ecs_app::plugin;
 pub use pi_ecs_core as core;
-pub use pi_ecs_core::{archetype, component, table};
-pub use pi_ecs_core::{entity, entity_store, error, partition, snapshot, snapshot_rules, world};
+pub use pi_ecs_core::{archetype, component};
+pub use pi_ecs_core::{entity_store, partition, snapshot, snapshot_rules, world};
 pub use pi_ecs_partition as partition_systems;
 pub use pi_ecs_schedule as schedule;
 pub use pi_ecs_schedule::{recovery, snapshot::GameSnapshot};
+pub use pi_ecs_storage::table;
+pub use pi_ecs_types::{entity, error};
 /// 常用声明；不产生额外运行状态。
 pub mod prelude {
     pub use pi_ecs_app::{
@@ -70,16 +72,18 @@ pub mod prelude {
     pub use pi_ecs_core::{
         alter::QueryAlter,
         bundle::{Bundle, ComponentValue, SystemBundle},
-        entity::{Entity, PartitionId, TableId, VariantId},
         entity_scope::EntityScope,
-        error::EcsError,
         owned_entity::OwnedEntity,
         query::{Query, QueryData, QueryMut},
         world::{World, WorldPin, WorldWrite},
     };
     pub use pi_ecs_macros::{Bundle, QueryData};
     pub use pi_ecs_schedule::{
+        insert::{Insert, InsertConfig},
         schedule::Schedule,
-        spawn::{Spawn, SpawnConfig},
+    };
+    pub use pi_ecs_types::{
+        entity::{Entity, PartitionId, TableId, VariantId},
+        error::EcsError,
     };
 }

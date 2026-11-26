@@ -1,5 +1,5 @@
 //! 身份出生分区位段的运行期验收；不调用未实现的存储。
-use pi_ecs_core::entity::{
+use pi_ecs_types::entity::{
     domain_bits, slot_index, with_domain_bits, Entity, Key, KeyData, DOMAIN_MASK,
 };
 

@@ -1,7 +1,8 @@
 //! 访问声明与本次授权；组件值权限和容器内存回收分离。
 #[path = "access_inner.rs"]
 mod access_inner;
-use crate::{component::ComponentId, entity::ArchetypeId, error::EcsError};
+use crate::component::ComponentId;
+use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
 /// 单个组件的值访问模式；结构过滤本身不读取组件值。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessMode {
@@ -10,6 +11,7 @@ pub enum AccessMode {
     /// 与重叠范围内的任何读写排斥。
     Write,
 }
+
 /// # 用途
 /// 单个通知流的潜在访问，不含实体范围；不是运行令牌或订阅责任。
 #[derive(Clone, Copy)]
@@ -17,7 +19,7 @@ pub struct NoticeAccess {
     /// 流所属组件，按本 World 冻结编号解释。
     pub component: ComponentId,
     /// Added/Changed/Removed 独立借用单元。
-    pub kind: crate::notification::NoticeKind,
+    pub kind: pi_ecs_types::notification::NoticeKind,
     /// Read 为观察，Write 为潜在发布；与实际开关无关。
     pub mode: AccessMode,
 }
@@ -33,7 +35,7 @@ impl NoticeAccessSource<'_> {
     /// # 用途
     /// visit 同步接收流访问，不分配集合、不修改输入、不查询 World；允许重复项，无顺序承诺。
     /// observations 每项产生对应流 Read；组件值 Write 产生 Changed Write；资源/多例不产流访问。
-    /// Spawn 目标的每个组件与 Alter added 均产生 Added、Changed Write；Alter removed 产生 Removed Write。
+    /// Insert 目标的每个组件与 Alter added 均产生 Added、Changed Write；Alter removed 产生 Removed Write。
     /// 保留值搬移不产生 Changed，过滤/只读值不产生发布。空匹配不删潜在能力。
     /// 此处仅推导：跨系统同流读写/写写排斥、发布先观察；同系统写令牌可轮流短追加，
     /// 不把它们当作同时存活的 &mut 流；同流 Reader 与潜在写参数仍拒绝。
@@ -67,7 +69,7 @@ pub struct AccessDeclaration {
     /// 结构变更声明；源和目标的权限均需覆盖。
     pub structure: StructuralAccess,
     /// 通知观察对应组件/种类；必须与对应范围写入及结构变更排斥，不只是队列读。
-    pub observations: Box<[(ComponentId, crate::notification::NoticeKind)]>,
+    pub observations: Box<[(ComponentId, pi_ecs_types::notification::NoticeKind)]>,
 }
 /// # 用途
 /// 完整参数声明树；保留位置/互斥边界，不由展开权限反推，不扁平合并范围。
@@ -94,11 +96,11 @@ pub enum StructuralAccess {
     /// 不搬移、不增删实体或组件。
     None,
     /// 固定创建声明；没有源，只写完整目标的列、成员和身份位置。
-    Spawn {
+    Insert {
         /// 完整目标组件编号，升序去重；空组合仍会新增实体成员。
         components: Box<[ComponentId]>,
         /// 已登记的固定分区，同时决定出生域和初始位置；排序仍沿现有无分区访问模型。
-        partition: crate::entity::PartitionId,
+        partition: pi_ecs_types::entity::PartitionId,
     },
     /// 固定增删声明；执行前按匹配源/目标展开列、成员与身份位置访问。
     Alter {
@@ -122,10 +124,9 @@ impl AccessDeclaration {
     /// 独立参数的 tick_reads 与同组件值 Write 也按静态范围排斥；内部 Q/F 不拆成两个独立参数再误判。
     /// 本方法不展开实际原型，也不产生执行顺序。
     /// 同系统 Lookup 不读取成员列表；可变 Lookup 按 Q 声明全部潜在值写范围，仍拒绝重叠值别名。
-    /// RC 即时 Spawn/Alter 与任何独立组件 Query/Lookup、Reader 或其他结构写 首版保守冲突；资源/Local 可独立组合。
+    /// 即时 Insert/Alter 与任何独立组件 Query/Lookup、Reader 或其他结构写 首版保守冲突；资源/Local 可独立组合。
     /// 不用不同原型证明兼容：它们可能共享 Table，扩容会使旧组件引用失效。
     /// ParamSet 可轮流获取冲突参数，每次切换释放全部结果及物理 fetch 缓存，再从逻辑编号重新绑定。
-    /// RC 节点池采用每方法内部短借 RefCell，容器对象不持整个池独占引用，不因同池就拒绝不同头。
     /// 组件头仍按值权限检查：相同头重叠读写拒绝，不同头/不同用途类型及单查询不同实体可同时返回。
     /// 通知以 (ComponentId, NoticeKind) 分流授权；只读目录不独占管理器，其他流追加可共存。
     /// 同流读写拒绝；同流写写在同系统可轮流短追加，不持流写 guard 跨用户调用，值别名仍独立拒绝。
@@ -149,7 +150,7 @@ pub struct ResolvedStructureAccess {
     pub sources: Box<[ArchetypeId]>,
     /// 本次可能发布的目标原型位置；同 Table 路径可为同号。
     pub targets: Box<[ArchetypeId]>,
-    /// 新发布的组件；Spawn 为完整目标，Alter 为严格新增。
+    /// 新发布的组件；Insert 为完整目标，Alter 为严格新增。
     pub added: Box<[ComponentId]>,
     /// 严格删除组件。
     pub removed: Box<[ComponentId]>,
@@ -161,7 +162,7 @@ pub struct ResolvedAccess {
     /// 多例权限，沿用参数声明。
     pub multi_resources: Box<[(crate::resource::ResourceId, MultiResourceAccess)]>,
     /// 通知观察，沿用参数声明。
-    pub observations: Box<[(ComponentId, crate::notification::NoticeKind)]>,
+    pub observations: Box<[(ComponentId, pi_ecs_types::notification::NoticeKind)]>,
     /// 组件值访问展开结果；空表示不读取组件值。
     pub values: Box<[ResolvedValueAccess]>,
     /// 活 tick 读取的真实原型范围；mode 固定 Read，不能与 values 合并后丢失访问种类。
@@ -235,7 +236,6 @@ impl<'w> RunAccess<'w> {
     /// # Safety
     /// 调用方证明唯一 World 运行会话内的同系统参数与并行任务无冲突，类型可在当前线程访问，
     /// 权限对应当前系统启动前的原型快照；本令牌和全部派生引用失效前，不撤销授权或执行冲突结构修改。
-    /// 非 rc 调用者持布局授权：含 Alter 系统为独占写，其余为共享读，授权保活到所有派生引用结束。
     /// 同系统参数复用授权而不重入布局锁；结构写能力不豁免同系统组件别名校验。
     /// 不同阶段按序完全收束；不支持同一 World 的多个 Schedule 重叠运行，安全入口须验证此限制。
     pub unsafe fn from_executor(
@@ -273,11 +273,11 @@ impl<'w> RunAccess<'w> {
         self.world_cell_inner()
     }
 }
-// RC 唯一运行会话及阶段授权由 World::schedule_scope/system_scope 声明；上述 unsafe 入口只是跨包证明边界，
+// 唯一运行会话及阶段授权由 World::schedule_scope/system_scope 声明；上述 unsafe 入口只是跨包证明边界，
 // 不能当作安全调度实现。不得给 World/OwningPtr/条目手写 unsafe Send/Sync 来绕过类型能力登记。
 
 /// # 用途
-/// 排序用逻辑原型全集，含已发布组合与 Spawn 种子，以及本阶段全部 Alter 转换的保守闭包；不创建 variant。
+/// 排序用逻辑原型全集，含已发布组合与 Insert 种子，以及本阶段全部 Alter 转换的保守闭包；不创建 variant。
 pub struct OrderingArchetypes {
     /// 规范化去重的完整组件组合，每组合有冻结时已登记 Table；逻辑序号不是真实 ArchetypeId。
     pub components: Box<[Box<[ComponentId]>]>,
@@ -293,11 +293,10 @@ pub struct OrderingAccess {
     /// 实际读取成员列表或定位身份的逻辑原型序号；不能从 components 是否非空推断。
     /// 纯资源参数为空；包含仅遍历实体、Option 全不命中但仍遍历成员的查询。
     pub entities: Box<[usize]>,
-    /// Spawn 或 Alter 的逻辑目标序号；Spawn 只写目标，sources 和 entities 均为空。
+    /// Insert 或 Alter 的逻辑目标序号；Insert 只写目标，sources 和 entities 均为空。
     pub targets: Box<[usize]>,
 }
 
-#[cfg(feature = "rc")]
 impl<'w> RunAccess<'w> {
     /// # 用途
     /// 消费当前参数叶子的 self，state 为同源已准备且未注销状态，window 为本系统固定窗口。
@@ -368,14 +367,14 @@ impl<'w> RunAccess<'w> {
 
     /// # 用途
     /// 消费本位置的结构写叶子；state 必须同源且完整目标/固定分区与叶子一致，tick 为本系统 this_run。
-    /// 成功返回当前授权内的 Spawn，失败不交付参数、不触碰实体或分配 tick。
+    /// 成功返回当前授权内的 Insert，失败不交付参数、不触碰实体或分配 tick。
     /// # Safety
     /// 调用方保证当前系统及并行任务无冲突，覆盖派生句柄的完整寿命；同一参数位置不得重复兑现。
-    pub unsafe fn bind_spawn<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
+    pub unsafe fn bind_insert<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
         self,
-        state: &'w crate::spawn::SpawnState<B>,
+        state: &'w crate::insert::InsertState<B>,
         tick: crate::change_detection::ChangeTick,
-    ) -> Result<crate::spawn::Spawn<'w, B>, EcsError> {
-        self.bind_spawn_inner(state, tick)
+    ) -> Result<crate::insert::Insert<'w, B>, EcsError> {
+        self.bind_insert_inner(state, tick)
     }
 }

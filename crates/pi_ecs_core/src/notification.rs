@@ -1,27 +1,60 @@
 //! 可靠多读者组件通知；按流顺序消费，最后读者通过且借用结束才释放。
 #[path = "notification_inner.rs"]
 mod notification_inner;
-use crate::{
-    change_detection::ChangeTick, component::ComponentId, entity::Entity, error::EcsError,
+use crate::{change_detection::ChangeTick, component::ComponentId};
+pub use pi_ecs_types::notification::{NoticeHeader, NoticeKind, NoticeSequence};
+use pi_ecs_types::{entity::Entity, error::EcsError};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockResult,
 };
-/// 通知种类；Added/Changed 不携带历史值，Removed 独立拥有旧值。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NoticeKind {
-    /// 首次加入组件，同时属于 Changed 的来源。
-    Added,
-    /// 发生可写访问或显式标记，不默认全局合并。
-    Changed,
-    /// 移除或 despawn 中移出的实际组件，含旧值。
-    Removed,
+
+pub(crate) struct NoticeCursor(AtomicU64);
+impl NoticeCursor {
+    pub(crate) fn new(next: u64) -> Self {
+        Self(AtomicU64::new(next))
+    }
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn set(&self, next: u64) {
+        self.0.store(next, Ordering::Relaxed);
+    }
 }
-/// 一个流内单调递增的 u64 序号，与 change tick 不同，不能用来跨流推断因果。
-/// 不回绕、不因回收/空流重置、不增加序号代际；无法分配合法新序号时停止当前 World。
-/// 不静默丢通知、不覆盖旧记录、不伪发布半记录；快照保存并恢复分配进度与全部读者游标。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct NoticeSequence(
-    /// 流中逻辑序号；分配及尾后界必须 checked 运算，耗尽时不产生新记录。
-    pub(crate) u64,
-);
+
+/// Each stream is independently synchronized; conflicts are authorization failures.
+pub(crate) struct NoticeLock<T>(RwLock<T>);
+
+#[derive(Debug)]
+pub(crate) struct NoticeWriteConflict;
+impl<T> NoticeLock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
+    pub(crate) fn try_borrow(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+    pub(crate) fn try_borrow_mut(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+    #[cfg(test)]
+    pub(crate) fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        self.try_borrow().expect("notice read conflict")
+    }
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> T {
+        self.0
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        // Exclusive maintenance can still release already-published values after a panic.
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pi_key::new_key_type! {
     /// 本订阅表内的完整槽/代际身份，不能用组件编号代替多个独立读者。
     /// 注销使该次身份失效，槽复用须校验完整代际，不能仅按 index 命中新订阅。
@@ -41,118 +74,31 @@ pub(crate) struct SubscriptionState {
     pub(crate) stream: (ComponentId, NoticeKind),
     /// 下一条未消费的逻辑序号；同一订阅始终只有一个独占句柄借用在推进。
     /// 初值为登记时已发布流尾；读取批次创建/丢弃不跳到尾部，next 成功才推进。
-    #[cfg(feature = "rc")]
-    pub(crate) next: std::cell::Cell<u64>,
-    /// 非 rc 原子游标，允许维护点从共享通知系统安全推进。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) next: std::sync::atomic::AtomicU64,
-}
-/// 通知头不包含存储行或长期组件地址。
-#[derive(Clone, Copy)]
-pub struct NoticeHeader {
-    /// 事件所属完整 Entity；消费时实体可能已销毁或重用 index。
-    pub entity: Entity,
-    /// 事件发生的执行上下文时间。
-    pub tick: ChangeTick,
-    /// 本流序号。
-    pub sequence: NoticeSequence,
+    pub(crate) next: NoticeCursor,
 }
 /// 单组件的三个独立流；所属组件由 Notifications.components 的下标确定，不逐条保存类型编号。
 /// 首次登记只在静止点创建流；None 仅表示当前 World 状态中该流从未创建。
 /// 最后读者注销停止追加，独占回收清空积压后保留 Some 及序号；可释放空缓冲容量，不另建历史进度表。
 pub(crate) struct ComponentNoticeStreams {
     /// Added 头流；无订阅不追加，与活组件 added tick 需求分开。
-    #[cfg(feature = "rc")]
-    pub(crate) added: Option<std::cell::RefCell<NoticeStream>>,
-    /// # 用途
-    /// 非 RC 的 Added 头流，不含活值访问权限。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) added: Option<NoticeStream>,
+    pub(crate) added: Option<NoticeLock<NoticeStream>>,
     /// Changed 头流；序号及回收范围独立，不与 Added 合流。
-    #[cfg(feature = "rc")]
-    pub(crate) changed: Option<std::cell::RefCell<NoticeStream>>,
-    /// # 用途
-    /// 非 RC 的 Changed 头流，独立维护序号和回收范围。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) changed: Option<NoticeStream>,
+    pub(crate) changed: Option<NoticeLock<NoticeStream>>,
     /// Removed 头/旧值联合流；无订阅的新移出值直接按组件规则释放。
-    #[cfg(feature = "rc")]
-    pub(crate) removed: Option<std::cell::RefCell<RemovedNoticeStream>>,
-    /// # 用途
-    /// 非 RC 的 Removed 联合流，保留头与旧值的唯一释放责任。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) removed: Option<RemovedNoticeStream>,
+    pub(crate) removed: Option<NoticeLock<RemovedNoticeStream>>,
     // 空流 first == end，重新订阅从保留的 end 起读；整体恢复按快照替换状态，不混入被替换分支的进度。
 }
 /// 只存通知头的追加流；物理槽已分配不代表 NoticeHeader 已初始化或已发布。
 pub(crate) struct NoticeStream {
-    /// rc 通知队列，尾部追加、独占回收点从头弹出；sequence-first 为逻辑下标，不保证单段连续。
-    /// RC 每个 (ComponentId, NoticeKind) 流独立 RefCell；追加短借 RefMut，批次持 Ref。
+    /// 通知队列，尾部追加、独占回收点从头弹出；sequence-first 为逻辑下标，不保证单段连续。
+    /// 每个 (ComponentId, NoticeKind) 流独立锁；追加持写守卫，批次持读守卫。
     /// 扩容/弹出会搬移元素，必须结束所有批次与旧值借用后才可执行。
-    #[cfg(feature = "rc")]
     pub(crate) headers: std::collections::VecDeque<NoticeHeader>,
-    /// 非 rc 通知存储与提交方式待定；不沿用 Arr 或短提交锁为已确认选型。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) headers: PendingNoticeStorage,
     /// 已发布逻辑范围，物理整理不改逻辑序号/读者游标。
     pub(crate) range: NoticeStreamRange,
-    // rc 单线程顺序追加：先装头值，再推进已发布 end，不暴露半条记录。
-    // 非 rc 追加认领/提交与已发布尾界的原子表示随后端选型确定，不手工 Send/Sync 掩盖。
+    // 写守卫内先装头值，再推进已发布 end，不暴露半条记录。
 }
-/// 非 rc 通知后端待定，不预定锁/无锁或具体容器。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct PendingNoticeStorage {
-    /// 存储与发布协议待定。
-    _pending: (),
-}
-/// Removed 擦除值队列待定，不改成逐条堆分配。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct PendingRemovedStorage {
-    /// 运行时 Layout 和与头队列对应的回收表示待定。
-    _pending: (),
-}
-/// 一个组件的 Removed 联合存储；拥有旧值分配及唯一释放责任，不保存临时 OwningPtr。
-pub(crate) struct RemovedNoticeStream {
-    /// 通知头和发布范围；头和值按同一逻辑队列下标对应，不要求物理下标相同。
-    pub(crate) notices: NoticeStream,
-    /// 使用所属组件 Layout 的擦除旧值队列；具体表示待定，不预定逐条分配。
-    /// 值连同策略管理责任移入；回收经所属 ComponentInfo.release 完整释放一次。
-    /// 旧值析构由 ECS 控制，底层不重复析构；类型元数据/节点能力保活到清理完成。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) values: PendingRemovedStorage,
-    /// rc 与头 VecDeque 同逻辑下标的擦除环形队列，回收时逐头移出并经 ECS 释放。
-    #[cfg(feature = "rc")]
-    pub(crate) values: pi_ecs_storage::raw_vec_deque::RawVecDeque,
-    // 流不缓存独立普通析构函数。回收先把唯一旧值责任移出并结束流借用，
-    // 再由 World::reclaim_notifications 经 release_value 调用同源类型策略。
-    // 整体关闭覆盖全部剩余旧值，使用 WholeState，不依据游标跳过未读项；底层不得补析构。
-}
-#[cfg(feature = "rc")]
-impl RemovedNoticeStream {
-    /// rc 独占追加；entity 为实际移出实体，tick 为结构上下文时间，value 类型匹配所属组件 Layout。
-    /// 无头/旧值/容器遍历借用时调用；同线程也不允许重入。序号由本流分配，不接受外部指定。
-    /// 两个队列 push_back 各自按需自动扩容，不增加容量准备阶段或源组件移出前的预留协议。
-    /// 头/值全部安装后才发布尾界；序号耗尽、容量溢出或追加失败停止，不返回交还值错误、不回滚或继续读取半条记录。
-    /// 标准分配失败可能直接终止进程；不承诺可恢复分配错误或分配失败后的整体不变。
-    /// value 来源在追加扩容期间有效且不与目标队列别名，不调用业务回调或业务析构。
-    pub(crate) fn append<'a>(
-        &mut self,
-        entity: Entity,
-        tick: ChangeTick,
-        value: crate::ptr::OwningPtr<'a>,
-    ) -> NoticeSequence {
-        /* 设计已确认：
-        校验类型/范围及头值长度一致，checked 计算新序号和尾后界。
-        构造通知头，向 RawVecDeque 尾移入 value，再向头 VecDeque push_back 头；各自自动扩容。
-        不设置准备阶段或容量认领对象；中途不可恢复失败沿既有停止协议处理，不继续运行、不假回滚。
-        两边长度及逻辑下标一致后，最后推进已发布 end，返回本条序号。
-        本入口不执行源结构发布、析构或级联；与源移出和失败清理的授权接线留上层闭合。
-        */
-        Self::append_removed_rc_inner(self, entity, tick, value)
-    }
-}
-// Added/Changed 写完头才发布；Removed 的头与旧值全部安装后才联合发布，不暴露半条记录。
-// 序号分配顺序就是记录顺序，预留尾界不是已发布尾界；前缀回收同步整理头和值，不重复释放。
+use pi_ecs_storage::removed_notice_buffer::RemovedNoticeBuffer as RemovedNoticeStream;
 /// 一个通知流的逻辑存储范围；物理整理不重编号，不修改读者下一条序号。
 pub(crate) struct NoticeStreamRange {
     /// 当前保留范围的首序号；只有释放合格前缀并提交整理后才前移。
@@ -189,7 +135,7 @@ impl Notifications {
     /// 调用者保证 reader 属于本管理器，不要求跨管理器误用检测；本表校验完整槽/代际。
     /// 完整 key 点查 subscriptions，缺失/旧代际返回错误且不推进游标；状态由表单源持有。
     /// 开始本次有限批次，固定读取上界但不自动确认所有记录。
-    /// 消费者需持有效观察授权；RC 批次持目标流 Ref，同流追加/回收拒绝，其他流不受影响。
+    /// 消费者需持有效观察授权；批次持目标流的读守卫，同流可共享读取，其他流不受影响。
     /// 仅接受 Added/Changed 流，Removed 返回错误且不推进游标；读取覆盖全 World。
     /// 调用者的访问声明必须覆盖通知流与同范围组件写；本方法不另持 RunAccess。
     /// RemovedBatch 只在类型与订阅匹配校验通过后由芯构造，不开放任意 T 转换。
@@ -200,7 +146,7 @@ impl Notifications {
         Self::read_inner(self, reader)
     }
     /// 追加 Added/Changed 通知头；无订阅者或该流未创建时静默跳过。
-    /// 共享目录只读，RC 仅短借目标 RefCell 的 RefMut，完成头发布即释放；禁止整管理器共享转可变。
+    /// 共享目录只读，仅短借目标流的写守卫，发布后即释放。
     /// 同流借用冲突是授权内部故障，停止并传播，不丢通知；不同流借用不应冲突。
     pub(crate) fn append_change(
         &self,
@@ -216,14 +162,15 @@ impl Notifications {
         Self::has_removed_inner(self, component)
     }
     /// 追加 Removed 头和旧值；成功移交责任，无订阅时 Err 原样交还 value，由调用方统一策略释放。
-    /// RC 只短借该组件 Removed 联合流，头和值安装完才发布；不覆盖其他流的守卫。
+    /// 只短借该组件 Removed 联合流，头和值安装完才发布。
+    /// value 必须来自该组件登记的存储，包含同类型的已初始化 Send + Sync 旧值。
     pub(crate) fn append_removed<'a>(
         &self,
         component: ComponentId,
         entity: Entity,
         tick: ChangeTick,
-        value: crate::ptr::OwningPtr<'a>,
-    ) -> Result<NoticeSequence, crate::ptr::OwningPtr<'a>> {
+        value: pi_ecs_storage::ptr::OwningPtr<'a>,
+    ) -> Result<NoticeSequence, pi_ecs_storage::ptr::OwningPtr<'a>> {
         Self::append_removed_component_inner(self, component, entity, tick, value)
     }
     /// 查询订阅当前是否有未读记录；不消费、不推进游标。
@@ -234,7 +181,6 @@ impl Notifications {
     /// 在无活批次的同步边界，原子于本次调用地比较 reader 的 next 与其流的已发布尾界，随后确认到该尾界。
     /// 返回是否有未确认通知；所有种类均适用，不读取旧值或操作其他游标，不执行回收。
     /// reader 必须来自本管理器；订阅已失效或同流动态借用冲突时返回错误，游标不变。
-    #[cfg(feature = "rc")]
     pub fn acknowledge_published(&self, reader: &mut NoticeSubscription) -> Result<bool, EcsError> {
         Self::acknowledge_published_inner(self, reader)
     }
@@ -271,18 +217,15 @@ impl Notifications {
     /// 本入口不析构 Removed 旧值，也不替其他读者推进游标。
     /// 所有写者、NoticeBatch/RemovedBatch、旧值引用及容器遍历结束后才可独占回收/搬移。
     /// 存在活借用则维护编排延后，不能忽略保护强行整理；不等待慢读者业务消费。
-    /// rc 从头移出合格前缀，保留环形布局，不分配整理空间、不搬移剩余记录、不强制连续化。
+    /// 从头移出合格前缀，保留环形布局，不分配整理空间、不搬移剩余记录。
     /// sequence-first 是队列逻辑下标，各队列自行映射环形物理槽；序号/end/订阅 next 不变。
-    /// 非 rc 回收后物理整理方式随后端待定，不套用 rc 环形方案。
     /// 跳过未运行的读者不可推进其游标；无读者时无保留责任，不记录无订阅的通知。
     pub fn reclaim(&mut self) {
         /* 设计已确认：
         在安全收束点取得独占维护访问，确认全部写者及派生借用结束，否则延后调用。
         对每个流取所有读者 next 的最小值作为可回收尾界，无读者取已发布尾界。
         按 ComponentId/NoticeSequence 既定顺序逐一释放合格前缀；慢读者保留余项。
-        rc 逐条 pop_front Added/Changed 头；Removed 的旧值释放不在本入口。
-        rc 仅推进头前缀；Removed 头/值由 World 收束入口同步推进。
-        非 rc 按待定后端完成前缀回收与必要整理，不据此选择容器；失败停止且不重复释放旧值。
+        逐条 pop_front Added/Changed 头；Removed 头/值由 World 收束入口同步推进。
         提交新的 first/物理偏移，逻辑 sequence/end 和各读者 next 保持不变。
         无读者时清至 first == end，保留 Some 描述符及 end；可释放空缓冲容量，不创建历史序号表。
         不分配业务 tick、不补发 Removed；Removed 释放导致归零由统一 flush 随后收束，不在此递归。
@@ -296,11 +239,9 @@ pub struct NoticeBatch<'a> {
     pub(crate) notifications: &'a Notifications,
     /// 本读者的独立确认位置，批次结束前不能被另一次读取覆盖。
     pub(crate) reader: &'a mut NoticeSubscription,
-    /// 完整 key 校验后的共享订阅状态；RC 用 Cell 推进，不从共享表项强转可变引用。
     pub(crate) state: &'a SubscriptionState,
-    /// RC 仅保活本 Added/Changed 流，允许多个独立订阅读同流，其他流可独立追加。
-    #[cfg(feature = "rc")]
-    pub(crate) stream: std::cell::Ref<'a, NoticeStream>,
+    /// 仅保活本 Added/Changed 流，允许多个独立订阅读同流，其他流可独立追加。
+    pub(crate) stream: std::sync::RwLockReadGuard<'a, NoticeStream>,
     /// 批次开始时的流尾界限，新记录留给下次读。
     pub(crate) end: NoticeSequence,
     // Iterator::next 成功返回一条即推进该订阅游标；创建、早停或 drop 不消费未返回记录。
@@ -330,13 +271,11 @@ pub struct RemovedBatch<'a, T: crate::component::Component> {
     pub(crate) notifications: &'a Notifications,
     /// 独占本订阅句柄，防止同一游标重复读取。
     pub(crate) reader: &'a mut NoticeSubscription,
-    /// 共享表项，RC 只用 Cell 更新 next。
     pub(crate) state: &'a SubscriptionState,
     /// 固定批次开始时已发布尾界。
     pub(crate) end: NoticeSequence,
-    /// RC 头和值联合流的共享守卫；所有返回旧值短借此守卫。
-    #[cfg(feature = "rc")]
-    pub(crate) stream: std::cell::Ref<'a, RemovedNoticeStream>,
+    /// 头和值联合流的共享守卫；所有返回旧值短借此守卫。
+    pub(crate) stream: std::sync::RwLockReadGuard<'a, RemovedNoticeStream>,
     /// 内置容器旧值读取绑定所属 World；普通组件也不延长通知存储寿命。
     pub(crate) world: crate::unsafe_world_cell::UnsafeWorldCell<'a>,
     /// 不拥有 T，旧值属于通知存储。

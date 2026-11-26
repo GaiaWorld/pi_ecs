@@ -1,5 +1,5 @@
 //! 空参数配对芯，不以默认成功替代未实现生命周期。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use crate::{
         param_composition::ParamAccess,
@@ -62,7 +62,8 @@ mod tests {
 use crate::{
     param_composition::ParamAccess, system::SystemRunContext, system_param::ParamRegistration,
 };
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 impl ParamRegistration<'_> {
     pub(super) fn empty_initialize(
         _config: (),
@@ -116,7 +117,7 @@ impl SystemRunContext<'_> {
     pub(super) fn empty_ordering_access(
         _state: &(),
         _logical: &pi_ecs_core::access::OrderingArchetypes,
-    ) -> Result<Vec<pi_ecs_core::access::OrderingAccess>, pi_ecs_core::error::EcsError> {
+    ) -> Result<Vec<pi_ecs_core::access::OrderingAccess>, pi_ecs_types::error::EcsError> {
         Ok(Vec::new())
     }
 }

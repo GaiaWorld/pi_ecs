@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 
 use std::{any::TypeId, cell::Cell, rc::Rc};
 
@@ -6,21 +5,23 @@ use pi_ecs_core::{
     alter::QueryAlter,
     bundle::{Bundle, BundleContext, BundleWriter, ComponentValue, SystemBundle},
     component::{Component, PlainAccess, StoragePolicy},
-    entity::{domain_bits, Entity, PartitionId},
-    error::{EcsError, ErrorKind},
     query::{Query, QueryMut},
     query_filter::{Added, With},
     world::World,
 };
 use pi_ecs_schedule::{
     executor::{ExecutionMode, Executor},
+    insert::{Insert, InsertConfig},
     notification_reader::{AddedReader, ChangedReader},
     param_composition::{ParamSet, ParamSetItem},
     schedule::Schedule,
-    spawn::{Spawn, SpawnConfig},
     stage::{Stage, StageId},
     system::{SystemFunction, SystemId},
     system_builder::SystemBuilder,
+};
+use pi_ecs_types::{
+    entity::{domain_bits, Entity, PartitionId},
+    error::{EcsError, ErrorKind},
 };
 
 struct Seed(u32);
@@ -45,7 +46,7 @@ fn schedule() -> (Schedule, Stage) {
 }
 
 #[test]
-fn empty_spawn_precedes_member_read_and_uses_fixed_birth_and_initial_partitions() {
+fn empty_insert_precedes_member_read_and_uses_fixed_birth_and_initial_partitions() {
     let mut world = World::with_partitions::<3>().unwrap();
     world.finish_registration().unwrap();
     let (mut schedule, mut stage) = schedule();
@@ -67,8 +68,8 @@ fn empty_spawn_precedes_member_read_and_uses_fixed_birth_and_initial_partitions(
         .unwrap();
     stage
         .add_system(
-            SystemBuilder::new(|mut spawn: Spawn<'_, ()>| {
-                let _ = spawn.spawn(()).unwrap().forget();
+            SystemBuilder::new(|mut insert: Insert<'_, ()>| {
+                let _ = insert.insert(()).unwrap().forget();
             })
             .build(SystemId(1))
             .unwrap(),
@@ -77,10 +78,10 @@ fn empty_spawn_precedes_member_read_and_uses_fixed_birth_and_initial_partitions(
     stage
         .add_system(
             SystemBuilder::with_config(
-                |mut spawn: Spawn<'_, ()>| {
-                    let _ = spawn.spawn(()).unwrap().forget();
+                |mut insert: Insert<'_, ()>| {
+                    let _ = insert.insert(()).unwrap().forget();
                 },
-                (SpawnConfig {
+                (InsertConfig {
                     partition: PartitionId(2),
                 },),
             )
@@ -97,15 +98,15 @@ fn empty_spawn_precedes_member_read_and_uses_fixed_birth_and_initial_partitions(
             world.locate(entity).unwrap().partition(),
             PartitionId(partition)
         );
-        // SAFETY: Spawn transferred the initial strong via forget.
-        unsafe { world.despawn(entity).unwrap() };
+        // SAFETY: Insert transferred the initial strong via forget.
+        unsafe { world.delete(entity).unwrap() };
     }
     schedule.unregister(&mut world).unwrap();
     world.close().unwrap();
 }
 
 #[test]
-fn invalid_spawn_partition_is_rejected_at_registration() {
+fn invalid_insert_partition_is_rejected_at_registration() {
     let mut world = World::with_partitions::<2>().unwrap();
     world.finish_registration().unwrap();
     let before = world.read_change_tick();
@@ -113,10 +114,10 @@ fn invalid_spawn_partition_is_rejected_at_registration() {
     stage
         .add_system(
             SystemBuilder::with_config(
-                |_: Spawn<'_, ()>| {
+                |_: Insert<'_, ()>| {
                     panic!("invalid configuration must not run");
                 },
-                (SpawnConfig {
+                (InsertConfig {
                     partition: PartitionId(2),
                 },),
             )
@@ -135,13 +136,13 @@ fn invalid_spawn_partition_is_rejected_at_registration() {
 }
 
 #[test]
-fn together_rejects_spawn_with_pure_entity_access() {
+fn together_rejects_insert_with_pure_entity_access() {
     let mut world = World::new().unwrap();
     world.finish_registration().unwrap();
     let (mut schedule, mut stage) = schedule();
     stage
         .add_system(
-            SystemBuilder::new(|_: Spawn<'_, ()>, _: Query<'_, ()>| {
+            SystemBuilder::new(|_: Insert<'_, ()>, _: Query<'_, ()>| {
                 panic!("conflicting parameters must not run");
             })
             .build(SystemId(0))
@@ -173,8 +174,8 @@ impl SystemBundle for WrongOrder {
 }
 
 #[test]
-fn param_set_rebinds_after_spawn_and_rejects_a_forged_shape() {
-    type Create = Spawn<'static, (ComponentValue<Seed>, ComponentValue<Middle>)>;
+fn param_set_rebinds_after_insert_and_rejects_a_forged_shape() {
+    type Create = Insert<'static, (ComponentValue<Seed>, ComponentValue<Middle>)>;
     type Read = Query<'static, (Entity, &'static Seed), With<Middle>>;
     struct Step(Rc<Cell<Option<Entity>>>);
     impl SystemFunction<()> for Step {
@@ -183,14 +184,14 @@ fn param_set_rebinds_after_spawn_and_rejects_a_forged_shape() {
             assert!(set.p1().iter().unwrap().next().is_none());
             let rejected = set
                 .p0()
-                .spawn(WrongOrder)
+                .insert(WrongOrder)
                 .err()
                 .expect("same Shape is not authorization");
             assert_eq!(*rejected.current_context(), ErrorKind::InvalidInput);
             assert!(set.p1().iter().unwrap().next().is_none());
             let entity = set
                 .p0()
-                .spawn((ComponentValue(Seed(19)), ComponentValue(Middle)))
+                .insert((ComponentValue(Seed(19)), ComponentValue(Middle)))
                 .unwrap()
                 .forget();
             let query = set.p1();
@@ -224,8 +225,8 @@ fn param_set_rebinds_after_spawn_and_rejects_a_forged_shape() {
     schedule.run(&mut world).unwrap();
     assert_eq!(world.archetypes().unwrap().len(), before + 1);
     schedule.unregister(&mut world).unwrap();
-    // SAFETY: Spawn transferred the initial strong via forget.
-    unsafe { world.despawn(created.get().unwrap()).unwrap() };
+    // SAFETY: Insert transferred the initial strong via forget.
+    unsafe { world.delete(created.get().unwrap()).unwrap() };
     world.close().unwrap();
 }
 
@@ -246,7 +247,7 @@ impl SystemBundle for BorrowedResult<'_> {
 }
 
 #[test]
-fn spawn_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
+fn insert_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
     let mut world = World::new().unwrap();
     world
         .register_component::<Seed>(StoragePolicy::SparseOnly)
@@ -294,9 +295,9 @@ fn spawn_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
         .unwrap();
     stage
         .add_system(
-            SystemBuilder::new(|mut spawn: Spawn<'_, ComponentValue<Seed>>| {
-                let _ = spawn.spawn(ComponentValue(Seed(70))).unwrap().forget();
-                let _ = spawn.spawn(ComponentValue(Seed(5))).unwrap().forget();
+            SystemBuilder::new(|mut insert: Insert<'_, ComponentValue<Seed>>| {
+                let _ = insert.insert(ComponentValue(Seed(70))).unwrap().forget();
+                let _ = insert.insert(ComponentValue(Seed(5))).unwrap().forget();
             })
             .build(SystemId(2))
             .unwrap(),
@@ -344,22 +345,22 @@ fn spawn_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
     schedule.run(&mut world).unwrap();
     assert_eq!(world.archetypes().unwrap().len(), 4);
     schedule.unregister(&mut world).unwrap();
-    // SAFETY: Spawn transferred the initial strong via forget.
+    // SAFETY: Insert transferred the initial strong via forget.
     for entity in observed.get().unwrap() {
-        unsafe { world.despawn(entity).unwrap() };
+        unsafe { world.delete(entity).unwrap() };
     }
     world.close().unwrap();
 }
 
 #[test]
-fn absent_optional_value_does_not_mask_spawn_before_reader() {
-    type Create = Spawn<'static, ComponentValue<Seed>>;
+fn absent_optional_value_does_not_mask_insert_before_reader() {
+    type Create = Insert<'static, ComponentValue<Seed>>;
     type Read = Query<'static, Option<&'static Middle>>;
     struct Step(Rc<Cell<Option<Entity>>>);
     impl SystemFunction<()> for Step {
         type Param = ParamSet<(Create, Read)>;
         fn call<'r>(&mut self, mut set: ParamSetItem<'r, 'r, Create, Read>) {
-            let entity = set.p0().spawn(ComponentValue(Seed(41))).unwrap().forget();
+            let entity = set.p0().insert(ComponentValue(Seed(41))).unwrap().forget();
             assert!(set.p1().iter().unwrap().all(|value| value.is_none()));
             self.0.set(Some(entity));
         }
@@ -399,14 +400,14 @@ fn absent_optional_value_does_not_mask_spawn_before_reader() {
     schedule.add_stage(stage).unwrap();
     schedule.run(&mut world).unwrap();
     schedule.unregister(&mut world).unwrap();
-    // SAFETY: Spawn transferred the initial strong via forget.
-    unsafe { world.despawn(created.get().unwrap()).unwrap() };
+    // SAFETY: Insert transferred the initial strong via forget.
+    unsafe { world.delete(created.get().unwrap()).unwrap() };
     world.close().unwrap();
     assert_eq!(observed.get(), Some(41));
 }
 
 #[test]
-fn earlier_reader_sees_spawns_first_sparse_variant_and_same_run_tick() {
+fn earlier_reader_sees_inserts_first_sparse_variant_and_same_run_tick() {
     let mut world = World::new().unwrap();
     world
         .register_component::<Seed>(StoragePolicy::SparseOnly)
@@ -442,9 +443,9 @@ fn earlier_reader_sees_spawns_first_sparse_variant_and_same_run_tick() {
         .unwrap();
     stage
         .add_system(
-            SystemBuilder::new(|mut spawn: Spawn<'_, ComponentValue<Seed>>| {
+            SystemBuilder::new(|mut insert: Insert<'_, ComponentValue<Seed>>| {
                 let value = 26;
-                let _ = spawn.spawn(ComponentValue(Seed(value))).unwrap().forget();
+                let _ = insert.insert(ComponentValue(Seed(value))).unwrap().forget();
             })
             .build(SystemId(1))
             .unwrap(),
@@ -458,7 +459,7 @@ fn earlier_reader_sees_spawns_first_sparse_variant_and_same_run_tick() {
     let (entity, tick) = notice.get().unwrap();
     assert_eq!(observed.get(), Some(entity));
     assert_eq!(tick.get() + 2, world.read_change_tick().get());
-    // SAFETY: Spawn transferred the initial strong via forget.
-    unsafe { world.despawn(entity).unwrap() };
+    // SAFETY: Insert transferred the initial strong via forget.
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 }

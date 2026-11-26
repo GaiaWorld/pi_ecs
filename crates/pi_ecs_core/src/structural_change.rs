@@ -4,7 +4,8 @@
 //! 两种入口均先检查准备，再移动；执行失败直接 panic，不回滚。
 //! Alter 的 A/D 首版为 ComponentId 集合；长期映射缓存在 AlterState.cache，受限权限覆盖完整即时转换，
 //! 类型化新增值直接写目标，调用内发布，不保存批次或 Drop 发布路径。
-use crate::{archetype::ComponentSource, component::ComponentId, entity::ArchetypeId};
+use crate::{archetype::ComponentSource, component::ComponentId};
+use pi_ecs_types::entity::ArchetypeId;
 
 /// 共有组件的存储映射；由已登记原型生成，不复制组件实例。
 #[derive(Clone)]
@@ -34,7 +35,7 @@ pub(crate) struct ArchetypeChange {
 
 // 移动前检查冻结、完整身份、区/域、原型、值类型/集合及容量上限，并准备列槽、
 // SparseSet 后端容量、原型成员、退休记录及变化记录空间；不得移动源值或公开半实体。
-// RC 稀疏路径单源：World::spawn/change_archetype 与 Alter 均调用 WorldStorage::prepare_sparse_tracked。
+// 稀疏路径单源：World::insert/change_archetype 与 Alter 均调用 WorldStorage::prepare_sparse_tracked。
 // 新增按已启用项构造结构 tick；共有值经 Column::remove_raw_with_ticks 同步移出并复制原时间，或先由 WorldStorage::sparse_ticks 复制再移出。
 // 目标稀疏经 insert_sparse_tracked 安装值/时间并最后发布 owner；目标列沿 set_ticks 保留同一快照。
 // 不从空 SparseView 取 tick 写权限，不以 apply_tracking 代替安装；同一物理来源保留值与 tick 不动。

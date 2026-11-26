@@ -7,7 +7,7 @@ mod builtin_init_inner;
 /// context 属于原 World 且有释放授权；value 为该具体类型唯一活值责任，不得再普通析构。
 pub(crate) unsafe fn release_strong<const N: usize, T>(
     context: &crate::destruction::ReleaseContext<'_>,
-    value: crate::ptr::OwningPtr<'_>,
+    value: pi_ecs_storage::ptr::OwningPtr<'_>,
 ) {
     unsafe { builtin_init_inner::release_strong_inner::<N, T>(context, value) }
 }
@@ -17,7 +17,7 @@ pub(crate) unsafe fn release_strong<const N: usize, T>(
 /// 同 release_strong，value 的具体类型必须是 WeakEntities<N,T>。
 pub(crate) unsafe fn release_weak<const N: usize, T>(
     context: &crate::destruction::ReleaseContext<'_>,
-    value: crate::ptr::OwningPtr<'_>,
+    value: pi_ecs_storage::ptr::OwningPtr<'_>,
 ) {
     unsafe { builtin_init_inner::release_weak_inner::<N, T>(context, value) }
 }

@@ -1,5 +1,5 @@
 //! App 生命周期配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod close_tests {
     use crate::app::App;
     use pi_ecs_core::world::World;
@@ -11,7 +11,7 @@ mod close_tests {
 
     #[test]
     fn app_rejects_live_receiver_but_accepts_a_retained_sender() {
-        use pi_ecs_core::command::CommandCapacity;
+        use pi_ecs_command::command::CommandCapacity;
         let mut world = World::new().unwrap();
         world
             .register_command::<u32>(CommandCapacity::Unbounded)
@@ -57,7 +57,7 @@ mod close_tests {
     #[test]
     fn rejects_used_schedule_and_returns_its_receiver_responsibility() {
         use crate::app::ScheduleLabel;
-        use pi_ecs_core::command::{CommandCapacity, CommandRead};
+        use pi_ecs_command::command::{CommandCapacity, CommandRead};
         use pi_ecs_schedule::{
             executor::{ExecutionMode, Executor},
             schedule::Schedule,
@@ -95,12 +95,12 @@ mod close_tests {
         source.close().unwrap();
     }
     impl crate::plugin::Plugin for Child {
-        fn build(&self, app: &mut App) -> Result<(), pi_ecs_core::error::EcsError> {
+        fn build(&self, app: &mut App) -> Result<(), pi_ecs_types::error::EcsError> {
             assert!(app.require_plugin::<Self>().is_err());
             app.world_mut()?.register_resource::<u32>()?;
             Ok(())
         }
-        fn finish(&self, app: &mut App) -> Result<(), pi_ecs_core::error::EcsError> {
+        fn finish(&self, app: &mut App) -> Result<(), pi_ecs_types::error::EcsError> {
             app.require_plugin::<Self>()?;
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -236,7 +236,6 @@ mod close_tests {
     }
 }
 
-#[cfg(feature = "rc")]
 impl crate::app::AppRunGuard<'_> {
     pub(super) fn complete_inner(&mut self, stopped: bool) {
         if stopped {
@@ -250,7 +249,6 @@ impl crate::app::AppRunGuard<'_> {
         }
     }
 }
-#[cfg(feature = "rc")]
 impl crate::app::App {
     pub(super) fn insert_resource_inner<T: Send + Sync + 'static>(
         &mut self,
@@ -312,7 +310,7 @@ impl crate::app::App {
         drop(self.world.pin()?);
         Ok(())
     }
-    pub(super) fn close_inner(&mut self) -> Result<(), pi_ecs_core::error::EcsError> {
+    pub(super) fn close_inner(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         use crate::app::AppState;
         if matches!(self.state, AppState::Closed) {
             return Ok(());
@@ -373,7 +371,7 @@ impl crate::app::App {
 impl App {
     pub(crate) fn capture_game_inner(
         _app: &mut crate::app::App,
-    ) -> Result<pi_ecs_schedule::snapshot::GameSnapshot, pi_ecs_core::error::EcsError> {
+    ) -> Result<pi_ecs_schedule::snapshot::GameSnapshot, pi_ecs_types::error::EcsError> {
         todo!("编号：T1，尚未实现， ：全 Stage 状态协调与维护授权接线")
     }
 }
@@ -381,7 +379,7 @@ impl App {
     pub(crate) fn restore_game_inner(
         _app: &mut crate::app::App,
         _snapshot: &pi_ecs_schedule::snapshot::GameSnapshot,
-    ) -> Result<(), pi_ecs_core::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         todo!("编号：T2，尚未实现， ：全 Stage 恢复与内部存储排他入口")
     }
 }
@@ -390,10 +388,11 @@ use crate::{
     app::{App, ScheduleLabel},
     plugin::Plugin,
 };
-use pi_ecs_core::{error::EcsError, world::World};
+use pi_ecs_core::world::World;
 use pi_ecs_schedule::schedule::Schedule;
+use pi_ecs_types::error::EcsError;
 fn app_error(message: &'static str) -> EcsError {
-    pi_ecs_core::error::classified_error(pi_ecs_core::error::ErrorKind::InvalidState, message)
+    pi_ecs_types::error::classified_error(pi_ecs_types::error::ErrorKind::InvalidState, message)
 }
 impl ScheduleLabel {
     pub(crate) fn label_inner<T: 'static>() -> ScheduleLabel {
@@ -413,12 +412,8 @@ impl App {
             });
         }
         Ok(App {
-            #[cfg(feature = "rc")]
             world: _world,
-            #[cfg(not(feature = "rc"))]
-            world: pi_share::Share::new(_world),
             schedules: Vec::new(),
-            #[cfg(feature = "rc")]
             inter_frame: pi_ecs_schedule::inter_frame::SystemFlow::new(),
             plugins: Vec::new(),
             plugin_types: Default::default(),
@@ -426,7 +421,6 @@ impl App {
         })
     }
 }
-#[cfg(feature = "rc")]
 impl App {
     pub(super) fn inter_frame_mut_inner(
         &mut self,
@@ -449,10 +443,13 @@ impl App {
     pub(super) fn post_inner<C: Send + 'static>(
         &mut self,
         _command: C,
-    ) -> Result<(), pi_ecs_core::command::CommandSendError<C>> {
-        match self.ready_idle().and_then(|()| self.world.command_sender::<C>()) {
+    ) -> Result<(), pi_ecs_command::command::CommandSendError<C>> {
+        match self
+            .ready_idle()
+            .and_then(|()| self.world.command_sender::<C>())
+        {
             Ok(sender) => sender.send(_command),
-            Err(error) => Err(pi_ecs_core::command::CommandSendError {
+            Err(error) => Err(pi_ecs_command::command::CommandSendError {
                 error,
                 command: _command,
             }),
@@ -462,7 +459,10 @@ impl App {
         &mut self,
         _priority: pi_ecs_schedule::inter_frame::QueuePriority,
     ) -> Result<(), EcsError> {
-        if !matches!(self.state, crate::app::AppState::Building | crate::app::AppState::Finishing) {
+        if !matches!(
+            self.state,
+            crate::app::AppState::Building | crate::app::AppState::Finishing
+        ) {
             self.ready_idle()?;
         }
         self.inter_frame.set_queue_priority::<C>(_priority)
@@ -484,10 +484,17 @@ impl App {
 
     fn run_guarded<R>(
         &mut self,
-        run: impl FnOnce(&mut World, &mut pi_ecs_schedule::inter_frame::SystemFlow, &mut [(ScheduleLabel, Schedule)]) -> Result<R, EcsError>,
+        run: impl FnOnce(
+            &mut World,
+            &mut pi_ecs_schedule::inter_frame::SystemFlow,
+            &mut [(ScheduleLabel, Schedule)],
+        ) -> Result<R, EcsError>,
     ) -> Result<R, EcsError> {
         self.ready_idle()?;
-        let mut guard = crate::app::AppRunGuard { state: &mut self.state, completed: false };
+        let mut guard = crate::app::AppRunGuard {
+            state: &mut self.state,
+            completed: false,
+        };
         let result = run(&mut self.world, &mut self.inter_frame, &mut self.schedules);
         guard.complete(self.world.is_stopped());
         result
@@ -583,8 +590,8 @@ impl App {
             .iter()
             .position(|(key, _)| *key == label)
             .ok_or_else(|| {
-                pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::NotFound,
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
                     "调度标签未登记",
                 )
             })
@@ -604,16 +611,7 @@ impl App {
             return Err(app_error("当前不能独占配置 World"));
         }
         app.world.validate_building()?;
-        #[cfg(feature = "rc")]
-        {
-            Ok(crate::app::WorldConfig {
-                world: &mut app.world,
-            })
-        }
-        #[cfg(not(feature = "rc"))]
-        pi_share::Share::get_mut(&mut app.world)
-            .map(|world| crate::app::WorldConfig { world })
-            .ok_or_else(|| app_error("World 并非独占所有"))
+        Ok(crate::app::WorldConfig { world: &mut app.world })
     }
 }
 impl App {
@@ -646,16 +644,8 @@ impl App {
             for (_, schedule) in &app.schedules {
                 schedule.validate_configuration()?;
             }
-            #[cfg(feature = "rc")]
             app.inter_frame.validate_configuration(false)?;
-            #[cfg(feature = "rc")]
             app.world.finish_registration()?;
-            #[cfg(not(feature = "rc"))]
-            if app.world.table_layouts().is_err() {
-                pi_share::Share::get_mut(&mut app.world)
-                    .ok_or_else(|| app_error("World 并非独占所有"))?
-                    .finish_registration()?;
-            }
             app.state = AppState::Ready;
             Ok(())
         })
@@ -685,16 +675,8 @@ impl App {
 impl App {
     pub(crate) fn run_inner(app: &mut App, label: ScheduleLabel) -> Result<(), EcsError> {
         let index = app.schedule_index(label)?;
-        #[cfg(feature = "rc")]
         {
             app.run_guarded(|world, _, schedules| schedules[index].1.run(world))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            if !matches!(app.state, crate::app::AppState::Ready) {
-                return Err(app_error("App 尚未就绪"));
-            }
-            app.schedules[index].1.run(&app.world)
         }
     }
 }

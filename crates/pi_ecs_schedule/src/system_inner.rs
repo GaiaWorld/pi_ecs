@@ -1,5 +1,5 @@
 //! 单系统生命周期配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod context_tests {
     use crate::system::SystemRunContext;
     use pi_ecs_core::{
@@ -22,7 +22,7 @@ mod context_tests {
                 // SAFETY: 只派生描述，不兑现任何业务引用，原会话覆盖全部描述。
                 unsafe {
                     world.system_scope(&tree, version, |access| {
-                        let source = access.world_cell().id();
+                        let source = access.world_cell().world_binding();
                         let window = ChangeWindow {
                             last_run: Some(tick),
                             this_run: tick,
@@ -34,7 +34,7 @@ mod context_tests {
                         };
                         assert!(child.child(0).is_err());
                         let (access, actual) = child.into_parts();
-                        assert_eq!(access.world_cell().id(), source);
+                        assert_eq!(access.world_cell().world_binding(), source);
                         assert_eq!(actual.last_run, Some(tick));
                         assert_eq!(actual.this_run, tick);
                     })?;
@@ -123,7 +123,7 @@ mod context_tests {
                 // SAFETY: 空声明不取业务引用；上下文及返回描述均不逃出会话。
                 unsafe {
                     world.system_scope(&tree, version, |access| {
-                        let source = access.world_cell().id();
+                        let source = access.world_cell().world_binding();
                         let context = SystemRunContext::new(
                             access,
                             ChangeWindow {
@@ -133,7 +133,7 @@ mod context_tests {
                         )
                         .unwrap();
                         let (access, window) = context.into_parts();
-                        assert_eq!(access.world_cell().id(), source);
+                        assert_eq!(access.world_cell().world_binding(), source);
                         assert!(window.last_run.is_none());
                         assert_eq!(window.this_run, tick);
                         assert!(access.child(0).is_err());
@@ -157,7 +157,7 @@ mod context_tests {
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod lifecycle_tests {
     use super::*;
     use pi_ecs_core::{parameter_registration::ProducerRegistration, world::World};
@@ -221,14 +221,43 @@ mod lifecycle_tests {
             type State = Self::Config;
             type Pending = ();
             type Item<'a> = ();
-            fn initialize(config: Self::Config, _: &mut ParamRegistration<'_>) -> Result<Self::State, EcsError> { Ok(config) }
-            fn prepare(_: &mut Self::State, _: &mut World) -> Result<ParamAccess, EcsError> { Ok(ParamAccess::Together(Vec::new())) }
-            fn declaration(_: &Self::State, _: &mut World) -> Result<pi_ecs_core::access::AccessTree, EcsError> { Ok(pi_ecs_core::access::AccessTree::Together(Vec::new())) }
-            fn ordering_access(_: &Self::State, _: &pi_ecs_core::access::OrderingArchetypes) -> Result<Vec<pi_ecs_core::access::OrderingAccess>, EcsError> { Ok(Vec::new()) }
-            fn begin(state: &mut Self::State) { state.borrow_mut().push("begin"); }
-            unsafe fn fetch<'a>(state: &'a mut Self::State, _: &'a mut (), _: SystemRunContext<'a>) { state.borrow_mut().push("fetch"); }
-            fn finish(state: &mut Self::State, _: (), _: &SystemRunContext<'_>) { state.borrow_mut().push("finish"); }
-            fn unregister(_: Self::State, _: &mut ParamRegistration<'_>) -> Result<(), EcsError> { Ok(()) }
+            fn initialize(
+                config: Self::Config,
+                _: &mut ParamRegistration<'_>,
+            ) -> Result<Self::State, EcsError> {
+                Ok(config)
+            }
+            fn prepare(_: &mut Self::State, _: &mut World) -> Result<ParamAccess, EcsError> {
+                Ok(ParamAccess::Together(Vec::new()))
+            }
+            fn declaration(
+                _: &Self::State,
+                _: &mut World,
+            ) -> Result<pi_ecs_core::access::AccessTree, EcsError> {
+                Ok(pi_ecs_core::access::AccessTree::Together(Vec::new()))
+            }
+            fn ordering_access(
+                _: &Self::State,
+                _: &pi_ecs_core::access::OrderingArchetypes,
+            ) -> Result<Vec<pi_ecs_core::access::OrderingAccess>, EcsError> {
+                Ok(Vec::new())
+            }
+            fn begin(state: &mut Self::State) {
+                state.borrow_mut().push("begin");
+            }
+            unsafe fn fetch<'a>(
+                state: &'a mut Self::State,
+                _: &'a mut (),
+                _: SystemRunContext<'a>,
+            ) {
+                state.borrow_mut().push("fetch");
+            }
+            fn finish(state: &mut Self::State, _: (), _: &SystemRunContext<'_>) {
+                state.borrow_mut().push("finish");
+            }
+            fn unregister(_: Self::State, _: &mut ParamRegistration<'_>) -> Result<(), EcsError> {
+                Ok(())
+            }
         }
         let mut world = World::new().unwrap();
         world.finish_registration().unwrap();
@@ -240,24 +269,38 @@ mod lifecycle_tests {
                 Some(input + 1)
             }),
             log.clone(),
-        ).build(SystemId(0)).unwrap();
-        world.schedule_scope(|world| {
-            world.parameter_registration_scope(|access| system.initialize(&mut ParamRegistration::new(access)))?;
-            system.prepare(world)?;
-            // SAFETY: the root is unique and each call uses the current prepared layout.
-            unsafe {
-                let tick = world.next_system_tick()?;
-                assert!(system.run_with_input(world, tick, SystemInput::Owned(Box::new(5u64))).is_err());
-                assert!(log.borrow().is_empty());
-                assert!(system.last_run.is_none());
-                let tick = world.next_system_tick()?;
-                let output = system.run_with_input(world, tick, SystemInput::Owned(Box::new(5u32)))?.unwrap();
-                assert_eq!(output.downcast_ref::<u32>(), Some(&6));
-            }
-            assert_eq!(&*log.borrow(), &["begin", "fetch", "call", "finish"]);
-            Ok(())
-        }).unwrap();
-        world.parameter_unregistration_scope(|access| system.unregister(&mut ParamRegistration::new(access))).unwrap();
+        )
+        .build(SystemId(0))
+        .unwrap();
+        world
+            .schedule_scope(|world| {
+                world.parameter_registration_scope(|access| {
+                    system.initialize(&mut ParamRegistration::new(access))
+                })?;
+                system.prepare(world)?;
+                // SAFETY: the root is unique and each call uses the current prepared layout.
+                unsafe {
+                    let tick = world.next_system_tick()?;
+                    assert!(system
+                        .run_with_input(world, tick, SystemInput::Owned(Box::new(5u64)))
+                        .is_err());
+                    assert!(log.borrow().is_empty());
+                    assert!(system.last_run.is_none());
+                    let tick = world.next_system_tick()?;
+                    let output = system
+                        .run_with_input(world, tick, SystemInput::Owned(Box::new(5u32)))?
+                        .unwrap();
+                    assert_eq!(output.downcast_ref::<u32>(), Some(&6));
+                }
+                assert_eq!(&*log.borrow(), &["begin", "fetch", "call", "finish"]);
+                Ok(())
+            })
+            .unwrap();
+        world
+            .parameter_unregistration_scope(|access| {
+                system.unregister(&mut ParamRegistration::new(access))
+            })
+            .unwrap();
         world.close().unwrap();
     }
 
@@ -461,7 +504,6 @@ mod lifecycle_tests {
     }
 }
 
-#[cfg(feature = "rc")]
 impl<F: crate::system::SystemFunction<M, Param = P>, P: crate::system_param::SystemParam, M>
     crate::system::FunctionSystem<F, P, M>
 {
@@ -490,7 +532,7 @@ impl<F: crate::system::SystemFunction<M, Param = P>, P: crate::system_param::Sys
         input: Option<crate::system::SystemInput<'_>>,
     ) -> Result<Option<Box<dyn std::any::Any>>, EcsError> {
         let FunctionSystemState::Initialized {
-            world_identity,
+            world_binding,
             state,
             prepared: true,
         } = &mut self.state
@@ -498,7 +540,7 @@ impl<F: crate::system::SystemFunction<M, Param = P>, P: crate::system_param::Sys
             return Err(system_error("系统没有有效准备"));
         };
         let cell = pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(world);
-        if *world_identity != cell.id() {
+        if *world_binding != cell.world_binding() {
             return Err(system_error("系统来自其他 World"));
         }
         let version = self
@@ -550,7 +592,7 @@ impl<'w> crate::system::SystemRunContext<'w> {
     pub(super) fn child_inner(
         &self,
         _position: usize,
-    ) -> Result<crate::system::SystemRunContext<'w>, pi_ecs_core::error::EcsError> {
+    ) -> Result<crate::system::SystemRunContext<'w>, pi_ecs_types::error::EcsError> {
         // 先由安全短借入口确认 Together 种类和位置，避免把 Exclusive 暴露给安全 child。
         self.access.child(_position)?;
         // SAFETY: 上面已确认 Together；这里只派生原声明上的描述，不兑现业务引用。
@@ -561,7 +603,7 @@ impl<'w> crate::system::SystemRunContext<'w> {
     pub(super) fn exclusive_child_inner(
         &self,
         _position: usize,
-    ) -> Result<crate::system::SystemRunContext<'w>, pi_ecs_core::error::EcsError> {
+    ) -> Result<crate::system::SystemRunContext<'w>, pi_ecs_types::error::EcsError> {
         // SAFETY: 仅派生描述，调用者通过 exclusive_child 的 unsafe 契约
         // 保证 ParamSet 成员短借及兄弟结果/物理缓存已结束。
         let access = unsafe { self.access.context_child(_position)? };
@@ -577,13 +619,17 @@ use crate::{
     system::{FunctionSystem, FunctionSystemState, SystemFunction, SystemId, SystemRunContext},
     system_param::{ParamRegistration, SystemParam},
 };
-use pi_ecs_core::{access::ResolvedAccess, error::EcsError};
+use pi_ecs_core::access::ResolvedAccess;
+use pi_ecs_types::error::EcsError;
 impl crate::system::UnitInput {
     pub(super) fn kind_inner() -> crate::system::SystemInputKind {
         crate::system::SystemInputKind::Unit
     }
     pub(super) fn bind_inner(input: crate::system::SystemInput<'_>) {
-        assert!(matches!(input, crate::system::SystemInput::Unit), "需要单位输入");
+        assert!(
+            matches!(input, crate::system::SystemInput::Unit),
+            "需要单位输入"
+        );
     }
 }
 impl<T: 'static> crate::system::OwnedInput<T> {
@@ -699,7 +745,6 @@ impl std::fmt::Display for ForeignUnregistration {
     }
 }
 
-#[cfg(feature = "rc")]
 impl SystemRunContext<'_> {
     pub(crate) fn is_foreign_unregistration(error: &EcsError) -> bool {
         error.downcast_ref::<ForeignUnregistration>().is_some()
@@ -707,7 +752,7 @@ impl SystemRunContext<'_> {
 }
 
 fn system_error(message: &'static str) -> EcsError {
-    pi_ecs_core::error::classified_error(pi_ecs_core::error::ErrorKind::InvalidState, message)
+    pi_ecs_types::error::classified_error(pi_ecs_types::error::ErrorKind::InvalidState, message)
 }
 
 impl<F, P: SystemParam, Marker> FunctionSystem<F, P, Marker> {
@@ -762,27 +807,22 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> FunctionSyste
         world: pi_ecs_core::world::WorldRef<'_>,
     ) -> Result<Vec<ResolvedAccess>, EcsError> {
         let FunctionSystemState::Initialized {
-            world_identity,
+            world_binding,
             state,
             prepared,
         } = &mut system.state
         else {
             return Err(system_error("系统尚未初始化或已注销"));
         };
-        if *world_identity != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(world).id()
+        if *world_binding
+            != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(world).world_binding()
         {
             return Err(system_error("系统来自其他 World"));
         }
         *prepared = false;
         system.prepared_access = None;
-        #[cfg(feature = "rc")]
         let access = P::prepare(state, &mut *world)?;
-        #[cfg(not(feature = "rc"))]
-        let access = P::prepare(state, world)?;
-        #[cfg(feature = "rc")]
         let declaration = P::declaration(state, &mut *world)?;
-        #[cfg(not(feature = "rc"))]
-        let declaration = P::declaration(state, world)?;
         fn flatten(access: ParamAccess, output: &mut Vec<ResolvedAccess>) {
             match access {
                 ParamAccess::Leaf(items) => output.extend(items),
@@ -811,7 +851,7 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> FunctionSyste
         context: SystemRunContext<'_>,
     ) {
         let FunctionSystemState::Initialized {
-            world_identity,
+            world_binding,
             state,
             prepared: true,
         } = &mut system.state
@@ -819,8 +859,8 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> FunctionSyste
             panic!("系统没有有效准备");
         };
         assert_eq!(
-            *world_identity,
-            context.access.world_cell().id(),
+            *world_binding,
+            context.access.world_cell().world_binding(),
             "系统来自其他 World"
         );
         assert!(system.prepared_access.is_some(), "系统缺少完整声明");
@@ -840,8 +880,8 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> FunctionSyste
         system: &mut FunctionSystem<F, P, Marker>,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        if let FunctionSystemState::Initialized { world_identity, .. } = &system.state {
-            if *world_identity != registration.access().world_id() {
+        if let FunctionSystemState::Initialized { world_binding, .. } = &system.state {
+            if *world_binding != registration.access().world_binding() {
                 return Err(system_error("系统来自其他 World").attach(ForeignUnregistration));
             }
         }
@@ -859,15 +899,21 @@ impl<F, P: crate::system_param::SystemParam, M> FunctionSystem<F, P, M> {
     pub(super) fn is_uninitialized_inner(&self) -> bool {
         matches!(self.state, FunctionSystemState::Uninitialized(_))
     }
-    #[cfg(feature = "rc")]
     pub(super) fn planning_declaration_inner(
         &self,
         _world: pi_ecs_core::world::WorldRef<'_>,
     ) -> Result<pi_ecs_core::access::AccessTree, EcsError> {
-        let FunctionSystemState::Initialized { world_identity, state, .. } = &self.state else {
+        let FunctionSystemState::Initialized {
+            world_binding,
+            state,
+            ..
+        } = &self.state
+        else {
             return Err(system_error("系统尚未初始化或已注销"));
         };
-        if *world_identity != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(_world).id() {
+        if *world_binding
+            != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(_world).world_binding()
+        {
             return Err(system_error("系统来自其他 World"));
         }
         let declaration = P::declaration(state, _world)?;
@@ -875,7 +921,6 @@ impl<F, P: crate::system_param::SystemParam, M> FunctionSystem<F, P, M> {
         Ok(declaration)
     }
 
-    #[cfg(feature = "rc")]
     pub(super) fn planning_ordering_access_inner(
         &self,
         _logical: &pi_ecs_core::access::OrderingArchetypes,
@@ -917,13 +962,13 @@ impl<F: SystemFunction<M, Param = P>, P: SystemParam, M> FunctionSystem<F, P, M>
         &mut self,
         _registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        let world_identity = _registration.access().world_id();
+        let world_binding = _registration.access().world_binding();
         match &self.state {
             FunctionSystemState::Initialized {
-                world_identity: bound,
+                world_binding: bound,
                 ..
             } => {
-                return if *bound == world_identity {
+                return if *bound == world_binding {
                     Ok(())
                 } else {
                     Err(system_error("系统来自其他 World"))
@@ -939,7 +984,7 @@ impl<F: SystemFunction<M, Param = P>, P: SystemParam, M> FunctionSystem<F, P, M>
         };
         let state = _registration.initialize_system::<P>(self.id, config.value)?;
         self.state = FunctionSystemState::Initialized {
-            world_identity,
+            world_binding,
             state,
             prepared: false,
         };

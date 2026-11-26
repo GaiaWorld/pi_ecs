@@ -4,8 +4,6 @@ mod table_inner;
 use crate::column::Column;
 use pi_ecs_types::component::ComponentId;
 use pi_ecs_types::entity::{ArchetypeId, Entity};
-#[cfg(not(feature = "rc"))]
-use std::sync::atomic::{AtomicU32, AtomicU64};
 /// 一个 Table 中的列序号；相同 ArchetypeId 使用同一列顺序。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ColumnId(
@@ -57,33 +55,16 @@ pub(crate) enum RowState {
     #[default]
     Retired,
 }
-/// 非 rc 待整理退休行；执行期唯一认领者追加，settle 等待全部追加者收束。
-/// 不使用共享 Vec 并发修改；len 只是已发布前缀，不能替代收束证明。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct PendingTableRemovals {
-    /// 每行至多登记一次；settle 读取后清空，不搬移仍存活的行。
-    pub(crate) rows: pi_append_vec::AppendVec<TableRow>,
-}
-/// rc 单线程待整理退休行；删除已即时缩短有效范围，本列表只服务同次 settle。
-#[cfg(feature = "rc")]
+/// 退休行记录；只在独占维护期间追加，整理后清空。
 pub(crate) struct PendingTableRemovals {
     /// 按退休顺序保存；settle 后清空。
     pub(crate) rows: Vec<TableRow>,
 }
-/// rc 行标记：单线程独占访问，直接保存状态，不需要内部可变性或原子。
-#[cfg(feature = "rc")]
+/// 行状态仅在独占维护时修改；查询期间冻结。
 #[derive(Default)]
 pub(crate) struct RowCell(
     /// 行状态；Table 以 &mut 访问，读者不与其并存。
     pub(crate) RowState,
-);
-/// 非 rc 行标记：原子 u64 打包完整键，Retired 使用 u64::MAX，不使用 UnsafeCell。
-/// 写入只由唯一认领者进行，读取只访问已发布前缀内的 Live 行。
-#[cfg(not(feature = "rc"))]
-#[derive(Default)]
-pub(crate) struct RowCell(
-    /// Live 为 KeyData::as_ffi 的完整键，Retired 为 u64::MAX；由 Table 认领/发布协议访问。
-    pub(crate) AtomicU64,
 );
 /// 全局实际 Table；行数含洞，列顺序与公共 TableLayout 一致。
 /// 只有 Live 行允许查询；原型绑定和当前位置必须与本 Table 一致。
@@ -91,37 +72,18 @@ pub struct Table {
     /// 全局公共布局编号。
     pub(crate) id: ArchetypeId,
     /// 行标记采用稳定扩展桶；槽默认值由内部工厂初始化为 Retired，不代表业务值存在。
-    pub(crate) rows: pi_arr::Arr<RowCell>,
+    pub(crate) rows: pi_arr::SegmentedArr<RowCell>,
     /// 每次加一认领唯一物理行；容量检查在认领前，不以该计数作为查询上界。
-    #[cfg(feature = "rc")]
     pub(crate) claimed_rows: u32,
-    /// 非 rc 原子认领计数，供并发写者共享。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) claimed_rows: AtomicU32,
     /// 连续已完成前缀，每次推进一行；仅访问此界限内的 Live 行。
     /// 不能越过未完成的早期行；执行失败直接 panic，不承诺失败行补发。
-    #[cfg(feature = "rc")]
     pub(crate) published_rows: u32,
-    /// 非 rc 原子发布前缀，查询以 Acquire 读取。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) published_rows: AtomicU32,
     /// 按布局列序保存的独占列；已发布 Live 行的每列均已初始化。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) columns: Box<[Column]>,
-    /// RC 列容器位于固定内部可变槽；行增长只改变列内部缓冲，不移动或替换 Column。
-    #[cfg(feature = "rc")]
-    pub(crate) columns: Box<[std::rc::Rc<std::cell::UnsafeCell<Column>>]>,
+    /// 列容器位于固定内部可变槽；行增长只改变列内部缓冲，不移动或替换 Column。
+    pub(crate) columns: Box<[std::sync::Arc<crate::fixed_slot::FixedSlot<Column>>]>,
     /// 已退休且尚未整理的行，每行至多登记一次；settle 后清空。
-    /// 非 rc 用 AppendVec 承接并发追加，rc 用本地 Vec。
     pub(crate) pending_removals: PendingTableRemovals,
-    // 参考 pi_world::safe_vec::insert，完成本行后等待前缀等于行号，再 CAS 加一发布，不越过前行。
-    // 成功发布使用 AcqRel、失败/等待使用 Acquire，使最后前缀读取者获得整个前缀的初始化。
-    // 所有普通检查/准备错误在认领行前返回；认领后的执行失败直接 panic。
-    // 不承诺 lock-free 进展：前行暂停时后行等待；调度不得安排依赖后行才能完成的前行。
-    // 不提供 panic 后续跑，不在 Drop 中等待发布；执行器不得依赖失败行补发才能退出。
-    // CAS 只保证认领和发布协议，不授权别名写入；源行退休仍由访问冲突规则保护。
-    // pending_removals 非 rc 采用 AppendVec：唯一认领者追加，settle 等待全部追加者收束后清空；
-    // rc 采用 Vec，由单线程独占写入。两者都不在普通增删中夹带填洞压缩。
+    // 调度须等结构维护结束后才交付查询借用；普通增删不填洞。
 }
 impl TableRow {
     /// 由已校验行号构造；越界调用方负责。
@@ -133,8 +95,42 @@ impl TableRow {
         self.0
     }
 }
+
+/// A contiguous range of published Table row metadata, including retired holes.
+pub struct PublishedRowSegment<'a> {
+    start: usize,
+    rows: &'a [RowCell],
+}
+
+impl PublishedRowSegment<'_> {
+    /// Outer None is outside this segment; inner None is a retired row.
+    pub fn entity_at(&self, row: usize) -> Option<Option<Entity>> {
+        self.rows
+            .get(row.wrapping_sub(self.start))
+            .map(|row| match row.0 {
+                RowState::Live(entity) => Some(entity),
+                RowState::Retired => None,
+            })
+    }
+}
+
 impl Table {
-    /// 认领一个空行并准备所有列槽；rc 单线程路径。
+    /// Bind the remainder of the first contiguous segment at a published row.
+    pub fn published_segment_from(&self, row: usize) -> Option<PublishedRowSegment<'_>> {
+        let end = self.published_rows as usize;
+        if row >= end {
+            return None;
+        }
+        let rows = self
+            .rows
+            .segments(row..end)
+            .next()
+            .expect("published row segment missing");
+        Some(PublishedRowSegment { start: row, rows })
+    }
+}
+impl Table {
+    /// 认领一个空行并准备所有列槽；只允许独占维护。
     /// u32 认领/发布计数表示尾后界；u32::MAX 保留为耗尽尾界，不分配该编号行。
     /// checked 容量检查先于任何槽修改，耗尽返回 ResourceExhausted，计数永久不回绕。
     /// 各列准备普通 Err 不推进认领计数，已准备空容量可保留；不构造或析构业务值。
@@ -153,12 +149,6 @@ impl Table {
     pub fn retire_row(&mut self, row: TableRow) {
         Self::retire_row_inner(self, row)
     }
-    /// 按列号取得列；越界返回 None。
-    /// 非 RC 保留原独占列接口；RC 在下方返回不可替换列的维护能力。
-    #[cfg(not(feature = "rc"))]
-    pub fn column_mut(&mut self, column: ColumnId) -> Option<&mut Column> {
-        self.columns.get_mut(column.0 as usize)
-    }
     /// 返回列数量。
     pub fn column_count(&self) -> usize {
         self.columns.len()
@@ -174,7 +164,6 @@ impl Table {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Table {
     /// # 用途
     /// column 为冻结列号；只交付槽操作，不允许替换列或取出底层 &mut Column，越界 None。
@@ -184,11 +173,10 @@ impl Table {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Table {
     /// # 用途
-    /// column 为固定列号；导出 Rc 分配体内的非拥有 Column 地址，越界 None，不授予读写权限。
-    /// 地址来自 Rc::as_ptr→UnsafeCell::get，非临时 &mut Column；移动 Table 或目录句柄不改变该分配体。
+    /// column 为固定列号；导出 固定句柄 分配体内的非拥有 Column 地址，越界 None，不授予读写权限。
+    /// 地址来自 Arc::as_ptr→UnsafeCell::get，非临时 &mut Column；移动 Table 或目录句柄不改变该分配体。
     pub fn column_address(&self, column: ColumnId) -> Option<std::ptr::NonNull<Column>> {
         self.column_address_inner(column)
     }

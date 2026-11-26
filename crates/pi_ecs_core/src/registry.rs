@@ -4,10 +4,9 @@ mod registry_inner;
 use crate::{
     archetype::Archetype,
     component::{ComponentId, ComponentInfo, StoragePolicy},
-    entity::ArchetypeId,
-    error::EcsError,
-    table::TableLayout,
 };
+use pi_ecs_storage::table::TableLayout;
+use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
 use std::{any::TypeId, collections::HashMap};
 /// 冻结后禁止新增组件与 Table，但仍允许为已登记类型显式声明新原型组合。
 /// 预计算后的待提交原型；只由 plan_archetype 构造，commit 前不修改 registry。
@@ -52,7 +51,7 @@ impl TypeRegistry {
     /// 内置与普通类型允许交错登记，首次登记按 components 末尾分配稳定编号，不预留前段、不在冻结时重排。
     /// 不同 N/T 特化各按完整 TypeId 登记，插件无须提前收集全部内置特化。
     /// T 显式实现 Component，Access 同源生成具体类型的唯一策略释放能力；不构造值。
-    /// T 的 Send+Sync 约束不证明 World/存储可并发；RC 不据此跨线程传递访问句柄。
+    /// T 的 Send+Sync 约束不证明 World/存储可并发；不据此跨线程传递访问句柄。
     /// 类型/布局与 ComponentPolicy<T> 必须一致；登记生成擦除适配，不接受独立分类或用户拼装函数。
     /// 安装由 BundleWriter::write_input 单态入口负责；旧登记芯暂停为失败桩，待实现新元数据发布。
     pub(crate) fn register_component<T: crate::component::Component>(

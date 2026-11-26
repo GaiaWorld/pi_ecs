@@ -1,4 +1,4 @@
-//! 运行时 Layout 的擦除环形队列；服务 rc Removed 旧值，不依赖 World。
+//! 运行时 Layout 的擦除环形队列；服务 Removed 旧值，不依赖 World。
 #[path = "raw_vec_deque_inner.rs"]
 mod raw_vec_deque_inner;
 use crate::ptr::{OwningPtr, Ptr, PtrMut};

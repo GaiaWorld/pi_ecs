@@ -1,11 +1,9 @@
 //! 创建与严格结构修改的唯一类型化输入；值直接移入存储，不做拥有值擦除。
 #[path = "bundle_inner.rs"]
 mod bundle_inner;
-use crate::{
-    component::{Component, ComponentId, PlainAccess},
-    error::EcsError,
-};
+use crate::component::{Component, ComponentId, PlainAccess};
 use bundle_inner::BundleParts;
+use pi_ecs_types::error::EcsError;
 use std::any::TypeId;
 /// # 用途
 /// 静态展平类型与按值直接写入协议，允许携带作用域寿命，不要求 static/Clone/Send/Sync。
@@ -140,7 +138,6 @@ pub struct ComponentValue<C: Component<Access = PlainAccess>>(
 /// 安装前只读验证来源，不保存组件值或目标地址，不开放任意 World。
 pub struct BundleContext<'a> {
     /// 不复用的目标 World 身份。
-    pub(crate) world_identity: u64,
     /// 短借身份表，不跨回调/析构持 Ref。
     pub(crate) entities: &'a crate::entity_store::EntityIdentityStore,
     /// 同源归零登记。

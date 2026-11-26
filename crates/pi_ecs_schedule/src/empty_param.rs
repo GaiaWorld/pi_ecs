@@ -6,7 +6,8 @@ use crate::{
     system::SystemRunContext,
     system_param::{ParamRegistration, SystemParam},
 };
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 // SAFETY: 空协议不产生任何 World 数据访问；各行为设计芯仍为失败桩。
 unsafe impl SystemParam for () {
     type Config = ();

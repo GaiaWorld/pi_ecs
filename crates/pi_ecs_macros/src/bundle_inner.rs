@@ -101,7 +101,7 @@ fn expand(input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 #(#types)*
                 types
             }
-            fn validate(&self, context: &#root::bundle::BundleContext<'_>) -> ::std::result::Result<(), #root::error::EcsError> {
+            fn validate(&self, context: &#root::bundle::BundleContext<'_>) -> ::std::result::Result<(), #root::EcsError> {
                 #(#validates)*
                 Ok(())
             }

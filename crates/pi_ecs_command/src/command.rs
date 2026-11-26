@@ -2,8 +2,7 @@
 #[path = "command_inner.rs"]
 mod command_inner;
 use pi_ecs_types::error::EcsError;
-use pi_share::Share;
-use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, RwLock};
 /// 模拟时间，宿主推进；不是组件变化 ChangeTick。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct SimulationTick(
@@ -11,51 +10,33 @@ pub struct SimulationTick(
     /// 库不隐式加一或回绕，调用者计算下一步时处理 u64 溢出。
     pub u64,
 );
-/// 运行代次，不随游戏快照回退；旧任务结果不得伪装为新代次。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WorldEpoch(
-    /// 单 World 单调代次，恢复时推进。
-    pub(crate) u64,
-);
-impl WorldEpoch {
-    /// 新 World 的初始代次；不暴露字段构造。
-    pub fn initial() -> Self {
-        Self::initial_epoch_inner()
-    }
-}
 /// 非拥有的延迟项取消凭据；到期变可见、取消或关闭后失效。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TimerKey {
-    /// 所属服务/队列及 epoch 的校验身份，不允许外部构造。
+    /// 所属服务/队列的校验身份，不允许外部构造。
     pub(crate) owner: u128,
     /// 队列内单调不复用的命令身份，耗尽拒绝接收，不借依赖槽代际回绕延长旧键有效性。
     pub(crate) slot: u64,
 }
 /// 提交失败交还 payload，不静默丢失调用方所有权。
 pub struct CommandSendError<C> {
-    /// 未登记/已关闭/旧 epoch/容量或期限校验错误。
+    /// 未登记/已关闭/容量或期限校验错误。
     pub error: EcsError,
     /// 未接收的原命令。
     pub command: C,
 }
 /// Hub 独占的类型目录；句柄只共享控制与队列，不强持目录或 World。
 pub(crate) struct CommandEndpoint {
-    /// RC 共享控制只含 Cell，句柄保活不延长 World，不依赖全目录 RefCell 进行发送。
-    #[cfg(feature = "rc")]
-    pub(crate) control: Share<CommandControl>,
-    /// RC 目录只在创建句柄/登记时查 TypeId，队列自己的短借独立。
-    #[cfg(feature = "rc")]
+    /// 共享控制协调关闭与时钟，句柄不保活 World。
+    pub(crate) control: Arc<CommandControl>,
+    /// 仅创建句柄和登记时查目录；各类型队列独立锁定。
     pub(crate) queues: std::collections::HashMap<std::any::TypeId, QueueEntry>,
-    /// RC 新队列身份，单调不复用，耗尽拒绝登记。
-    #[cfg(feature = "rc")]
+    /// 新队列身份，单调不复用，耗尽拒绝登记。
     pub(crate) next_queue: u64,
-    /// 第二轮并发后端占位，不影响本轮 RC 协议。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) _pending: (),
 }
 /// World 拥有的命令服务，具体存储可由资源承载，不让插件重复实现生命周期协议。
 pub struct CommandHub {
-    /// Hub 唯一拥有目录；RC 句柄只保活 control 与类型化队列，不保活此目录。
+    /// Hub 唯一拥有目录；句柄只保活 control 与类型化队列，不保活此目录。
     pub(crate) endpoint: CommandEndpoint,
 }
 /// 同一时刻的队列选择元数据，不授予消费资格。
@@ -68,14 +49,12 @@ pub struct CommandQueueStatus {
 impl CommandHub {
     /// # 用途
     /// 检查任一类型化队列是否仍有有效 Receiver；不消费消息、不检查 Sender 数量。
-    #[cfg(feature = "rc")]
     pub fn has_receiver_claims(&self) -> bool {
         self.has_receiver_claims_inner()
     }
     /// # 用途
-    /// 只读查询已登记 C 的就绪和资格；未登记、关闭或动态借用冲突返回错误。
+    /// 只读查询已登记 C 的就绪和资格；未登记或关闭返回错误。
     /// 不读取 payload、不推进定时器，也不创建 sender/receiver。
-    #[cfg(feature = "rc")]
     pub fn queue_status<C: Send + 'static>(&self) -> Result<CommandQueueStatus, EcsError> {
         self.queue_status_inner::<C>()
     }
@@ -103,49 +82,32 @@ impl CommandHub {
     ) -> Result<(), EcsError> {
         self.register_inner::<C>(capacity)
     }
-    /// epoch 为所属 World 当前代次；仅为已登记且未关闭队列创建发送端，失败不改服务。
-    pub fn sender<C: Send + 'static>(
-        &self,
-        epoch: WorldEpoch,
-    ) -> Result<CommandSender<C>, EcsError> {
-        self.sender_inner::<C>(epoch)
+    /// 仅为已登记且未关闭队列创建发送端，失败不改服务。
+    pub fn sender<C: Send + 'static>(&self) -> Result<CommandSender<C>, EcsError> {
+        self.sender_inner::<C>()
     }
-    /// epoch 为当前代次；阶段前领取 C 的唯一消费资格，冲突返回错误且不清队列。
-    pub fn receiver<C: Send + 'static>(
-        &mut self,
-        epoch: WorldEpoch,
-    ) -> Result<CommandReceiver<C>, EcsError> {
-        self.receiver_inner::<C>(epoch)
+    /// 阶段前领取 C 的唯一消费资格，冲突返回错误且不清队列。
+    pub fn receiver<C: Send + 'static>(&mut self) -> Result<CommandReceiver<C>, EcsError> {
+        self.receiver_inner::<C>()
     }
     /// now 不得倒退；静止点推进每类型定时轮（精度 1，直接映射模拟步），直到 pop(now) 返回 None。
     /// 不额外排序，不执行处理器；只移动槽键到就绪尾，不复制 payload，不再次检查队列满。
     /// 就绪所需索引空间在接收命令时预留，库滚动可能逐步推进且内部仍可分配，OOM/panic 不承诺恢复。
-    /// 前置错误不改状态；开始跨队列推进后内部 panic 不回滚，RC Hub 可用性必须永久撤销。
+    /// 前置错误不改状态；开始跨队列推进后内部 panic 不回滚，Hub 可用性必须永久撤销。
     pub fn advance(&mut self, now: SimulationTick) -> Result<(), EcsError> {
         self.advance_inner(now)
     }
 }
-/// 多生产者提交句柄；绑定取得时的 epoch，发送时不自动改为当前代次。
-/// rc 使用 Rc 入口，Sender 为 !Send/!Sync，仅限创建它的线程，不直接接收跨线程后台提交。
-/// 非 rc 使用 Arc 入口，具体线程安全仍须真实队列同步实现，不以 Arc 单独证明。
-/// payload 当前仍保留 Send 约束，本轮不顺带放宽。
+/// 多生产者提交句柄。
 pub struct CommandSender<C: Send + 'static> {
-    /// RC 直接持类型化队列和共享控制，不逐 send 查 TypeId。
-    #[cfg(feature = "rc")]
-    pub(crate) queue: Share<CommandQueue<C>>,
-    /// 第二轮旧入口表示。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) endpoint: Share<CommandEndpoint>,
-    /// 派发任务时捕获的运行代次。
-    pub(crate) epoch: WorldEpoch,
-    /// 类型身份，实际队列须校验。
-    pub(crate) marker: PhantomData<fn(C)>,
+    /// 直接持类型化队列和共享控制，不逐 send 查 TypeId。
+    pub(crate) queue: Arc<CommandQueue<C>>,
 }
 impl<C: Send + 'static> CommandSender<C> {
     /// command 被服务接收即入队可见，不代表业务成功；没有活消费者仍可保留。
     /// 失败返回原 payload；跨生产者到达顺序不承诺模拟确定性。
     pub fn send(&self, command: C) -> Result<(), CommandSendError<C>> {
-        // 设计已确认：先校验关闭、epoch、容量、命令身份与最坏就绪序号空间；
+        // 设计已确认：先校验关闭、容量、命令身份与最坏就绪序号空间；
         // 为全部未消费项预留就绪索引，再发布唯一 payload 与即时索引。
         // 正常拒绝不发布状态，解除短借后交还原输入；分配失败不保证恢复。
         self.send_inner(command)
@@ -161,9 +123,9 @@ impl<C: Send + 'static> CommandSender<C> {
     ) -> Result<TimerKey, CommandSendError<C>> {
         self.schedule_inner(deadline, command)
     }
-    /// key 必须属本队列及代次；成功取消尚未可见项并普通 Drop payload。
-    /// RC 在所属线程的单次短借内移出并释放名额；解除借用后才析构。
-    /// 已经可见/无效键返回 false，不撤回就绪命令；关闭/旧 epoch 返回错误。
+    /// key 必须属本队列；成功取消尚未可见项并普通 Drop payload。
+    /// 在队列锁内移出并释放名额；解除借用后才析构。
+    /// 已经可见/无效键返回 false，不撤回就绪命令；关闭返回错误。
     pub fn cancel(&self, key: TimerKey) -> Result<bool, EcsError> {
         self.cancel_inner(key)
     }
@@ -171,29 +133,18 @@ impl<C: Send + 'static> CommandSender<C> {
 /// 唯一消费资格，不 Clone；注销只交还资格，不自动清空队列。
 pub struct CommandReceiver<C: Send + 'static> {
     /// 本队列中永不复用的此次消费资格编号。
-    #[cfg(feature = "rc")]
     pub(crate) claim: u64,
-    /// RC 唯一消费资格所在的类型化队列，不保活 Hub 目录或 World。
-    #[cfg(feature = "rc")]
-    pub(crate) queue: Share<CommandQueue<C>>,
-    /// 第二轮旧入口表示。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) endpoint: Share<CommandEndpoint>,
-    /// 领取时固定的代次；第一轮不恢复/重绑，Drop 只交还 occupied，不清队列。
-    pub(crate) epoch: WorldEpoch,
-    /// 命令类型标记。
-    pub(crate) marker: PhantomData<fn() -> C>,
+    /// 唯一消费资格所在的类型化队列，不保活 Hub 目录或 World。
+    pub(crate) queue: Arc<CommandQueue<C>>,
 }
 impl<C: Send + 'static> CommandReceiver<C> {
     /// # 用途
     /// 创建只可消费的短借视图，不交出可替换的拥有句柄。
-    #[cfg(feature = "rc")]
     pub fn view(&mut self) -> CommandRead<'_, C> {
         self.view_inner()
     }
     /// # 用途
     /// 返回当前句柄拥有的消费资格编号；仅在同源队列和代次内比较。
-    #[cfg(feature = "rc")]
     pub fn claim_id(&self) -> u64 {
         self.claim
     }
@@ -204,12 +155,10 @@ impl<C: Send + 'static> CommandReceiver<C> {
     }
 }
 /// 系统参数使用的短借消费能力；不公开拥有句柄或 DerefMut。
-#[cfg(feature = "rc")]
 pub struct CommandRead<'a, C: Send + 'static> {
     /// 只在本次参数借用内保活，不能由调用者替换。
     pub(crate) receiver: &'a mut CommandReceiver<C>,
 }
-#[cfg(feature = "rc")]
 impl<C: Send + 'static> CommandRead<'_, C> {
     /// # 用途
     /// 固定本批可见上界并消费；批次结束前不能再次读取。
@@ -240,9 +189,6 @@ impl<C: Send + 'static> Drop for CommandReceiver<C> {
 }
 // 广播订阅：多个独立游标读取 &C，全部消费且无借用后回收，需 C:Send+Sync。
 // 快照保存未消费游戏项及模拟定时项：独立 payload、顺序、deadline、就绪/取消状态与键分配状态。
-// 恢复不重新入队；保存内容安装为新分支，旧 Sender epoch 不刷新，目标 World 不继承源发送资格。
-// 游戏状态内 TimerKey 对应恢复槽；外部旧分支 Key 的取消资格由调用方保证，不自动修复。
-// 宿主按历史截点重放外部输入并去重；重演不接现实输入、不启动不可撤销任务；真实时间定时留宿主。
 // 快照复制/恢复、消费资格重绑与广播接口延期；本轮不提供对应能力。
 // fory 为计划编解码选择，未引入依赖或验证版本；本地类型化命令不强制编解码。
 // 任意结构修改由普通命令处理系统在专门阶段执行，队列不授予 World 写权限，不设特殊结构命令队列。
@@ -260,47 +206,43 @@ pub enum CommandCapacity {
     Unbounded,
 }
 /// # 用途
-/// RC 关闭与时钟单源；所有句柄共享只读控制，Cell 仅在所属线程操作。
-#[cfg(feature = "rc")]
+/// 生命周期读锁可共享；宿主独占推进时间或关闭。
 pub(crate) struct CommandControl {
     /// 服务非复用身份，与队列身份组合进 TimerKey.owner；不是内存地址。
     pub(crate) identity: u64,
-    /// 所有队列共享代次，第一轮初始化后不变，句柄校验来源。
-    pub(crate) epoch: WorldEpoch,
-    /// Hub 关闭或推进内部失败时先置 true；用户析构重入发送必须拒绝。
-    pub(crate) closed: std::cell::Cell<bool>,
-    /// 最近成功接受的模拟时间；advance 前拒绝倒退，schedule 以本值判断立即可见。
-    pub(crate) now: std::cell::Cell<SimulationTick>,
+    pub(crate) lifecycle: RwLock<CommandLifecycle>,
+}
+
+pub(crate) struct CommandLifecycle {
+    pub(crate) closed: bool,
+    pub(crate) now: SimulationTick,
 }
 /// # 用途
-/// RC 目录中的一个类型化队列及只处理索引/清理的擦除操作；不逐命令 Box<dyn Any>。
-#[cfg(feature = "rc")]
+/// 目录中的一个类型化队列及只处理索引/清理的擦除操作；不逐命令 Box<dyn Any>。
 pub(crate) struct QueueEntry {
     /// 用已登记类型读取本队列唯一消费资格的占用状态。
     pub(crate) receiver_claimed: fn(&dyn std::any::Any) -> bool,
-    /// 唯一保存 Share<CommandQueue<C>>，创建句柄时校验真实 C 后克隆该 Share。
-    pub(crate) typed: Box<dyn std::any::Any>,
+    /// 唯一保存 Arc<CommandQueue<C>>，创建句柄时校验真实 C 后克隆该 Share。
+    pub(crate) typed: Box<dyn std::any::Any + Send + Sync>,
     /// 对 typed 执行已登记类型的到期索引迁移，不调用用户代码，不复制 payload。
     pub(crate) advance: fn(&dyn std::any::Any, SimulationTick),
     /// 从 typed 移出并清空全部 payload，解除短借后才析构；禁止在借用中调用 C::drop。
-    pub(crate) close: fn(&dyn std::any::Any),
+    pub(crate) detach: fn(&dyn std::any::Any) -> Box<dyn std::any::Any + Send>,
 }
 /// # 用途
-/// RC 单类型队列句柄；固定控制与身份在短借外，payload 状态按操作短借。
-#[cfg(feature = "rc")]
+/// 单类型队列句柄；固定控制与身份在短借外，payload 状态按操作短借。
 pub(crate) struct CommandQueue<C> {
     /// 关闭/时钟与服务身份，晚存活句柄只保活它，不保活 World。
-    pub(crate) control: Share<CommandControl>,
+    pub(crate) control: Arc<CommandControl>,
     /// 服务内单调队列编号，组合形成 owner，拒绝跨类型/跨 Hub 取消键。
     pub(crate) identity: u64,
     /// 固定容量策略，不因克隆 Sender 或更换 Receiver 改变。
     pub(crate) capacity: CommandCapacity,
     /// 每次操作短借；转交或析构 payload 前必须释放 guard，不持借用跨批次用户代码。
-    pub(crate) state: std::cell::RefCell<CommandQueueState<C>>,
+    pub(crate) state: Mutex<CommandQueueState<C>>,
 }
 /// # 用途
-/// RC payload 与两个索引；一份 payload 仅归 pending，ready/timer 只保存命令编号。
-#[cfg(feature = "rc")]
+/// payload 与两个索引；一份 payload 仅归 pending，ready/timer 只保存命令编号。
 pub(crate) struct CommandQueueState<C> {
     /// 命令编号不复用，取消/next 从此移出后释放容量；绝不留一份定时 payload 副本。
     pub(crate) pending: std::collections::HashMap<u64, CommandEntry<C>>,
@@ -320,7 +262,6 @@ pub(crate) struct CommandQueueState<C> {
 }
 /// # 用途
 /// 唯一拥有 C 的未消费命令；到期只清 timer_key 并追加 ready，不再次接收或申请名额。
-#[cfg(feature = "rc")]
 pub(crate) struct CommandEntry<C> {
     /// 接收后唯一 payload，移出前不能在索引回调复制或析构。
     pub(crate) value: C,
@@ -329,14 +270,14 @@ pub(crate) struct CommandEntry<C> {
 }
 impl<C: Send + 'static> Clone for CommandSender<C> {
     /// # 用途
-    /// 仅复制原队列句柄及原 epoch，不复制 C、不取得消费资格，不刷新来源代次。
+    /// 仅复制原队列句柄，不复制 C、不取得消费资格。
     fn clone(&self) -> Self {
         self.clone_inner()
     }
 }
 impl Drop for CommandHub {
     /// # 用途
-    /// RC 未显式关闭时复用 close，先关闭控制再逐队列移出清理，不留存活 Sender 可继续接收。
+    /// 未显式关闭时复用 close，先关闭控制再逐队列移出清理，不留存活 Sender 可继续接收。
     /// payload 析构期间不得持内部借用；析构 panic 不支持半关闭重试。
     fn drop(&mut self) {
         self.drop_inner()

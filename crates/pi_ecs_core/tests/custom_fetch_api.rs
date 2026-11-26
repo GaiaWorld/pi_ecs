@@ -1,11 +1,10 @@
 //! 外部 crate 视角的声明验收；不执行设计失败桩。
 
-#[cfg(feature = "rc")]
 #[allow(dead_code)]
 fn sparse_tick_install_protocol(
     storage: &mut pi_ecs_storage::storage::WorldStorage,
     component: pi_ecs_core::component::ComponentId,
-    entity: pi_ecs_core::entity::Entity,
+    entity: pi_ecs_types::entity::Entity,
     value: pi_ecs_storage::ptr::OwningPtr<'_>,
     ticks: pi_ecs_types::change_detection::ComponentTicks,
 ) -> Result<(), EcsError> {
@@ -16,18 +15,18 @@ fn sparse_tick_install_protocol(
 }
 use pi_ecs_core::{
     component::{Component, PlainAccess},
-    error::EcsError,
     query::{QueryData, ReadOnlyQueryData},
     query_fetch::{FetchAccess, FetchEntity, FetchScope, QueryFetch},
     world::World,
 };
+use pi_ecs_types::error::EcsError;
 
 struct Position;
 // 外部 core crate 能取得迭代所需物理成员，不读取私有字段；仅编译，不运行桩。
 #[allow(dead_code)]
 fn storage_members(
     storage: &pi_ecs_storage::storage::WorldStorage,
-    id: pi_ecs_core::entity::ArchetypeId,
+    id: pi_ecs_types::entity::ArchetypeId,
 ) -> Result<(), EcsError> {
     for row in 0..storage.published_rows(id.table)? {
         let _ = storage.row_entity(id.table, pi_ecs_storage::table::TableRow::new(row));
@@ -39,7 +38,6 @@ fn storage_members(
     }
     Ok(())
 }
-#[cfg(feature = "rc")]
 #[allow(dead_code)]
 fn storage_maintenance(
     storage: &mut pi_ecs_storage::storage::WorldStorage,
@@ -111,15 +109,14 @@ fn external_fetch_can_name_and_use_public_protocol() {
     assert_read_only::<CustomPosition>();
 }
 
-#[cfg(feature = "rc")]
 #[test]
 fn rc_world_write_point_query_reports_invalid_alias_and_entity_contexts() {
     use pi_ecs_core::{
-        bundle::ComponentValue,
-        component::StoragePolicy,
+        bundle::ComponentValue, component::StoragePolicy, query_batch::QueryEntityContext,
+    };
+    use pi_ecs_types::{
         entity::AllocationDomain,
         error::{prelude::ErrorInspectExt, ErrorKind},
-        query_batch::QueryEntityContext,
     };
     let mut world = World::new().unwrap();
     world
@@ -127,11 +124,11 @@ fn rc_world_write_point_query_reports_invalid_alias_and_entity_contexts() {
         .unwrap();
     world.finish_registration().unwrap();
     let matching = world
-        .spawn(AllocationDomain(0), ComponentValue(Position))
+        .insert(AllocationDomain(0), ComponentValue(Position))
         .unwrap()
         .forget();
-    let nonmatching = world.spawn(AllocationDomain(0), ()).unwrap().forget();
-    let missing = world.spawn(AllocationDomain(0), ()).unwrap().entity();
+    let nonmatching = world.insert(AllocationDomain(0), ()).unwrap().forget();
+    let missing = world.insert(AllocationDomain(0), ()).unwrap().entity();
     world.flush_destruction().unwrap();
     let (alias, unmatched, missing_error) = world
         .write_scope(|write| {
@@ -178,10 +175,10 @@ fn rc_world_write_point_query_reports_invalid_alias_and_entity_contexts() {
     world.close().unwrap();
 }
 
-#[cfg(feature = "rc")]
 #[test]
 fn rc_world_write_point_query_updates_a_table_slot_with_a_custom_sparse_read() {
-    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy, entity::AllocationDomain};
+    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy};
+    use pi_ecs_types::entity::AllocationDomain;
     struct Score(u32);
     impl Component for Score {
         type Access = PlainAccess;
@@ -196,7 +193,7 @@ fn rc_world_write_point_query_updates_a_table_slot_with_a_custom_sparse_read() {
     world.register_table(&[score]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(
+        .insert(
             AllocationDomain(0),
             (ComponentValue(Score(11)), ComponentValue(Position)),
         )
@@ -223,10 +220,10 @@ fn rc_world_write_point_query_updates_a_table_slot_with_a_custom_sparse_read() {
     world.close().unwrap();
 }
 
-#[cfg(feature = "rc")]
 #[test]
-fn rc_spawn_installs_table_and_sparse_values_and_reclaims_them() {
-    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy, entity::AllocationDomain};
+fn rc_insert_installs_table_and_sparse_values_and_reclaims_them() {
+    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy};
+    use pi_ecs_types::entity::AllocationDomain;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -255,7 +252,7 @@ fn rc_spawn_installs_table_and_sparse_values_and_reclaims_them() {
     world.register_table(&[table]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(
+        .insert(
             AllocationDomain(0),
             (
                 ComponentValue(SparseValue(drops.clone())),
@@ -276,14 +273,74 @@ fn rc_spawn_installs_table_and_sparse_values_and_reclaims_them() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
-#[cfg(feature = "rc")]
 #[test]
-fn rc_partial_spawn_cleans_installed_prefix_and_stops_world() {
+fn uniform_table_scan_crosses_segments_and_skips_retired_rows() {
+    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy};
+    use pi_ecs_types::entity::AllocationDomain;
+
+    struct Value(u32);
+    impl Component for Value {
+        type Access = PlainAccess;
+    }
+
+    let mut world = World::new().unwrap();
+    let component = world
+        .register_component::<Value>(StoragePolicy::TableEligible)
+        .unwrap();
+    world.register_table(&[component]).unwrap();
+    world.finish_registration().unwrap();
+    let entities: Vec<_> = (0..70)
+        .map(|n| {
+            world
+                .insert(AllocationDomain(0), ComponentValue(Value(n)))
+                .unwrap()
+                .forget()
+        })
+        .collect();
+    let retired = [0, 1, 15, 16, 31, 32, 63, 64];
+    for row in retired {
+        // SAFETY: forget transferred exactly one strong reference per entity.
+        assert!(unsafe { world.delete(entities[row]) }.unwrap());
+    }
+    world.flush_destruction().unwrap();
+
+    let mut write = world.query::<&mut Value>().unwrap();
+    {
+        // SAFETY: no other accesses or structural operations run in this scope.
+        let mut query = unsafe { write.query_mut(&mut world) }.unwrap();
+        let mut values: Vec<_> = query.iter_mut().unwrap().collect();
+        assert_eq!(values.len(), 70 - retired.len());
+        for value in &mut values {
+            value.0 += 100;
+        }
+    }
+    let mut read = world
+        .query::<(pi_ecs_types::entity::Entity, &Value)>()
+        .unwrap();
+    // SAFETY: this is the only access and all results are consumed here.
+    let actual: Vec<_> = unsafe { read.query(&mut world) }
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|(entity, value)| (entity, value.0))
+        .collect();
+    let expected: Vec<_> = entities
+        .into_iter()
+        .enumerate()
+        .filter(|(row, _)| !retired.contains(row))
+        .map(|(row, entity)| (entity, row as u32 + 100))
+        .collect();
+    assert_eq!(actual, expected);
+    world.close().unwrap();
+}
+
+#[test]
+fn rc_partial_insert_cleans_installed_prefix_and_stops_world() {
     use pi_ecs_core::{
         bundle::{Bundle, BundleContext, BundleWriter},
         component::StoragePolicy,
-        entity::AllocationDomain,
     };
+    use pi_ecs_types::entity::AllocationDomain;
     use std::{
         any::TypeId,
         panic::{catch_unwind, AssertUnwindSafe},
@@ -328,7 +385,7 @@ fn rc_partial_spawn_cleans_installed_prefix_and_stops_world() {
     world.register_table(&[first]).unwrap();
     world.finish_registration().unwrap();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let _ = world.spawn(AllocationDomain(0), Incomplete(First(drops.clone())));
+        let _ = world.insert(AllocationDomain(0), Incomplete(First(drops.clone())));
     }));
     assert!(result.is_err());
     assert!(world.is_stopped());
@@ -337,10 +394,10 @@ fn rc_partial_spawn_cleans_installed_prefix_and_stops_world() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
-#[cfg(feature = "rc")]
 #[test]
 fn rc_strict_add_installs_nonempty_bundle_and_preserves_identity() {
-    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy, entity::AllocationDomain};
+    use pi_ecs_core::{bundle::ComponentValue, component::StoragePolicy};
+    use pi_ecs_types::entity::AllocationDomain;
     struct Added(u64);
     impl Component for Added {
         type Access = PlainAccess;
@@ -367,7 +424,7 @@ fn rc_strict_add_installs_nonempty_bundle_and_preserves_identity() {
     world.register_table(&[id, retained]).unwrap();
     world.finish_registration().unwrap();
     let owned = world
-        .spawn(
+        .insert(
             AllocationDomain(0),
             (
                 ComponentValue(Removed),
@@ -391,13 +448,10 @@ fn rc_strict_add_installs_nonempty_bundle_and_preserves_identity() {
     world.close().unwrap();
 }
 
-#[cfg(feature = "rc")]
 #[test]
 fn rc_alter_installs_once_and_rejects_repeating_the_same_addition() {
-    use pi_ecs_core::{
-        alter::AlterState, bundle::ComponentValue, component::StoragePolicy,
-        entity::AllocationDomain,
-    };
+    use pi_ecs_core::{alter::AlterState, bundle::ComponentValue, component::StoragePolicy};
+    use pi_ecs_types::entity::AllocationDomain;
     struct Value(u64);
     impl Component for Value {
         type Access = PlainAccess;
@@ -407,7 +461,7 @@ fn rc_alter_installs_once_and_rejects_repeating_the_same_addition() {
         .register_component::<Value>(StoragePolicy::SparseOnly)
         .unwrap();
     world.finish_registration().unwrap();
-    let owned = world.spawn(AllocationDomain(0), ()).unwrap();
+    let owned = world.insert(AllocationDomain(0), ()).unwrap();
     let entity = owned.entity();
     std::mem::forget(owned);
     let mut state = AlterState::new(&world, &[id], &[]).unwrap();
@@ -427,15 +481,14 @@ fn assert_declaration_merges(declaration: &pi_ecs_core::query::QueryAccessDeclar
     let _ = declaration.to_access();
 }
 
-#[cfg(feature = "rc")]
 #[test]
 fn rc_typed_query_binds_external_changed_in_and_and_or() {
     use pi_ecs_core::{
         bundle::ComponentValue,
         component::StoragePolicy,
-        entity::{AllocationDomain, Entity},
         query_filter::{Or, With, Without},
     };
+    use pi_ecs_types::entity::{AllocationDomain, Entity};
     let mut world = World::new().unwrap();
     world
         .register_component::<Position>(StoragePolicy::SparseOnly)
@@ -449,10 +502,10 @@ fn rc_typed_query_binds_external_changed_in_and_and_or() {
         .unwrap();
     world.apply_tracking().unwrap();
     let present = world
-        .spawn(AllocationDomain(0), ComponentValue(Position))
+        .insert(AllocationDomain(0), ComponentValue(Position))
         .unwrap()
         .forget();
-    let absent = world.spawn(AllocationDomain(0), ()).unwrap().forget();
+    let absent = world.insert(AllocationDomain(0), ()).unwrap().forget();
     let window = pi_ecs_core::change_detection::ChangeWindow {
         last_run: None,
         this_run: world.read_change_tick(),
@@ -461,9 +514,18 @@ fn rc_typed_query_binds_external_changed_in_and_and_or() {
     let query = unsafe { and.query_with_window(&mut world, window) }.unwrap();
     assert_eq!(query.get(present).unwrap().0, present);
     assert!(query.get(absent).is_err());
+    let mut cursor = query.lookup_cursor().unwrap();
+    assert_eq!(cursor.get(present).unwrap().0, present);
+    assert!(cursor.get(absent).is_err());
+    assert_eq!(cursor.get(present).unwrap().0, present);
     let query = unsafe { or.query_with_window(&mut world, window) }.unwrap();
     assert!(query.get(present).unwrap().1.is_some());
     assert!(query.get(absent).unwrap().1.is_none());
+    let mut cursor = query.lookup_cursor().unwrap();
+    let first = cursor.get(present).unwrap().1.unwrap();
+    assert!(cursor.get(absent).unwrap().1.is_none());
+    assert!(cursor.get(Entity::default()).is_err());
+    assert!(std::ptr::eq(first, cursor.get(present).unwrap().1.unwrap()));
     world.close().unwrap();
 }
 

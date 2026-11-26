@@ -3,10 +3,10 @@
 mod bundle_input_inner;
 use crate::{
     bundle::{Bundle, BundleContext, BundleWriter},
-    error::EcsError,
     owned_entity::OwnedEntity,
 };
 use bundle_input_inner::InputParts;
+use pi_ecs_types::error::EcsError;
 use std::{any::TypeId, marker::PhantomData};
 /// # 用途
 /// 可扩展的单组件输入，Self 拥有尚未安装的责任，允许携带来源寿命，不要求 Default/Clone。
@@ -80,7 +80,7 @@ pub struct WeakArrayInput<'s, const N: usize, T: 'static> {
     /// 同源字段引用；N=0 可无绑定。
     pub(crate) binding: Option<WeakInputBinding<'s>>,
     /// 固定槽保存已取得的 weak 身份；未初始化后缀为 None，重复目标逐份记录。
-    pub(crate) values: [Option<crate::entity::Entity>; N],
+    pub(crate) values: [Option<pi_ecs_types::entity::Entity>; N],
     /// 用途类型，不拥有 T。
     pub(crate) marker: PhantomData<fn() -> T>,
 }
@@ -88,7 +88,7 @@ pub struct WeakArrayInput<'s, const N: usize, T: 'static> {
 /// 弱输入释放所需的单一来源绑定，不持整个 World。
 pub(crate) struct WeakInputBinding<'s> {
     /// 非复用 World 身份。
-    pub(crate) identity: u64,
+
     /// 每项短借身份表，不跨析构持 RefMut。
     pub(crate) entities: &'s crate::entity_store::EntityIdentityStore,
     /// 弱归零登记，不直接回收槽。

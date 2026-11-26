@@ -149,17 +149,17 @@ fn expand(mut input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> 
             type State = <#fields as #filter>::State;
             type FetchState = <#fields as #filter>::FetchState;
             type Fetch<#fetch_lifetime> = <#fields as #filter>::Fetch<#fetch_lifetime>;
-            fn init_state(#world: &#root::world::World) -> ::core::result::Result<Self::State, #root::error::EcsError> {
+            fn init_state(#world: &#root::world::World) -> ::core::result::Result<Self::State, #root::EcsError> {
                 <#fields as #filter>::init_state(#world)
             }
             fn init_fetch_state(
                 #state: &Self::State,
                 #scope: #root::query_fetch::FetchScope,
                 #binding: &#root::query_fetch::FetchBinding<'_>,
-            ) -> ::core::result::Result<#root::query::FetchStateResult<Self::FetchState>, #root::error::EcsError> {
+            ) -> ::core::result::Result<#root::query::FetchStateResult<Self::FetchState>, #root::EcsError> {
                 <#fields as #filter>::init_fetch_state(#state, #scope, #binding)
             }
-            fn declare_access(#state: &Self::State) -> ::core::result::Result<#root::query::QueryFilterDeclaration, #root::error::EcsError> {
+            fn declare_access(#state: &Self::State) -> ::core::result::Result<#root::query::QueryFilterDeclaration, #root::EcsError> {
                 <#fields as #filter>::declare_access(#state)
             }
             unsafe fn prepare<#fetch_lifetime>(
@@ -167,7 +167,7 @@ fn expand(mut input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> 
                 #scope: #root::query_fetch::FetchScope,
                 #state: &Self::State,
                 #fetch: &Self::FetchState,
-            ) -> ::core::result::Result<Self::Fetch<#fetch_lifetime>, #root::error::EcsError> {
+            ) -> ::core::result::Result<Self::Fetch<#fetch_lifetime>, #root::EcsError> {
                 unsafe { <#fields as #filter>::prepare(#access, #scope, #state, #fetch) }
             }
         }

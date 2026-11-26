@@ -28,12 +28,11 @@ impl StagePlan {
     /// 两个方向均有真实写先读依赖时返回 Err，由帧间编译器补报系统对；包括两个结构写系统的双向依赖。
     /// 单向依赖优先；只有排斥、写写或两个无方向的结构写才按登记顺序。无依赖且无排斥则不加边。
     /// 不修改普通 Stage 的排序策略，不做全图排序或成环回退。
-    #[cfg(feature = "rc")]
     pub(crate) fn strict_relation(
         logical: &OrderingArchetypes,
         earlier: &[pi_ecs_core::access::OrderingAccess],
         later: &[pi_ecs_core::access::OrderingAccess],
-    ) -> Result<OrderingRelation, pi_ecs_core::error::EcsError> {
+    ) -> Result<OrderingRelation, pi_ecs_types::error::EcsError> {
         Self::strict_relation_inner(logical, earlier, later)
     }
 
@@ -43,7 +42,7 @@ impl StagePlan {
     /// 组件、唯一资源、多例同槽/读全体按写先读，两个写者按登记顺序。
     /// 组件值写仅在含该组件的共享逻辑原型上先于值读或 tick 读；纯 tick 读不伪装成值读或通知观察。
     /// 双向依赖沿登记顺序/成环串行回退，不因 Changed 当前为 false 或追踪尚未启用删除边。
-    /// Spawn 目标或 Alter 源/目标的成员写先于受影响成员读取；新增组件的值/tick 及通知发布先于对应观察。
+    /// Insert 目标或 Alter 源/目标的成员写先于受影响成员读取；新增组件的值/tick 及通知发布先于对应观察。
     /// 保留值物理搬移只排斥，不当作业务值写；两个结构写系统无论潜在生产消费关系均按登记顺序。
     /// 同一对存在双向写先读要求按登记顺序；纯物理排斥也按登记顺序；无关系返回 Independent。
     /// 通知以组件+种类判同流物理排斥，不同流不因共享目录串行；只发布对应流才形成写先观察方向。
@@ -59,7 +58,7 @@ impl StagePlan {
     }
     /// # 用途
     /// world 提供冻结 Table/已发布组合；trees 含本阶段全部位置（含 ParamSet 成员）。
-    /// 先将所有 Spawn 完整目标作为种子去重，再从这些种子和已发布组合按全部 Alter 推导至固定点。
+    /// 先将所有 Insert 完整目标作为种子去重，再从这些种子和已发布组合按全部 Alter 推导至固定点。
     /// 元数据只经 World::table_layouts/archetypes、TableLayout::columns 及 Archetype::components 取得；
     /// 组件编号/来源经 ArchetypeComponent 只读访问，不访问 core 私有字段，不借物理存储。
     /// 保守忽略运行数据条件，遵守结构范围和严格增删，去重；不创建原型/推进版本/污染运行匹配。
@@ -67,7 +66,7 @@ impl StagePlan {
     pub(crate) fn ordering_archetypes(
         world: pi_ecs_core::world::WorldRef<'_>,
         trees: &[&pi_ecs_core::access::AccessTree],
-    ) -> Result<pi_ecs_core::access::OrderingArchetypes, pi_ecs_core::error::EcsError> {
+    ) -> Result<pi_ecs_core::access::OrderingArchetypes, pi_ecs_types::error::EcsError> {
         Self::ordering_archetypes_inner(world, trees)
     }
     /// # 用途

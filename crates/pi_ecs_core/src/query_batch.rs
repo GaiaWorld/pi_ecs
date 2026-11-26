@@ -1,10 +1,8 @@
 //! 批量点查；固定数组可并存，流式可变访问通过短借用避免别名。
 #[path = "query_batch_inner.rs"]
 mod query_batch_inner;
-use crate::{
-    entity::Entity,
-    query::{NoFilter, Query, QueryData, QueryFilter, QueryMut, ReadOnlyQueryData},
-};
+use crate::query::{NoFilter, Query, QueryData, QueryFilter, QueryMut, ReadOnlyQueryData};
+use pi_ecs_types::entity::Entity;
 /// 点查业务错误，不把内部授权失效伪装为不匹配。
 #[derive(Debug, pi_ecs_types::error::pi_result::ThisError)]
 #[pi_result(crate = ::pi_ecs_types::error::pi_result)]
@@ -20,7 +18,7 @@ pub enum QueryEntityContext {
     AliasedEntity(Entity),
 }
 /// 统一公共报告；精确点查原因作为 QueryEntityContext 保留，不解析显示文本。
-pub type QueryEntityError = crate::error::EcsError;
+pub type QueryEntityError = pi_ecs_types::error::EcsError;
 /// 固定批量失败，不返回部分借用，也不标记 Changed。
 #[derive(Debug, pi_ecs_types::error::pi_result::ThisError)]
 #[pi_result(crate = ::pi_ecs_types::error::pi_result)]
@@ -32,7 +30,7 @@ pub struct BatchQueryContext {
     pub cause: QueryEntityContext,
 }
 /// 批量查询统一公共报告；输入位置及精确原因作为 BatchQueryContext 保留。
-pub type BatchQueryError = crate::error::EcsError;
+pub type BatchQueryError = pi_ecs_types::error::EcsError;
 // 点查不存在映射 NotFound，不匹配映射 InvalidInput，可变重复映射 Conflict；
 // 批量保留 BatchQueryContext，沿同一原因映射公共分类，错误不交付部分引用。
 /// 只读逐项结果，输入允许重复，不自动略过错误。

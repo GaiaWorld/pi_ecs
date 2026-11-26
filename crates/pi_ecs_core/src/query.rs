@@ -1,4 +1,4 @@
-//! RC 查询可见性以完整身份/非 Null 发布位置为准，strong=0 待收束仍可读写组件，不能据此重新保活。
+//! 查询可见性以完整身份/非 Null 发布位置为准，strong=0 待收束仍可读写组件，不能据此重新保活。
 //! 点查/批量/遍历一致；begin_destroy 隐藏后不可见，结果存活期间禁止销毁收束。
 //! 紧凑查询状态及本次权限包装；无独立 View，点查与迭代复用内置 fetch 状态。
 #[path = "query_inner.rs"]
@@ -7,12 +7,10 @@ use crate::{
     access::{AccessDeclaration, AccessMode},
     change_detection::TrackingDemand,
     component::ComponentId,
-    entity::Entity,
-    error::EcsError,
     query_filter::FilterExpression,
     world::World,
 };
-#[cfg(feature = "rc")]
+use pi_ecs_types::{entity::Entity, error::EcsError};
 pub(crate) use query_inner::{missing_entity, unmatched_entity};
 /// 查询项在原型上的存在性；可选项缺失仍匹配，必需项缺失使原型不匹配。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +73,7 @@ impl QueryAccessDeclaration {
     }
 }
 /// 查询数据描述，框架提供内置组合，允许外部 unsafe 实现并承担完整访问及生命周期责任。
-/// RC 类型化 fetch 通过元组组合、值/tick 权限和单槽包装提供受限访问。
+/// 类型化 fetch 通过元组组合、值/tick 权限和单槽包装提供受限访问。
 /// # Safety
 /// 实现必须完整声明实际访问并保持结果生命周期，禁止内部可变别名和越权取值。
 pub unsafe trait QueryData {
@@ -229,7 +227,7 @@ pub(crate) mod private {
     /// 框架过滤标记的封闭边界，与数据描述封闭边界分离。
     pub trait Sealed {}
 }
-/// 一个匹配范围的紧凑 fetch 计划；RC 归属 QueryTable 的统一分支或变体分支。
+/// 一个匹配范围的紧凑 fetch 计划；归属 QueryTable 的统一分支或变体分支。
 pub(crate) struct QueryArchetype<Q: QueryData, F: QueryFilter> {
     /// 数据状态直接保存稳定容器地址，准备时直接绑定当前缓冲视图。
     pub(crate) data: Q::FetchState,
@@ -241,7 +239,7 @@ pub(crate) struct QueryArchetype<Q: QueryData, F: QueryFilter> {
 pub(crate) struct WorldQueryCache<Q: QueryData, F: QueryFilter> {
     /// 潜在相关 Table 的最小编号；tables 为空时规范为零，没有可访问上界。
     /// 冻结布局下首次确定，不以当前非空或已有匹配变体裁剪未来候选。
-    pub(crate) first_table: crate::entity::TableId,
+    pub(crate) first_table: pi_ecs_types::entity::TableId,
     /// 连续 Table 区间，tables[i] 对应 first_table + i。
     /// 非空时最大编号为 usize::from(first_table) + tables.len() - 1，计算不得在 u16 上溢出。
     /// 区间内空洞用 QueryTable::Excluded；区间外直接拒绝，不使用无符号回绕索引。
@@ -252,8 +250,8 @@ pub(crate) struct WorldQueryCache<Q: QueryData, F: QueryFilter> {
 /// 系统启动前按系统总量记录决定是否同步；参数只比较相关 Table 变体数量并扫描新增后缀。
 /// 宿主入口执行同样检查；布局替换代次变化才全量重建，新原型追加不推进该代次。
 /// 不匹配变体也计入已检查数量，成员增删不刷新匹配；不缓存实体行号。
-/// RC 的 FetchState 缓存冻结容器裸地址，随 World 身份核对；值/tick 缓冲视图仅在本次授权内绑定。
-/// 当前 RC 不提供存储替换/恢复操作；缓存不含可搬移缓冲地址，不因缓冲增长重新搜索容器。
+/// 的 FetchState 缓存冻结容器裸地址，随 World 身份核对；值/tick 缓冲视图仅在本次授权内绑定。
+/// 当前 不提供存储替换/恢复操作；缓存不含可搬移缓冲地址，不因缓冲增长重新搜索容器。
 pub struct QueryState<Q: QueryData, F: QueryFilter = NoFilter> {
     /// 宿主完整叶子声明的唯一拥有者；初始化验证 Q/F 后生成，首次计划同步成功后提交。
     /// 布局代次变化时在无活包装/结果的独占准备期整体重建；新增变体只刷新解析范围。
@@ -269,17 +267,16 @@ pub struct QueryState<Q: QueryData, F: QueryFilter = NoFilter> {
     /// 过滤声明。
     pub(crate) filter_state: F::State,
     /// 首次成功绑定后的 World 身份；None 表示尚未绑定，绑定后不得改指其他 World。
-    pub(crate) bound_world: Option<u64>,
+    pub(crate) bound_world: Option<crate::world::WorldBinding>,
     /// 本 World 的两级索引及紧凑计划，恢复或布局变化后整体重建。
     pub(crate) cache: WorldQueryCache<Q, F>,
 }
 impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
     /// # 用途
-    /// RC 冻结后的 world 静止点创建并绑定状态，登记本查询数据/过滤逐组件 tick 并集。
+    /// 冻结后的 world 静止点创建并绑定状态，登记本查询数据/过滤逐组件 tick 并集。
     /// 类型/声明失败清理本次部分登记，不修改业务值；无 tick 需求也绑定 World 身份。
     /// 不立即应用 tick 槽；宿主调用 World::apply_tracking 后才使用，系统复用 Stage 登记屏障。
     /// 本入口仅宿主 Idle；系统初始化使用 ParameterRegistration::query_state，不能因根 Running 统一放行。
-    #[cfg(feature = "rc")]
     pub fn new(world: &mut World) -> Result<Self, EcsError> {
         Self::new_registered(world)
     }
@@ -288,7 +285,6 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
     /// 已解除/无需求幂等；成功后本状态禁止再查询，重新使用须创建新状态，不自动重新登记。
     /// 不影响其他查询/通知订阅；本次不运行维护，下一次 apply_tracking 更新有效开关。
     /// 本入口仅宿主 Idle/Stopped；系统失败清理/注销经 ParameterRegistration::unregister_query。
-    #[cfg(feature = "rc")]
     pub fn unregister_tracking(&mut self, world: &mut World) -> Result<(), EcsError> {
         self.unregister_tracking_inner(world)
     }
@@ -413,10 +409,35 @@ impl<Q: ReadOnlyQueryData, F: QueryFilter> Query<'_, Q, F> {
     pub fn get(&self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
         Self::query_get_inner(self, entity)
     }
+    /// 为一批只读点查复用最近一次匹配范围的访问器。
+    /// 每次仍检查实体当前位置并执行动态过滤；切换范围时重新绑定。
+    pub fn lookup_cursor(&self) -> Result<QueryLookupCursor<'_, Q, F>, EcsError> {
+        let mut access = self.access.fetch_access()?;
+        access.window = self.window;
+        Ok(QueryLookupCursor {
+            access,
+            state: self.state,
+            current: None,
+        })
+    }
     /// 遍历紧凑匹配原型成员，跳过洞且每实体最多一次；不承诺稳定顺序。
     pub fn iter(&self) -> Result<crate::query_iter::QueryIter<'_, Q, F>, EcsError> {
         Self::iter_inner(self)
     }
+}
+
+/// 一次只读查询内的点查游标；派生结果由原查询保活，可以跨游标推进继续使用。
+pub struct QueryLookupCursor<'w, Q: ReadOnlyQueryData, F: QueryFilter = NoFilter> {
+    access: crate::query_fetch::FetchAccess<'w>,
+    state: &'w QueryState<Q, F>,
+    current: Option<LookupScope<'w, Q, F>>,
+}
+
+struct LookupScope<'w, Q: ReadOnlyQueryData, F: QueryFilter> {
+    scope: crate::query_fetch::FetchScope,
+    plan: &'w QueryArchetype<Q, F>,
+    filter: F::Fetch<'w>,
+    data: Option<Q::Fetch<'w>>,
 }
 /// 本次可变包装，直接绑定共享 World；组件可变性由调用方/调度器证明，不申请宿主门禁。
 pub struct QueryMut<'w, Q: QueryData, F: QueryFilter = NoFilter> {
@@ -474,8 +495,7 @@ mod unchecked_binding_compile_checks {
         Ok(())
     }
 }
-// 长期 FetchState 与本次 Fetch 分开；RC 状态直接保存稳定容器地址，不保存可搬移值/tick 缓冲地址。
-// 无额外后端 guard：非 rc 分段地址稳定，rc 增长需要独占且借用期内无法增长；
+// 长期 FetchState 与本次 Fetch 分开；状态直接保存稳定容器地址，不保存可搬移值/tick 缓冲地址。
 // 因此所有结果寿命由 FetchAccess/Query 的 'w 约束，不需要另建遗忘型 guard 表。
 // 单点结果借用本次 Query/QueryMut；遍历每实体最多一次，结构修改前必须结束。
 // QueryState 直接共享入口均 unsafe 且不申请门禁/租约，系统由调度器证明后在内部绑定。
@@ -501,7 +521,7 @@ pub(crate) enum QueryTable<Q: QueryData, F: QueryFilter> {
         /// 本 Table 匹配的紧凑变体计划；完整新条目成功后才追加 map 并发布。
         entries: Vec<(
             // 真实变体编号，用于成员遍历；不重复保存可由外层计算的 TableId。
-            crate::entity::VariantId,
+            pi_ecs_types::entity::VariantId,
             // 本变体的数据与过滤获取状态，不再持有计划包装。
             QueryArchetype<Q, F>,
         )>,

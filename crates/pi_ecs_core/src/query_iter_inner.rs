@@ -1,9 +1,9 @@
 //! 查询迭代：每个缓存范围只绑定一次 fetch，逐行验证发布位置。
 use crate::{
-    error::EcsError,
     query::{Query, QueryData, QueryFilter, QueryMut, ReadOnlyQueryData},
     query_iter::QueryIter,
 };
+use pi_ecs_types::error::EcsError;
 impl<Q: ReadOnlyQueryData, F: QueryFilter> Query<'_, Q, F> {
     pub(crate) fn iter_inner<'a>(query: &'a Self) -> Result<QueryIter<'a, Q, F>, EcsError> {
         let mut access = query.access.fetch_access()?;
@@ -32,17 +32,17 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
             variant_cursor: 0,
             member_cursor: 0,
             current: None,
+            row_segment: None,
         }
     }
 
     pub(crate) fn next_inner(iter: &mut Self) -> Option<Q::Item<'w, 'w>> {
-        #[cfg(feature = "rc")]
         {
             use crate::{
-                entity::ArchetypeId,
                 query::QueryTable,
                 query_fetch::{FetchEntity, FetchScope, FilterFetch, PreparedFetch, QueryFetch},
             };
+            use pi_ecs_types::entity::ArchetypeId;
             let world = iter.access.world.pointer.as_ptr();
             // SAFETY: only read identity/member metadata under the original authorization.
             let (storage, entities) = unsafe {
@@ -55,7 +55,7 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
             };
             loop {
                 let entry = iter.state.cache.tables.get(iter.table_cursor)?;
-                let table = crate::entity::TableId(
+                let table = pi_ecs_types::entity::TableId(
                     u16::try_from(usize::from(iter.state.cache.first_table) + iter.table_cursor)
                         .expect("查询 Table 编号越界"),
                 );
@@ -82,6 +82,7 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                         iter.variant_cursor = 0;
                         iter.member_cursor = 0;
                         iter.current = None;
+                        iter.row_segment = None;
                         continue;
                     }
                 };
@@ -93,9 +94,14 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                     }
                     iter.member_cursor = 0;
                     iter.current = None;
+                    iter.row_segment = None;
                     continue;
                 }
                 if iter.current.is_none() {
+                    iter.access.table_scan_end = match scope {
+                        FetchScope::Table { .. } => Some(len as usize),
+                        FetchScope::Archetype { .. } => None,
+                    };
                     // SAFETY: these typed plans and the leaf authorization came from the same frozen cache.
                     iter.current = Some(unsafe {
                         PreparedFetch {
@@ -120,9 +126,25 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                 iter.member_cursor += 1;
                 let (entity, table_row) = match scope {
                     FetchScope::Table { .. } => {
-                        let Some(entity) =
-                            storage.row_entity(table, crate::table::TableRow::new(row))
-                        else {
+                        let index = row as usize;
+                        let entity = match iter
+                            .row_segment
+                            .as_ref()
+                            .and_then(|segment| segment.entity_at(index))
+                        {
+                            Some(entity) => entity,
+                            None => {
+                                let segment = storage
+                                    .table(table)
+                                    .expect("查询 Table 缺失")
+                                    .published_segment_from(index)
+                                    .expect("查询发布行缺失");
+                                let entity = segment.entity_at(index).expect("查询段起点缺失");
+                                iter.row_segment = Some(segment);
+                                entity
+                            }
+                        };
+                        let Some(entity) = entity else {
                             continue;
                         };
                         (entity, row)
@@ -153,7 +175,5 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                 }
             }
         }
-        #[cfg(not(feature = "rc"))]
-        panic!("非 RC 查询迭代延期")
     }
 }

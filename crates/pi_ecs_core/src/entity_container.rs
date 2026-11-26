@@ -8,10 +8,9 @@
 //! clear 逐节点转移再释放，剩余节点始终由有效头链接持有；不得先摘空整条链却无清理主体。
 #[path = "entity_container_inner.rs"]
 mod entity_container_inner;
-use crate::{
-    destruction::ReleaseContext, entity::Entity, error::EcsError, owned_entity::OwnedEntity,
-    ptr::OwningPtr,
-};
+use crate::{destruction::ReleaseContext, owned_entity::OwnedEntity};
+use pi_ecs_storage::ptr::OwningPtr;
+use pi_ecs_types::{entity::Entity, error::EcsError};
 use std::marker::PhantomData;
 pi_key::new_key_type! {
     /// 单链节点键；List/Queue 各自的节点池内部解释，不提供跨池转换。
@@ -30,7 +29,6 @@ pub struct EntityListRef<'a, 'w, T: 'static> {
     /// 节点池共享短借用，随头借用结束；不得从中构造整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -46,7 +44,6 @@ pub struct EntityQueueRef<'a, 'w, T: 'static> {
     /// 节点池共享短借用，随头借用结束；不得从中构造整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -62,7 +59,6 @@ pub struct EntityDequeRef<'a, 'w, T: 'static> {
     /// 节点池共享短借用，随头借用结束；不得从中构造整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -176,7 +172,7 @@ pub(crate) enum ChainCursor {
 }
 impl Iterator for EntityChainIter<'_> {
     type Item = Entity;
-    /// 返回 Copy 裸身份，不返回节点引用；RC 每次 next 短借后端并复制目标/后继后结束借用。
+    /// 返回 Copy 裸身份，不返回节点引用；每次 next 短借后端并复制目标/后继后结束借用。
     /// 所属头的共享借用阻止改本链，但不阻止其他头操作；不缓存后端槽地址。
     /// 内部损坏/借用重入停止，正常尾部为 None。
     fn next(&mut self) -> Option<Self::Item> {
@@ -287,7 +283,6 @@ pub struct EntityOwnedIter<'a, 'w> {
     /// 借用本次访问对象和链，防止遍历期间修改或回收；错误时游标留在当前项。
     pub(crate) chain: EntityChainIter<'a>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -315,14 +310,12 @@ pub(crate) struct EntityNode {
     /// 一份目标强责任。
     pub(crate) value: Entity,
 }
-/// rc 单链节点池：pi_slotmap 稳定槽 + 代际，LinkKey 直接作为槽表键。
+/// 单链节点池：pi_slotmap 稳定槽 + 代际，LinkKey 直接作为槽表键。
 /// 插入/移出需要 &mut；节点链由 EntityList/Queue 头解释。
-#[cfg(feature = "rc")]
 pub(crate) struct NodePool<N> {
     /// 稳定槽表；槽值为单链节点。
     pub(crate) slots: pi_slotmap::SlotMap<LinkKey, N>,
 }
-#[cfg(feature = "rc")]
 impl<N> NodePool<N> {
     /// 插入节点并返回稳定键；失败直接 panic，不返回半节点。
     /// 调用者在可分配/可展开期间仍持输入 OwnedEntity；节点已安装后的责任解除必须无展开。
@@ -343,21 +336,76 @@ impl<N> NodePool<N> {
         Self::node_pool_remove_inner(self, key)
     }
 }
-/// World 统一节点池；RC 两后端分别 RefCell，所有活值/Removed 访问共享来源，只在操作内部短借。
+/// 单个完整容器组件类型的节点池。活值与 Removed 使用同一来源，只在操作内部持锁。
 /// 不允许 Ref/RefMut 或节点地址逃逸；扩容可搬槽，头/遍历器仅存完整键，next 只返回 Entity 副本。
 /// 节点池借用结束后才强计数操作、标记/通知、释放或用户析构；不同头可交错操作，不嵌套借池。
-/// 借用冲突/损坏标停，不伪装空容器；非 RC 后端仍待定，不由此增加线程能力。
+/// 借用冲突/损坏标停，不伪装空容器。
 pub(crate) struct EntityNodePools {
     /// List/Queue 单链节点池。
-    #[cfg(feature = "rc")]
-    pub(crate) links: std::cell::RefCell<NodePool<EntityLink>>,
+    pub(crate) links: NodePoolLock<NodePool<EntityLink>>,
     /// Deque 存储；各容器头只保存 head/tail/len。
-    #[cfg(feature = "rc")]
-    pub(crate) deque: std::cell::RefCell<pi_slot_deque::DequeStorage<DequeKey, EntityNode>>,
-    /// 非 rc 节点池的并发表示随后端改造补齐；不在本轮声明假实现。
-    // @to_design 非 rc 节点池并发分配/回收与级联工作项
-    #[cfg(not(feature = "rc"))]
-    pub(crate) _pending: (),
+    pub(crate) deque: NodePoolLock<pi_slot_deque::DequeStorage<DequeKey, EntityNode>>,
+}
+
+impl Default for EntityNodePools {
+    fn default() -> Self {
+        Self {
+            links: NodePoolLock::new(NodePool {
+                slots: Default::default(),
+            }),
+            deque: NodePoolLock::new(Default::default()),
+        }
+    }
+}
+
+/// Frozen after registration. The full Rust type is the pool identity, including
+/// the container kind and its tag. Node keys are local to that type's pool.
+#[derive(Default)]
+pub(crate) struct NodePoolDirectory(std::collections::HashMap<std::any::TypeId, EntityNodePools>);
+
+impl NodePoolDirectory {
+    pub(crate) fn register<C: 'static>(&mut self) {
+        self.0.entry(std::any::TypeId::of::<C>()).or_default();
+    }
+
+    pub(crate) fn get<C: 'static>(&self) -> &EntityNodePools {
+        self.0
+            .get(&std::any::TypeId::of::<C>())
+            .expect("registered container node pool")
+    }
+
+    pub(crate) fn all_empty(&self) -> bool {
+        self.0
+            .values()
+            .all(|pool| pool.links.borrow().slots.is_empty() && pool.deque.borrow().len() == 0)
+    }
+}
+
+pub(crate) struct NodePoolLock<T>(std::sync::RwLock<T>);
+
+impl<T> NodePoolLock<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(std::sync::RwLock::new(value))
+    }
+
+    pub(crate) fn try_borrow(&self) -> std::sync::TryLockResult<std::sync::RwLockReadGuard<'_, T>> {
+        self.0.try_read()
+    }
+
+    pub(crate) fn try_borrow_mut(
+        &self,
+    ) -> std::sync::TryLockResult<std::sync::RwLockWriteGuard<'_, T>> {
+        self.0.try_write()
+    }
+
+    pub(crate) fn borrow(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.try_borrow().expect("node pool read conflict")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn borrow_mut(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.try_borrow_mut().expect("node pool write conflict")
+    }
 }
 /// 插入拒绝交还原拥有引用，链和计数不变。
 pub struct EntityInsertError<'w> {
@@ -366,7 +414,7 @@ pub struct EntityInsertError<'w> {
     /// 尚未消费的原责任。
     pub value: OwnedEntity<'w>,
 }
-/// 内置容器头，T 区分用途；只在 spawn/Alter 特定输入创建，无公开 new/Drop。
+/// 内置容器头，T 区分用途；只在 insert/Alter 特定输入创建，无公开 new/Drop。
 pub struct EntityList<T: 'static> {
     /// 首节点键；键类型化到单链池，不与其他容器种类混用。
     pub(crate) head: Option<LinkKey>,
@@ -381,10 +429,8 @@ pub struct EntityList<T: 'static> {
 pub struct EntityListMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityList<T>,
-    /// 节点池共享来源；RC 每方法内短借 RefCell 后端，不跨结果/用户代码保留，不恢复整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -422,7 +468,7 @@ impl<'w, T: 'static> EntityListMut<'_, 'w, T> {
         Self::list_pop_front(self)
     }
 }
-/// 内置容器头，T 区分用途；只在 spawn/Alter 特定输入创建，无公开 new/Drop。
+/// 内置容器头，T 区分用途；只在 insert/Alter 特定输入创建，无公开 new/Drop。
 pub struct EntityQueue<T: 'static> {
     /// 首节点键；键类型化到单链池。
     pub(crate) head: Option<LinkKey>,
@@ -437,10 +483,8 @@ pub struct EntityQueue<T: 'static> {
 pub struct EntityQueueMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityQueue<T>,
-    /// 节点池共享来源；RC 每方法内短借 RefCell 后端，不跨结果/用户代码保留，不恢复整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -478,7 +522,7 @@ impl<'w, T: 'static> EntityQueueMut<'_, 'w, T> {
         Self::queue_pop_front(self)
     }
 }
-/// 内置容器头，T 区分用途；只在 spawn/Alter 特定输入创建，无公开 new/Drop。
+/// 内置容器头，T 区分用途；只在 insert/Alter 特定输入创建，无公开 new/Drop。
 pub struct EntityDeque<T: 'static> {
     /// 容器头/尾/长度；节点存储由 World 的 DequeStorage 持有。
     pub(crate) deque: pi_slot_deque::Deque<DequeKey, EntityNode>,
@@ -489,10 +533,8 @@ pub struct EntityDeque<T: 'static> {
 pub struct EntityDequeMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityDeque<T>,
-    /// 节点池共享来源；RC 每方法内短借 RefCell 后端，不跨结果/用户代码保留，不恢复整个 World。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。

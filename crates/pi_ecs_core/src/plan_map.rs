@@ -21,8 +21,8 @@ impl ArchetypePlanMap {
     /// 扫描进度由 AlterCache.tables 单源维护，不用 get 的 None 推断是否扫描。
     pub(crate) fn get(
         &self,
-        table: crate::entity::TableId,
-        variant: crate::entity::VariantId,
+        table: pi_ecs_types::entity::TableId,
+        variant: pi_ecs_types::entity::VariantId,
     ) -> Option<u16> {
         Self::get_inner(self, table, variant)
     }
@@ -31,10 +31,10 @@ impl ArchetypePlanMap {
     /// 在临时区完成容量校验/压缩后发布；普通 Err 原映射不变，不能因废弃段占用误拒可表示的新映射。
     pub(crate) fn set(
         &mut self,
-        table: crate::entity::TableId,
-        variant: crate::entity::VariantId,
+        table: pi_ecs_types::entity::TableId,
+        variant: pi_ecs_types::entity::VariantId,
         plan: Option<u16>,
-    ) -> Result<(), crate::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         Self::set_inner(self, table, variant, plan)
     }
     /// 清空所有命中但保留固定头部；布局代次变化时整体重建。

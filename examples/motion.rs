@@ -26,14 +26,14 @@ struct Motion {
     velocity: Option<&'static Velocity>,
 }
 
-fn seed_stationary(mut spawn: Spawn<'_, ComponentValue<Position>>) {
+fn seed_stationary(mut insert: Insert<'_, ComponentValue<Position>>) {
     // Keep the strong responsibility until this one-shot example closes the World.
-    spawn.spawn(ComponentValue(Position(4))).unwrap().forget();
+    insert.insert(ComponentValue(Position(4))).unwrap().forget();
 }
 
-fn seed_moving(mut spawn: Spawn<'_, (ComponentValue<Position>, ComponentValue<Velocity>)>) {
-    spawn
-        .spawn((ComponentValue(Position(10)), ComponentValue(Velocity(3))))
+fn seed_moving(mut insert: Insert<'_, (ComponentValue<Position>, ComponentValue<Velocity>)>) {
+    insert
+        .insert((ComponentValue(Position(10)), ComponentValue(Velocity(3))))
         .unwrap()
         .forget();
 }
@@ -58,7 +58,7 @@ fn main() -> Result<(), EcsError> {
     let mut schedule = Schedule::new();
     let executor = schedule.add_executor(Executor::new(ExecutionMode::Serial)?)?;
     let mut stage = Stage::new(StageId(0), executor);
-    // Register the reader first to demonstrate the inferred Spawn -> reader edge.
+    // Register the reader first to demonstrate the inferred Insert -> reader edge.
     stage
         .add_system(SystemBuilder::new(read_motion).build(SystemId(0))?)
         .map_err(|rejected| rejected.error)?;

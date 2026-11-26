@@ -21,9 +21,9 @@ impl<T> std::fmt::Debug for InstallError<T> {
 }
 use pi_ecs_core::{
     access::ResolvedAccess,
-    error::EcsError,
     world::{World, WorldRef},
 };
+use pi_ecs_types::error::EcsError;
 /// 所属 Schedule 内唯一的阶段标识。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct StageId(
@@ -31,7 +31,6 @@ pub struct StageId(
     pub u32,
 );
 /// 安装拒绝时归还原图，已绑定的图仍可在原 World 上清偿。
-#[cfg(feature = "rc")]
 pub struct StageFlowInstallError {
     /// 安装拒绝的原因。
     pub error: EcsError,
@@ -47,30 +46,19 @@ pub struct Stage {
     /// 系统槽按登记顺序排列；下标即执行计划中的系统序号，运行期不重排或移除。
     pub(crate) systems: Vec<StageSystem>,
     /// 本阶段专用数据流：每次进入先派发，不与其他阶段或帧间图匹配。
-    #[cfg(feature = "rc")]
     pub(crate) entry_flow: Option<crate::inter_frame::SystemFlow>,
     /// 排序缓存所属 (World 身份, 布局替换代次, 已发布原型总量)，与系统匹配扫描进度职责不同。
     /// 首次/登记变化/注销时 None；仅潜在权限展开及排序全部成功才更新，运行中不推进。
-    pub(crate) ordering_snapshot: Option<(u64, u64, usize)>,
+    pub(crate) ordering_snapshot: Option<(pi_ecs_core::world::WorldBinding, u64, usize)>,
     /// 对应 ordering_snapshot 的排序结果；覆盖本阶段 Alter 潜在目标闭包，阶段内固定。
     pub(crate) ordering: Option<crate::stage_plan::StagePlan>,
     // 顺序约束：同组件先写后读；多个写者按登记顺序，最终由 stage_plan 计算。
 }
-/// 非 rc 构建的系统对象：可跨线程移动，供阶段计划把互不冲突的系统派发到工作线程。
-#[cfg(not(feature = "rc"))]
-pub(crate) type SystemObject = Box<dyn System + Send>;
-/// rc 单线程构建的系统对象：不要求 Send；Parallel 已在 Executor::new 拒绝。
-#[cfg(feature = "rc")]
+/// 单线程构建的系统对象：不要求 Send；Parallel 已在 Executor::new 拒绝。
 pub(crate) type SystemObject = Box<dyn System>;
 /// 可登记到 Stage 的系统的编译期门槛，随构建模式统一，不由调用者逐系统选择。
-#[cfg(not(feature = "rc"))]
-pub trait StageSystemBound: System + Send {}
-#[cfg(not(feature = "rc"))]
-impl<T: System + Send> StageSystemBound for T {}
-/// rc 单线程构建不附加 Send；并行与否由阶段准备的计划决定。
-#[cfg(feature = "rc")]
+/// 单线程构建不附加 Send；并行与否由阶段准备的计划决定。
 pub trait StageSystemBound: System {}
-#[cfg(feature = "rc")]
 impl<T: System> StageSystemBound for T {}
 /// 阶段内一个系统槽：实例及最近一次准备的展开权限。
 pub(crate) struct StageSystem {
@@ -98,7 +86,6 @@ impl Stage {
     /// # 用途
     /// 在组装期安装一个阶段入口图；已有图时拒绝，不替换实例或清偿已发布状态。
     /// 入口图不得绑定帧间就绪队列；单位根可以从应用定时器取本次到期整批。
-    #[cfg(feature = "rc")]
     pub fn set_entry_flow(
         &mut self,
         flow: crate::inter_frame::SystemFlow,
@@ -114,13 +101,12 @@ impl Stage {
     }
 
     /// # 用途
-    /// RC 宿主在两次运行之间注销 id；world 为绑定 World，Idle/Stopped，无任务/参数借用。
+    /// 宿主在两次运行之间注销 id；world 为绑定 World，Idle/Stopped，无任务/参数借用。
     /// 未登记返回 Err 且不失效缓存；已注销返回 Ok，幂等。已初始化实例通过 System::unregister 清偿。
     /// 已初始化实例先核对 World 身份，异源不撤销缓存/不消费实例；核对成功才撤销排序并消费状态。
     /// 未初始化只释放配置，正常诊断也完成清偿并留下 None 空槽。
     /// 保留身份/槽位，不复用；不 flush/settle/分配 tick，归零留待维护或关闭。
     /// 内部故障/析构 panic 停止 World，不承诺可继续；不能只丢系统对象跳过参数注销。
-    #[cfg(feature = "rc")]
     pub fn unregister_system(
         &mut self,
         id: crate::system::SystemId,
@@ -129,12 +115,11 @@ impl Stage {
         self.unregister_system_inner(id, world)
     }
     /// # 用途
-    /// RC 静止点注销全部系统，按登记顺序清偿；world 是原绑定 World，Idle/Stopped 且无活参数。
+    /// 静止点注销全部系统，按登记顺序清偿；world 是原绑定 World，Idle/Stopped 且无活参数。
     /// 先通过 SystemFlow::close 清偿入口图，仅在图达到 Closed 时解除关联。图的清偿作用域负责展开标停。
     /// 图返回正常诊断时也继续注销普通系统，按清偿顺序返回首个诊断。
     /// 各系统正常返回 Err 仍继续其余注销并返回首个诊断；已消费系统不重复注销，清空排序缓存。
     /// 内部故障/panic 停止，不假装完成；不关闭 World、不维护实体、不运行系统。
-    #[cfg(feature = "rc")]
     pub(crate) fn unregister(&mut self, world: &mut World) -> Result<(), EcsError> {
         self.unregister_inner(world)
     }
@@ -145,7 +130,6 @@ impl Stage {
     }
     /// system 按登记顺序追加到本阶段，返回稳定槽位下标，不初始化或访问 World。
     /// 只接收未初始化的实例；拒绝返回 InstallError，原实例及其清偿责任不转移。
-    /// 编译期门槛随构建模式统一：非 rc 要求 S: Send，rc 单线程不要求。
     /// 是否实际并行由阶段准备基于真实原型与 Alter 目标计算的计划决定，不在此登记。
     /// 系统身份曾在本阶段使用（包括已注销）即返回错误且不加入；只追加，不复用空槽或热替换。
     /// 登记成功撤销排序缓存，前置拒绝不改变缓存；宿主仅在两次运行之间调用，不提供运行中请求队列。
@@ -166,9 +150,9 @@ impl Stage {
     /// world 不得同时由另一 Schedule 运行或被宿主结构修改；上一阶段已完全收束。
     /// 仅 Some 活动槽参与准备，None 空槽跳过；计划仍使用原稳定槽位，不把紧凑活动索引当作槽号。
     /// 第一遍按登记顺序调用全部活动 System::initialize，首错停止，之前成功登记保留，后续本次不尝试。
-    /// RC 第一遍完整包在 World::parameter_registration_scope 中，以 ParamRegistration 包装受限能力；
+    /// 第一遍完整包在 World::parameter_registration_scope 中，以 ParamRegistration 包装受限能力；
     /// 不临时退回 Idle，不借整份 World 给参数，不在 prepare/启动前刷新中再次打开登记作用域。
-    /// 初始化全部成功后登记集合稳定，RC 调用 World::apply_tracking 汇总全 World 而非仅本阶段需求。
+    /// 初始化全部成功后登记集合稳定，调用 World::apply_tracking 汇总全 World 而非仅本阶段需求。
     /// 应用失败本阶段不运行；第二遍逐系统 prepare，同步 Query/Alter 和权限。
     /// 两遍完成前不派发任何系统；第二遍不新增/注销生产者或订阅，启动前刷新同样不得初始化。
     /// 每次准备按当前已发布原型重新展开：Query/Lookup 使用本次匹配原型。
@@ -182,19 +166,16 @@ impl Stage {
     /// Alter::prepare 仅生成逻辑目标计划，阶段准备不创建原型组合闭包，不改变布局代次。
     /// 实际转换首次命中时才创建目标 variant；必须持排他结构能力，不能与活查询/组件借用重叠扩容。
     /// 未发布目标用 OrderingArchetypes/OrderingAccess 的逻辑序号，不冒充真实 ArchetypeId。
-    /// rc 单线程在冲突结果结束后直接创建；每个系统启动前同步已发布原型，普通已绑定视图不自动刷新。
+    /// 单线程在冲突结果结束后直接创建；每个系统启动前同步已发布原型，普通已绑定视图不自动刷新。
     /// ParamSet 每次成员重绑必须同步当前已发布结构，Alter 同时重建遍历快照并重证表顺序；有序后续系统也须看见前序目标及成员。
-    /// 非 rc 首版含 Alter 的系统独占运行，持布局写授权直到所有参数结果/guard 结束。
     /// 普通系统持布局读授权，可按已有值权限并行；结构写与任何其他系统不在同波。
     /// 同系统参数共用一次布局授权，仍校验源/目标与值访问别名；不得在写授权内重取读锁。
     /// 阶段入口比较 ordering_snapshot；变化时调用系统展开权限并重算排序，包含 Alter 潜在目标闭包。
     /// 入口成功后顺序固定；执行中新原型同步后续系统匹配及当前系统 ParamSet 按需重绑，下一次进入阶段才据新总量重排。
-    /// @to_design 第二轮非 RC：布局锁及受保护字段、授权 guard 与并行待运行子图刷新表示；RC 使用串行作用域与固定顺序。
     /// 并行启动的系统无前后可见性承诺；须明确同步顺序后才称后续系统，不能按线程启动时间推导。
     pub(crate) fn prepare(&mut self, world: WorldRef<'_>) -> Result<PreparedStage<'_>, EcsError> {
         Self::prepare_inner(self, world)
     }
-    /// executor 由 Schedule 按编号选择；world 按构建模式为 &mut（rc）或共享 &（非 rc）。
     /// 正常返回时本阶段所有任务及作用域发布已完成，不自动执行 settle。
     /// 准备失败不执行，执行失败不继续下一阶段；引用和 guard 必须在阶段返回前释放。
     pub(crate) fn run(

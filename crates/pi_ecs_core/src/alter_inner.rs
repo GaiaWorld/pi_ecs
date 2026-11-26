@@ -1,16 +1,18 @@
 //! 即时结构修改配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use crate::{
         access::{AccessTree, StructuralAccess},
         alter::{AlterState, QueryAlterState},
         change_detection::ChangeWindow,
         component::{Component, PlainAccess, StoragePolicy},
-        entity::{AllocationDomain, ArchetypeId, Entity, EntityLocation},
-        error::EcsError,
         query::{FetchStateResult, NoFilter, QueryFilter, QueryFilterDeclaration, QueryState},
         query_data::Has,
         world::World,
+    };
+    use pi_ecs_types::{
+        entity::{AllocationDomain, ArchetypeId, Entity, EntityLocation},
+        error::EcsError,
     };
 
     struct Tag;
@@ -55,11 +57,11 @@ mod tests {
     fn publish_empty(world: &mut World) -> Entity {
         let storage = world.storage.as_mut().unwrap();
         let id = ArchetypeId {
-            table: crate::entity::TableId(0),
-            variant: crate::entity::VariantId(0),
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let row = storage
-            .table_mut(crate::entity::TableId(0))
+            .table_mut(pi_ecs_types::entity::TableId(0))
             .unwrap()
             .claim_row()
             .unwrap();
@@ -67,8 +69,8 @@ mod tests {
             0,
             storage.member_len(id).unwrap(),
             row.index(),
-            crate::entity::TableId(0),
-            crate::entity::VariantId(0),
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(0),
         );
         let entity = world
             .entities
@@ -77,7 +79,7 @@ mod tests {
             .unwrap();
         storage.append_member(id, entity, row).unwrap();
         storage
-            .table_mut(crate::entity::TableId(0))
+            .table_mut(pi_ecs_types::entity::TableId(0))
             .unwrap()
             .publish_row(row, entity)
             .unwrap();
@@ -95,7 +97,7 @@ mod tests {
         let retired = publish_empty(&mut world);
         let last = publish_empty(&mut world);
         // SAFETY: the fixture gave this test one strong responsibility per published key.
-        assert!(unsafe { world.despawn(retired) }.unwrap());
+        assert!(unsafe { world.delete(retired) }.unwrap());
         world.flush_destruction().unwrap();
         let query = QueryState::<Has<Tag>, ExternalAll>::new(&mut world).unwrap();
         let mut declaration = query.declaration().unwrap().to_access().unwrap();
@@ -152,7 +154,7 @@ mod tests {
             .unwrap();
         state.query.unregister_tracking(&mut world).unwrap();
         for entity in [first, last] {
-            assert!(unsafe { world.despawn(entity) }.unwrap());
+            assert!(unsafe { world.delete(entity) }.unwrap());
         }
         world.flush_destruction().unwrap();
     }
@@ -161,12 +163,11 @@ use super::{Alter, AlterIter, AlterState, QueryAlter};
 use crate::{
     bundle::{Bundle, SystemBundle},
     component::ComponentId,
-    entity::Entity,
-    error::EcsError,
     world::{World, WorldRef},
 };
+use pi_ecs_types::{entity::Entity, error::EcsError};
 fn empty_cache(
-    identity: u64,
+    identity: crate::world::WorldBinding,
     epoch: u64,
     registry: &crate::registry::TypeRegistry,
     added: &[ComponentId],
@@ -181,7 +182,7 @@ fn empty_cache(
                 scanned_variants: 0,
             })
             .collect(),
-        world_identity: identity,
+        world_binding: identity,
         layout_epoch: epoch,
         map: crate::plan_map::ArchetypePlanMap::new(registry.tables.len()),
         plans: Vec::new(),
@@ -194,12 +195,11 @@ fn fill_cache(
     added: &[ComponentId],
     removed: &[ComponentId],
 ) -> Result<(), EcsError> {
-    use crate::{
-        archetype::ComponentSource,
+    use crate::{archetype::ComponentSource, structural_change::TransferComponent};
+    use pi_ecs_storage::table::ColumnId;
+    use pi_ecs_types::{
         entity::ArchetypeId,
         error::{classified_error, ErrorKind},
-        structural_change::TransferComponent,
-        table::ColumnId,
     };
     for plan in &mut cache.plans {
         plan.resolved_target = registry
@@ -236,7 +236,7 @@ fn fill_cache(
                 let target = registry.plan_archetype(&target_components)?;
                 let target_table = ArchetypeId {
                     table: target.id.table,
-                    variant: crate::entity::VariantId(0),
+                    variant: pi_ecs_types::entity::VariantId(0),
                 };
                 let layout = registry.table(target_table).expect("Alter 目标 Table 缺失");
                 let retained = retained
@@ -276,7 +276,6 @@ fn fill_cache(
     Ok(())
 }
 
-#[cfg(feature = "rc")]
 impl<Q: crate::query::QueryData, F: crate::query::QueryFilter> super::QueryAlterState<Q, F> {
     pub(super) fn declaration_inner(
         &self,
@@ -299,8 +298,8 @@ impl<Q: crate::query::QueryData, F: crate::query::QueryFilter> super::QueryAlter
     pub(crate) fn refresh_alter_cache(
         &mut self,
         registry: &crate::registry::TypeRegistry,
-        storage: Option<&crate::storage::WorldStorage>,
-        identity: u64,
+        storage: Option<&pi_ecs_storage::storage::WorldStorage>,
+        identity: crate::world::WorldBinding,
         epoch: u64,
     ) -> Result<(), EcsError> {
         use crate::query::QueryTable;
@@ -319,12 +318,14 @@ impl<Q: crate::query::QueryData, F: crate::query::QueryFilter> super::QueryAlter
                         .filter(|entry| usize::from(entry.id.table) == table_id)
                         .map(|entry| entry.id),
                 ),
-                QueryTable::Variants { entries, .. } => order.extend(entries.iter().map(
-                    |(variant, _)| crate::entity::ArchetypeId {
-                        table: crate::entity::TableId(table_id as u16),
-                        variant: *variant,
-                    },
-                )),
+                QueryTable::Variants { entries, .. } => {
+                    order.extend(entries.iter().map(|(variant, _)| {
+                        pi_ecs_types::entity::ArchetypeId {
+                            table: pi_ecs_types::entity::TableId(table_id as u16),
+                            variant: *variant,
+                        }
+                    }))
+                }
             }
         }
         let no_change = alteration.added.is_empty() && alteration.removed.is_empty();
@@ -375,7 +376,7 @@ impl AlterState {
         _added: &[ComponentId],
         _removed: &[ComponentId],
     ) -> Result<AlterState, EcsError> {
-        use crate::error::{classified_error, ErrorKind};
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         if !_world.registry.frozen {
             return Err(classified_error(
                 ErrorKind::InvalidState,
@@ -400,7 +401,7 @@ impl AlterState {
             ));
         }
         let cache = empty_cache(
-            _world.identity,
+            _world.binding,
             _world.layout_epoch,
             &_world.registry,
             &added,
@@ -414,21 +415,21 @@ impl AlterState {
 }
 impl AlterState {
     pub(super) fn prepare_inner(&mut self, _world: WorldRef<'_>) -> Result<(), EcsError> {
-        use crate::error::{classified_error, ErrorKind};
-        if _world.identity != self.cache.world_identity || !_world.registry.frozen {
+        use pi_ecs_types::error::{classified_error, ErrorKind};
+        if _world.binding != self.cache.world_binding || !_world.registry.frozen {
             return Err(classified_error(
                 ErrorKind::InvalidState,
                 "Alter 与冻结 World 不同源",
             ));
         }
-        self.cache = self.updated_cache(&_world.registry, _world.identity, _world.layout_epoch)?;
+        self.cache = self.updated_cache(&_world.registry, _world.binding, _world.layout_epoch)?;
         Ok(())
     }
 
     fn updated_cache(
         &self,
         registry: &crate::registry::TypeRegistry,
-        identity: u64,
+        identity: crate::world::WorldBinding,
         epoch: u64,
     ) -> Result<super::AlterCache, EcsError> {
         let mut next = if epoch == self.cache.layout_epoch {
@@ -442,7 +443,7 @@ impl AlterState {
                         scanned_variants: scan.scanned_variants,
                     })
                     .collect(),
-                world_identity: self.cache.world_identity,
+                world_binding: self.cache.world_binding,
                 layout_epoch: self.cache.layout_epoch,
                 map: crate::plan_map::ArchetypePlanMap {
                     entries: self.cache.map.entries.clone(),
@@ -461,7 +462,6 @@ impl AlterState {
         _world: WorldRef<'_>,
         _run: impl for<'a> FnOnce(&mut Alter<'a>) -> R,
     ) -> Result<R, EcsError> {
-        #[cfg(feature = "rc")]
         {
             self.prepare(_world)?;
             let mut authorization = _world.write()?;
@@ -474,14 +474,8 @@ impl AlterState {
                 tick,
             }))
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC Alter 延期",
-        ))
     }
 }
-#[cfg(feature = "rc")]
 fn apply_fixed_alter<I: Bundle>(
     cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
     state: &AlterState,
@@ -492,18 +486,17 @@ fn apply_fixed_alter<I: Bundle>(
 ) -> Result<(), EcsError> {
     use crate::{
         bundle::{BundleContext, BundleWriter},
-        error::{classified_error, ErrorKind},
         world::AccessMode,
     };
+    use pi_ecs_types::error::{classified_error, ErrorKind};
     let root = cell.pointer.as_ptr();
     // SAFETY: each caller supplies the exclusive short structural borrow for the
     // original World. Only detached identity and registry projections are read.
     unsafe {
         let access = &*std::ptr::addr_of!((*root).access);
-        let mode = access.mode.replace(AccessMode::Stopped);
+        let mode = access.mode.get();
         let active = matches!(mode, AccessMode::Maintaining | AccessMode::Running);
-        access.mode.set(mode);
-        if !active || state.cache.world_identity != cell.id() {
+        if !active || state.cache.world_binding != cell.world_binding() {
             return Err(classified_error(
                 ErrorKind::InvalidState,
                 "Alter 缺少同源结构授权",
@@ -542,7 +535,6 @@ fn apply_fixed_alter<I: Bundle>(
             ));
         }
         let context = BundleContext {
-            world_identity: cell.id(),
             entities,
             pending: &*std::ptr::addr_of!((*root).pending_destruction),
             access,
@@ -559,12 +551,11 @@ fn apply_fixed_alter<I: Bundle>(
                 targets: &[],
                 written: &mut written,
             });
-            let mode = access.mode.replace(AccessMode::Stopped);
+            let mode = access.mode.get();
             assert!(
                 matches!(mode, AccessMode::Maintaining | AccessMode::Running) && written == 0,
                 "新增 Bundle 未按声明完整写入"
             );
-            access.mode.set(mode);
             return Ok(());
         }
         let authorized = declared_order.unwrap_or(&ids);
@@ -586,15 +577,9 @@ impl Alter<'_> {
         _entity: Entity,
         _values: I,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             apply_fixed_alter(self.world, self.state, self.tick, _entity, _values, None)
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC Alter 延期",
-        ))
     }
 }
 impl<'run, Q, F, Add, Remove> QueryAlter<'run, Q, F, Add, Remove>
@@ -605,7 +590,6 @@ where
     Remove: Bundle,
 {
     pub(super) fn query_get_inner(&mut self, _entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let mut fetch = self.access.fetch_access()?;
             fetch.world = self.access.world.reborrow();
@@ -614,11 +598,6 @@ where
             // SAFETY: the short exclusive borrow excludes every other operation on this leaf.
             unsafe { crate::query::QueryState::fetch_one(&self.state.query, &fetch, _entity) }
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC Alter 延期",
-        ))
     }
     pub(super) fn iter_inner(&mut self) -> AlterIter<'_, 'run, Q, F, Add, Remove> {
         AlterIter {
@@ -633,7 +612,6 @@ where
         _entity: Entity,
         _values: I,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             {
                 let mut access = self.access.fetch_access()?;
@@ -659,11 +637,6 @@ where
                 Some(&self.state.added_order),
             )
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC QueryAlter 延期",
-        ))
     }
 }
 impl<Q, F, Add, Remove> AlterIter<'_, '_, Q, F, Add, Remove>
@@ -675,9 +648,9 @@ where
 {
     pub(super) fn iter_next_inner(&mut self) -> Option<Q::Item<'_, '_>> {
         self.current = None;
-        #[cfg(feature = "rc")]
         {
-            use crate::{query::QueryState, query_fetch::QueryFetch, table::TableRow};
+            use crate::{query::QueryState, query_fetch::QueryFetch};
+            use pi_ecs_storage::table::TableRow;
             let source = &mut *self.source;
             let mut access = source.access.fetch_access().expect("Alter requires a leaf");
             access.world = source.access.world.reborrow();
@@ -727,16 +700,14 @@ where
                 }
             }
         }
-        #[cfg(not(feature = "rc"))]
-        None
     }
     pub(super) fn iter_alter_inner<I: SystemBundle<Shape = Add>>(
         &mut self,
         _values: I,
     ) -> Result<(), EcsError> {
         let entity = self.current.ok_or_else(|| {
-            crate::error::classified_error(
-                crate::error::ErrorKind::InvalidState,
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "Alter 游标无当前项",
             )
         })?;

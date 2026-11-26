@@ -3,4 +3,5 @@ pub mod change_detection;
 pub mod component;
 pub mod entity;
 pub mod error;
+pub mod notification;
 pub mod resource;

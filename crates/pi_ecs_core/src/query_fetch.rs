@@ -1,10 +1,12 @@
 //! 查询计划、访问令牌与取值协议；不实现原始指针读取。
 use crate::{
     component::{Component, ComponentId, ComponentRead, ComponentWrite},
-    entity::{ArchetypeId, Entity, EntityLocation},
-    error::EcsError,
     query::QueryData,
     world::World,
+};
+use pi_ecs_types::{
+    entity::{ArchetypeId, Entity, EntityLocation},
+    error::EcsError,
 };
 
 /// 本次访问的内部权限令牌；仅可信查询入口构造，不提供安全的裸 World 逃逸。
@@ -20,8 +22,9 @@ pub struct FetchAccess<'w> {
     pub(crate) window: Option<crate::change_detection::ChangeWindow>,
     /// 已授权写上下文的统一 tick；只读授权为 None，write 不另行分配。
     pub(crate) write_tick: Option<crate::change_detection::ChangeTick>,
+    /// Scan hint only; point fetches leave this unset.
+    pub(crate) table_scan_end: Option<usize>,
     // 本访问不持有哈希/节点 guard：稀疏存储已改为两级 SparseArray，papaya 已移除。
-    // 地址稳定性由 storage 契约保证：非 rc 段增长不搬移旧槽；rc 增长需独占，借用期内不可增长。
     // 结果寿命统一由 'w 约束，禁止在授权结束后保留引用；不据 PhantomData 推导 Send/Sync。
 }
 /// 本次目标实体及其已校验位置，供过滤和取值共用，不跨结构修改保存。
@@ -65,7 +68,7 @@ impl<'w> FetchAccess<'w> {
     }
     /// entity 为框架传入的本次目标；取得 T 的授权写对象，缺失返回 None，不隐式插入或改结构。
     /// 返回 ComponentWrite：普通组件为 Mut，内置类型为专用写对象；按已有规则标 tick/通知，不开放绕过标记的写指针。
-    /// RC 容器写结果独占单个头但共享 EntityNodePools，每操作短借后端；不得逐项构造整个池的 &mut。
+    /// 容器写结果独占单个头但共享 EntityNodePools，每操作短借后端；不得逐项构造整个池的 &mut。
     /// 真实槽及 ChangeMarker 解析后统一调用 crate 内 component::write_component，不在每个 QueryData 重复构造内置对象。
     /// 类型、声明写权限、分区/原型范围及当前身份位置须在交出结果前校验；无写授权、无写 tick 或协议错误 panic。
     /// # Safety
@@ -81,7 +84,7 @@ impl<'w> FetchAccess<'w> {
     // 绝不为定位后续行重建整个 World/列/稀疏集合的可变引用；元数据共享访问不得覆盖活槽。
     // None 仅表示可选组件缺失，身份/权限/计划失配不能伪装 None；写包装不先标记。
     // 已确定：无后端 guard 需要保活；写 tick/ChangeMarker 注入与运行窗口仍需接入真实 fetch。
-    // RC read/write 通过配对芯验证原授权；不提供裸 World 或伪造声明入口。
+    // read/write 通过配对芯验证原授权；不提供裸 World 或伪造声明入口。
 }
 impl World {
     /// 查询本 World 已登记 T 的组件编号；未登记为 None，不访问业务值、不隐式注册或取得值权限。
@@ -111,7 +114,7 @@ pub unsafe trait QueryFetch<'w, Q: QueryData> {
         Self: Sized;
     /// 按 entity 的当前行取值，Column/Sparse OwningPtr 在此边界才转换为 Q 的引用组合。
     /// # Safety
-    /// entity 属于已准备区/原型、完整键/发布位置有效且匹配；RC 允许 strong=0 但非 Null。
+    /// entity 属于已准备区/原型、完整键/发布位置有效且匹配；允许 strong=0 但非 Null。
     /// 不把查询有效误作强增持许可；过滤已通过。返回可变值时，调用方必须保证
     /// 在所有仍存活结果及其他访问器间没有冲突；同一实体重复 fetch 不能自动成立。
     /// 结果不得借用 self 内部临时缓冲，应指向由 access 保活的存储。
@@ -139,9 +142,7 @@ pub(crate) struct PreparedFetch<'w, Q: QueryData, F: crate::query::QueryFilter> 
 /// 仅 core 在匹配条目初始化时构造，不向扩展提供整个 World；不用于每实体寻址。
 pub struct FetchBinding<'a> {
     /// 已冻结同源物理目录；只能取得非拥有容器缓存，不得从这里读取业务值。
-    pub(crate) storage: &'a crate::storage::WorldStorage,
-    /// 来源 World 的非复用身份；缓存不能用于其他 World。
-    pub(crate) world_identity: u64,
+    pub(crate) storage: &'a pi_ecs_storage::storage::WorldStorage,
     /// 冻结的原型元数据，供变体绑定按范围解析来源；只共享声明，不暴露业务值。
     pub(crate) archetypes: &'a [crate::archetype::Archetype],
 }
@@ -152,7 +153,7 @@ impl FetchBinding<'_> {
     /// 地址从存储后端的稳定根导出，普通运行不重复调用。
     pub fn column_address(
         &self,
-        table: crate::entity::TableId,
+        table: pi_ecs_types::entity::TableId,
         column: pi_ecs_storage::table::ColumnId,
     ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, EcsError> {
         self.column_address_inner(table, column)
@@ -175,7 +176,7 @@ pub enum FetchScope {
     /// 任意当前/未来合法变体均适用；逐实体仅校验 Table 归属，不匹配 variant。
     Table {
         /// 冻结的物理 Table 编号。
-        table: crate::entity::TableId,
+        table: pi_ecs_types::entity::TableId,
     },
     /// 只适用于一个已匹配原型。
     Archetype {

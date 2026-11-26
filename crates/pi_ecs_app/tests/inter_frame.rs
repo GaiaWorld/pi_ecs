@@ -1,7 +1,6 @@
-#![cfg(feature = "rc")]
-
 use pi_ecs_app::app::App;
-use pi_ecs_core::{command::CommandCapacity, world::World};
+use pi_ecs_command::command::CommandCapacity;
+use pi_ecs_core::world::World;
 
 #[test]
 fn app_posts_only_to_an_existing_world_queue() {
@@ -19,7 +18,7 @@ fn app_posts_only_to_an_existing_world_queue() {
 
 #[test]
 fn app_yields_then_runs_one_ready_queue_by_priority_and_binding_order() {
-    use pi_ecs_core::command::CommandRead;
+    use pi_ecs_command::command::CommandRead;
     use pi_ecs_schedule::{
         inter_frame::{FrameBudget, QueuePriority, ReadyRun},
         system_builder::SystemBuilder,
@@ -133,7 +132,7 @@ fn app_dispatches_an_owned_value_through_the_original_handle() {
 
 #[test]
 fn app_rejects_misbound_receiver_and_releases_prior_claim_on_close() {
-    use pi_ecs_core::command::CommandRead;
+    use pi_ecs_command::command::CommandRead;
     use pi_ecs_schedule::{inter_frame::FrameBudget, system_builder::SystemBuilder};
     use std::time::{Duration, Instant};
     let mut world = World::new().unwrap();
@@ -175,7 +174,7 @@ fn app_rejects_misbound_receiver_and_releases_prior_claim_on_close() {
 #[test]
 fn completion_sent_during_frame_waits_for_a_non_yielding_inter_frame_round() {
     use pi_ecs_app::app::ScheduleLabel;
-    use pi_ecs_core::command::CommandRead;
+    use pi_ecs_command::command::CommandRead;
     use pi_ecs_schedule::{
         executor::{ExecutionMode, Executor},
         inter_frame::{FrameBudget, ReadyRun},

@@ -4,9 +4,11 @@ mod alter_inner;
 use crate::{
     bundle::{Bundle, SystemBundle},
     component::ComponentId,
+    world::{World, WorldRef},
+};
+use pi_ecs_types::{
     entity::{ArchetypeId, Entity},
     error::EcsError,
-    world::{World, WorldRef},
 };
 /// # 用途
 /// 固定新增/删除声明与源转换逻辑缓存，不保存组件值或批次请求。
@@ -24,7 +26,7 @@ pub(crate) struct AlterCache {
     /// 冻结后确定的潜在相关源 Table 及扫描进度，不能只保留当前已命中的源。
     pub(crate) tables: Box<[crate::archetype_scan::TableScan]>,
     /// 所属唯一 World。
-    pub(crate) world_identity: u64,
+    pub(crate) world_binding: crate::world::WorldBinding,
     /// 生成时布局代次，失配重新计算；不得改变本次成员借用/游标内固定的匹配列表与遍历顺序。
     pub(crate) layout_epoch: u64,
     /// Table/variant 到逻辑计划编号的映射。
@@ -97,7 +99,7 @@ impl Alter<'_> {
     /// 仅调用时检查 added 全缺、removed 全在；不通过批次 HashSet 拒绝重复，重复调用按当前组合校验。
     /// 首次修改前错误释放尚未移入的值；首次修改后失败标停，局部进度负责唯一清理，不回滚。
     /// 成功返回时 retained/removed/added、位置/成员和通知已完成，源成员留洞，目标仅尾部追加。
-    /// RC 前置要求 strong>0 且位置非 Null；归零待销毁即拒绝，不修改结构/成员或移交输入。
+    /// 前置要求 strong>0 且位置非 Null；归零待销毁即拒绝，不修改结构/成员或移交输入。
     pub fn alter<I: Bundle>(&mut self, entity: Entity, values: I) -> Result<(), EcsError> {
         /* 设计已确认：校验当前实体/严格增删/类型和来源，按需创建目标并准备槽。
         按值直接写新增，栈上进度保护部分初始化；搬 retained、转交/释放 removed。
@@ -112,7 +114,7 @@ pub struct QueryAlterState<
     F: crate::query::QueryFilter = crate::query::NoFilter,
 > {
     /// 仅 Q/F 的类型状态和匹配缓存，不混入严格增删条件；允许 Option 结果有/无两分支。
-    /// RC 复用表级覆盖路由；点查可省 variant 匹配，但严格增删与目标计划仍依赖实际完整源原型。
+    /// 复用表级覆盖路由；点查可省 variant 匹配，但严格增删与目标计划仍依赖实际完整源原型。
     pub(crate) query: crate::query::QueryState<Q, F>,
     /// 固定新增/删除集合与源到最终原型映射；与 query 属于同一 World。
     pub(crate) alteration: AlterState,
@@ -124,13 +126,12 @@ pub struct QueryAlterState<
     /// 非空增删下目标不再是合法源，故可将不可转换原型排前、合法源排后，无需通用拓扑图。
     /// 两组内保留原匹配顺序；空增删不搬成员、沿用查询顺序，不形成自环排序约束。
     pub(crate) iteration_order: Box<[ArchetypeId]>,
-    /// RC 已证明安全的表级执行顺序；None 表示按 iteration_order 直接遍历原型。
+    /// 已证明安全的表级执行顺序；None 表示按 iteration_order 直接遍历原型。
     /// 表顺序和每表变体顺序均须满足目标先于源，不能为了排序改动按 TableId 索引的 query.cache.tables。
     /// 全部可合并且无回流才记录 Some；不能证明则整次回退原型，不引入混合目标或尾界。
     /// 每次重建 iteration_order 都须重新证明并生成本字段，禁止沿用先前快照的表顺序。
-    pub(crate) table_order: Option<Box<[crate::entity::TableId]>>,
+    pub(crate) table_order: Option<Box<[pi_ecs_types::entity::TableId]>>,
 }
-#[cfg(feature = "rc")]
 impl<Q: crate::query::QueryData, F: crate::query::QueryFilter> QueryAlterState<Q, F> {
     /// # 用途
     /// 返回 Q/F 的精确匹配声明和同源的运行权限（含固定增删）。
@@ -183,7 +184,7 @@ pub struct AlterIter<
     pub(crate) current: Option<Entity>,
     /// 本次所选表顺序或原型顺序的游标，前进后不回退；不分配每游标列表或成员尾界。
     pub(crate) archetype_cursor: usize,
-    /// 当前目标下一行；原型级为成员行，RC 表级为物理行，先前进再 fetch。
+    /// 当前目标下一行；原型级为成员行，表级为物理行，先前进再 fetch。
     /// 遇洞跳过，读取当前已发布长度，无起始尾界；结构操作后重新短借元数据，不持旧缓冲引用。
     pub(crate) member_cursor: usize,
 }
@@ -196,7 +197,7 @@ where
 {
     /// # 用途
     /// entity 须通过源声明及过滤；短借用返回 Q 结果，内部别名检查不可豁免。
-    /// RC 表级路由可直接定位统一 Q/F 计划，仍核对当前位置与动态过滤；不以全表匹配放行严格增删。
+    /// 表级路由可直接定位统一 Q/F 计划，仍核对当前位置与动态过滤；不以全表匹配放行严格增删。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
         self.query_get_inner(entity)
     }
@@ -205,7 +206,7 @@ where
     /// 已有匹配目标先遍历，转换仅向已结束的原型追加；本次借用中新目标不加入列表，不记录成员尾界。
     /// ParamSet 下次取该成员前重建快照并纳入已发布新目标，同步重证 table_order；不改变系统排序。
     /// 固定非空严格增删不形成 A<->B；空增删成功为结构无操作，不搬成员、不追加或制造通知。
-    /// 删除留洞不复用，遍历内禁止 settle；不得交错其他 Alter 声明、spawn 或迁移向未遍历原型注入实体。
+    /// 删除留洞不复用，遍历内禁止 settle；不得交错其他 Alter 声明、insert 或迁移向未遍历原型注入实体。
     /// 每项不保存跨操作组件地址，前次结果结束后才能修改；其他冲突结构修改由授权排除。
     pub fn iter_mut(&mut self) -> AlterIter<'_, 'run, Q, F, Add, Remove> {
         self.iter_inner()

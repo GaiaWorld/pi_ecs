@@ -1,7 +1,6 @@
 //! 已确认 access.rs 公共接缝：潜在通知流推导与静态/展开权限冲突。
-use pi_ecs_core::{
-    access::*, component::ComponentId, entity::ArchetypeId, notification::NoticeKind,
-};
+use pi_ecs_core::{access::*, component::ComponentId, notification::NoticeKind};
+use pi_ecs_types::entity::ArchetypeId;
 
 fn declaration() -> AccessDeclaration {
     AccessDeclaration {
@@ -30,6 +29,7 @@ fn resolved() -> ResolvedAccess {
         structure: None,
     }
 }
+
 
 fn value(component: u32, mode: AccessMode, variants: &[u16]) -> ResolvedValueAccess {
     ResolvedValueAccess {

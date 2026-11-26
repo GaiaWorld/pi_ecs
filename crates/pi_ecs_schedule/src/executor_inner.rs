@@ -1,5 +1,5 @@
 //! 执行配对芯，不引用阶段芯或调度芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -108,15 +108,15 @@ use crate::{
     executor::{ExecutionMode, Executor},
     stage::PreparedStage,
 };
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 
 impl Executor {
     pub(crate) fn new_inner(mode: ExecutionMode) -> Result<Executor, EcsError> {
-        #[cfg(feature = "rc")]
         if matches!(mode, ExecutionMode::Parallel) {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::Unsupported,
-                "rc 模式不创建并行执行器",
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::Unsupported,
+                "当前执行器尚不创建并行执行器",
             ));
         }
         Ok(Executor { mode })
@@ -129,12 +129,11 @@ impl Executor {
         _world: WorldRef<'_>,
         _prepared: &mut PreparedStage<'_>,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             if matches!(_executor.mode, ExecutionMode::Parallel) {
-                return Err(pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::Unsupported,
-                    "rc 模式不支持并行执行器",
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::Unsupported,
+                    "当前执行器尚不支持并行执行器",
                 ));
             }
             let Some(plan) = _prepared.stage.ordering.as_ref() else {
@@ -163,7 +162,7 @@ impl Executor {
                         .expect("已验证活动槽，执行期间不修改登记");
                     slot.resolved.clear();
                     slot.resolved = system.prepare(&mut *_world)?;
-                    // SAFETY: RC 独占根运行权；前一系统已完整返回，无活参数或后台任务。
+                    // SAFETY: 独占根运行权；前一系统已完整返回，无活参数或后台任务。
                     // prepare 刷新完整声明，run_prepared 自持声明借用直到会话收束。
                     let result = unsafe {
                         _world
@@ -178,18 +177,10 @@ impl Executor {
             }
             Ok(())
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::Unsupported,
-                "非 RC 执行与并发授权延期至第二轮",
-            ))
-        }
     }
 }
 
-#[cfg(feature = "rc")]
 fn fail_plan(world: &mut pi_ecs_core::world::World, message: &'static str) -> EcsError {
     world.stop_in_run().expect("执行器必须持有根运行权");
-    pi_ecs_core::error::classified_error(pi_ecs_core::error::ErrorKind::InvalidState, message)
+    pi_ecs_types::error::classified_error(pi_ecs_types::error::ErrorKind::InvalidState, message)
 }

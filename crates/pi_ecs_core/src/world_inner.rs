@@ -1,12 +1,14 @@
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod caught_notification_panics {
     use crate::{
         bundle::ComponentValue,
         component::{Component, PlainAccess, StoragePolicy},
-        entity::AllocationDomain,
-        error::{prelude::ErrorInspectExt, ErrorKind},
         notification::NoticeKind,
         world::World,
+    };
+    use pi_ecs_types::{
+        entity::AllocationDomain,
+        error::{prelude::ErrorInspectExt, ErrorKind},
     };
     use std::{
         panic::{catch_unwind, AssertUnwindSafe},
@@ -28,13 +30,11 @@ mod caught_notification_panics {
 
     fn assert_notice_conflict(result: std::thread::Result<()>) {
         let payload = result.expect_err("the real Changed append must panic");
-        assert!(payload
-            .downcast_ref::<String>()
-            .is_some_and(|s| s.ends_with("BorrowMutError")));
+        assert!(payload.is::<crate::notification::NoticeWriteConflict>());
     }
 
     #[test]
-    fn scope_stays_stopped_after_catching_spawn_notification_panic() {
+    fn scope_stays_stopped_after_catching_insert_notification_panic() {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut world = World::new().unwrap();
         let id = world
@@ -54,7 +54,7 @@ mod caught_notification_panics {
                     .unwrap()
                     .borrow();
                 let panic = catch_unwind(AssertUnwindSafe(|| {
-                    let _ = scope.spawn(AllocationDomain(0), ComponentValue(Value(drops.clone())));
+                    let _ = scope.insert(AllocationDomain(0), ComponentValue(Value(drops.clone())));
                 }));
                 drop(conflict);
                 assert_notice_conflict(panic);
@@ -69,7 +69,7 @@ mod caught_notification_panics {
                 assert!(
                     matches!(read, Err(error) if error.current_kind() == &ErrorKind::InvalidState)
                 );
-                let next = scope.spawn(AllocationDomain(0), ());
+                let next = scope.insert(AllocationDomain(0), ());
                 assert!(
                     matches!(next, Err(error) if error.current_kind() == &ErrorKind::InvalidState)
                 );
@@ -89,7 +89,7 @@ mod caught_notification_panics {
     fn tracked_value() -> (
         World,
         crate::component::ComponentId,
-        crate::entity::Entity,
+        pi_ecs_types::entity::Entity,
         Arc<AtomicUsize>,
     ) {
         let drops = Arc::new(AtomicUsize::new(0));
@@ -103,7 +103,7 @@ mod caught_notification_panics {
         world.subscribe_notice(id, NoticeKind::Changed).unwrap();
         world.apply_tracking().unwrap();
         let entity = world
-            .spawn(AllocationDomain(0), ComponentValue(Value(drops.clone())))
+            .insert(AllocationDomain(0), ComponentValue(Value(drops.clone())))
             .unwrap()
             .forget();
         (world, id, entity, drops)
@@ -160,7 +160,9 @@ mod caught_notification_panics {
                     value.set_changed();
                 }));
                 let stream = &mut write.world.notifications.components[id.0 as usize].changed;
-                *stream = Some(std::cell::RefCell::new(stream.take().unwrap().into_inner()));
+                *stream = Some(crate::notification::NoticeLock::new(
+                    stream.take().unwrap().into_inner(),
+                ));
                 assert_notice_conflict(panic);
                 let refused = write.query_one_mut::<&Value>(entity);
                 assert!(matches!(refused, Err(error) if error.current_kind() == &ErrorKind::InvalidState), "via_query={via_query}");
@@ -176,7 +178,7 @@ mod caught_notification_panics {
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod host_registry_resource_batch {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
@@ -308,16 +310,14 @@ mod host_registry_resource_batch {
         assert!(world.finish_registration().is_err());
     }
 }
-#[cfg(feature = "rc")]
 impl World {
     pub(super) fn subscribe_notice_inner(
         &mut self,
         _component: crate::component::ComponentId,
         _kind: crate::notification::NoticeKind,
     ) -> Result<crate::notification::NoticeSubscription, EcsError> {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = self.access.mode.get();
         let idle = matches!(mode, crate::world::AccessMode::Idle);
-        self.access.mode.set(mode);
         if !idle || self.shutdown != crate::shutdown::ShutdownState::Open {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
@@ -330,12 +330,11 @@ impl World {
         &mut self,
         _subscription: crate::notification::NoticeSubscription,
     ) -> Result<(), EcsError> {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = self.access.mode.get();
         let quiescent = matches!(
             mode,
             crate::world::AccessMode::Idle | crate::world::AccessMode::Stopped
         );
-        self.access.mode.set(mode);
         if !quiescent || self.shutdown != crate::shutdown::ShutdownState::Open {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
@@ -346,13 +345,14 @@ impl World {
     }
 }
 impl World {
-    pub(super) fn allocate_identity_inner() -> Result<u64, EcsError> {
+    pub(super) fn allocate_identity_inner() -> Result<super::WorldBinding, EcsError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         NEXT_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
+            .map(super::WorldBinding)
             .map_err(|_| {
                 pi_ecs_types::error::classified_error(
                     pi_ecs_types::error::ErrorKind::ResourceExhausted,
@@ -364,8 +364,7 @@ impl World {
         world: &mut World,
         run: impl for<'s> FnOnce(&mut crate::entity_scope::EntityScope<'s>) -> Result<R, EcsError>,
     ) -> Result<R, EcsError> {
-        use crate::error::{classified_error, ErrorKind};
-        #[cfg(feature = "rc")]
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         {
             use crate::{
                 entity_scope::{EntityScope, EntityScopeSession},
@@ -395,7 +394,6 @@ impl World {
                 completed: false,
             };
             let result = run(&mut EntityScope {
-                world_identity: world.id(),
                 entities,
                 pending_destruction,
                 world,
@@ -404,32 +402,23 @@ impl World {
             session.complete();
             result
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (world, run);
-            Err(classified_error(
-                ErrorKind::Unsupported,
-                "非 RC 实体作用域延期",
-            ))
-        }
     }
 }
 impl World {
-    #[cfg(feature = "rc")]
-    pub(super) fn spawn_from_system_inner<'w, B: crate::bundle::Bundle>(
+    pub(super) fn insert_from_system_inner<'w, B: crate::bundle::Bundle>(
         access: &crate::access::RunAccess<'w>,
-        partition: crate::entity::PartitionId,
+        partition: pi_ecs_types::entity::PartitionId,
         ordered_components: &[ComponentId],
         tick: crate::change_detection::ChangeTick,
         values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError> {
         let cell = access.world_cell();
-        // SAFETY: bind_spawn checked this mutable leaf against the frozen state. The
+        // SAFETY: bind_insert checked this mutable leaf against the frozen state. The
         // running system excludes other structural and entity views for this call.
         unsafe {
-            install_spawn(
+            install_insert(
                 cell,
-                crate::entity::AllocationDomain(partition.0),
+                pi_ecs_types::entity::AllocationDomain(partition.0),
                 Some(ordered_components),
                 Some(tick),
                 values,
@@ -437,12 +426,11 @@ impl World {
         }
     }
 
-    pub(crate) fn spawn_inner<'w, B: crate::bundle::Bundle>(
+    pub(crate) fn insert_inner<'w, B: crate::bundle::Bundle>(
         _world: WorldRef<'w>,
-        _domain: crate::entity::AllocationDomain,
+        _domain: pi_ecs_types::entity::AllocationDomain,
         _values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             use crate::{
                 entity_scope::EntityScopeSession, unsafe_world_cell::UnsafeWorldCell,
@@ -458,36 +446,29 @@ impl World {
                     access,
                     completed: false,
                 };
-                let result = install_spawn(world, _domain, None, None, _values);
+                let result = install_insert(world, _domain, None, None, _values);
                 session.complete();
                 result
             }
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 创建延期",
-        ))
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
-    pub(super) unsafe fn install_spawn_inner<'w, B: crate::bundle::Bundle>(
+    pub(super) unsafe fn install_insert_inner<'w, B: crate::bundle::Bundle>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
-        domain: crate::entity::AllocationDomain,
+        domain: pi_ecs_types::entity::AllocationDomain,
         authorized: Option<&[ComponentId]>,
         system_tick: Option<crate::change_detection::ChangeTick>,
         values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError> {
-        unsafe { install_spawn(cell, domain, authorized, system_tick, values) }
+        unsafe { install_insert(cell, domain, authorized, system_tick, values) }
     }
 }
 
-#[cfg(feature = "rc")]
-unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
+unsafe fn install_insert<'w, B: crate::bundle::Bundle>(
     world: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
-    domain: crate::entity::AllocationDomain,
+    domain: pi_ecs_types::entity::AllocationDomain,
     authorized: Option<&[ComponentId]>,
     system_tick: Option<crate::change_detection::ChangeTick>,
     values: B,
@@ -496,10 +477,10 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
         archetype::ComponentSource,
         bundle::{BundleContext, BundleWriter},
         change_detection::ChangeTick,
-        error::{classified_error, ErrorKind},
         owned_entity::OwnedEntity,
         world::AccessMode,
     };
+    use pi_ecs_types::error::{classified_error, ErrorKind};
     let raw = world.pointer.as_ptr();
     let host = system_tick.is_none();
     let expected_mode = if host {
@@ -533,7 +514,7 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
             {
                 return Err(classified_error(
                     ErrorKind::InvalidInput,
-                    "Bundle 与 Spawn 授权有序清单不一致",
+                    "Bundle 与 Insert 授权有序清单不一致",
                 ));
             }
             ordered
@@ -554,7 +535,6 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
         let entities = &*std::ptr::addr_of!((*raw).entities);
         let pending = &*std::ptr::addr_of!((*raw).pending_destruction);
         values.validate(&BundleContext {
-            world_identity: world.id(),
             entities,
             pending,
             access,
@@ -578,7 +558,7 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
             None => (*raw)
                 .change_tick
                 .checked_add(1)
-                .and_then(std::num::NonZeroU64::new)
+                .and_then(std::num::NonZeroU32::new)
                 .map(ChangeTick::new)
                 .ok_or_else(|| classified_error(ErrorKind::ResourceExhausted, "变化时钟耗尽"))?,
         };
@@ -633,7 +613,7 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
                 for id in reserved_sparse {
                     storage.discard_sparse_reservation(id, entity);
                 }
-                entities.borrow_mut().discard_unpublished_spawn(entity);
+                entities.borrow_mut().discard_unpublished_insert(entity);
                 install.provisional_entity = None;
                 return Err(error);
             }
@@ -661,7 +641,6 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
         values.write(&mut BundleWriter {
             world,
             context: BundleContext {
-                world_identity: world.id(),
                 entities,
                 pending,
                 access,
@@ -710,7 +689,7 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
             .unwrap()
             .publish_row(row, entity)
             .expect("目标表行发布失败");
-        entities.borrow_mut().publish_spawn(entity, location);
+        entities.borrow_mut().publish_insert(entity, location);
         install.provisional_entity = None;
         install.written = 0;
         std::mem::forget(commit);
@@ -718,7 +697,6 @@ unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
             std::ptr::addr_of_mut!((*raw).change_tick).write(tick.get());
         }
         let owned = OwnedEntity {
-            world_identity: (*raw).identity,
             entity,
             entities,
             pending_destruction: pending,
@@ -748,21 +726,14 @@ impl World {
         _added: B,
         _removed: &[ComponentId],
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             host_idle(_world)?;
             let cell = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(_world);
             // SAFETY: 宿主独占来源已通过 Idle 门禁，无活业务视图。
             unsafe { Self::change_archetype_in_cell(cell, _entity, _added, _removed) }
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 结构修改延期",
-        ))
     }
 }
-#[cfg(feature = "rc")]
 impl World {
     pub(super) unsafe fn change_archetype_in_cell_inner<B: crate::bundle::Bundle>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
@@ -770,10 +741,8 @@ impl World {
         values: B,
         removed: &[ComponentId],
     ) -> Result<(), EcsError> {
-        use crate::{
-            bundle::BundleContext,
-            error::{classified_error, ErrorKind},
-        };
+        use crate::bundle::BundleContext;
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         let root = cell.pointer.as_ptr();
         // SAFETY: 调用方持结构权限；只投影同源字段，身份表 Ref 不跨 Bundle 回调。
         let (entities, registry, pending, access) = unsafe {
@@ -834,7 +803,6 @@ impl World {
             ));
         }
         values.validate(&BundleContext {
-            world_identity: cell.id(),
             entities,
             pending,
             access,
@@ -844,7 +812,7 @@ impl World {
         }
         let next = unsafe { (*root).change_tick }
             .checked_add(1)
-            .and_then(std::num::NonZeroU64::new)
+            .and_then(std::num::NonZeroU32::new)
             .ok_or_else(|| classified_error(ErrorKind::ResourceExhausted, "变化时钟耗尽"))?;
         let tick = crate::change_detection::ChangeTick::new(next);
         // SAFETY: 同源值、有序清单和严格增删已验证；直到返回均独占业务视图。
@@ -852,7 +820,6 @@ impl World {
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
     pub(crate) unsafe fn remove_components_rc(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
@@ -877,9 +844,9 @@ impl World {
         use crate::{
             archetype::ComponentSource,
             bundle::{BundleContext, BundleWriter},
-            error::{classified_error, ErrorKind},
             world::AccessMode,
         };
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         let root = cell.pointer.as_ptr();
         // SAFETY: the caller excludes conflicting views, including views of sibling
         // columns that could be relocated by claiming a row. No whole World is borrowed.
@@ -1038,7 +1005,6 @@ impl World {
             values.write(&mut BundleWriter {
                 world: cell,
                 context: BundleContext {
-                    world_identity: cell.id(),
                     entities,
                     pending: &*std::ptr::addr_of!((*root).pending_destruction),
                     access,
@@ -1049,13 +1015,12 @@ impl World {
                 targets: &targets,
                 written: &mut install.written,
             });
-            let mode = access.mode.replace(AccessMode::Stopped);
+            let mode = access.mode.get();
             assert!(
                 matches!(mode, AccessMode::Maintaining | AccessMode::Running)
                     && install.written == added.len(),
                 "新增 Bundle 未按声明完整写入"
             );
-            access.mode.set(mode);
             // A safe Bundle may drop its own strong handle to this entity
             // while writing. Check before detaching any source responsibility.
             assert!(
@@ -1116,7 +1081,7 @@ impl World {
                     Some(ComponentSource::Sparse) => storage.insert_sparse_tracked(
                         component,
                         entity,
-                        crate::ptr::OwningPtr::from_raw(pointer),
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(pointer),
                         ticks,
                     ),
                     Some(ComponentSource::Table(column)) => {
@@ -1184,7 +1149,8 @@ impl World {
             }
             let context = removed_values.context();
             for (info, pointer) in &mut removed_values.values {
-                let value = crate::ptr::OwningPtr::from_raw(pointer.expect("移除责任缺失"));
+                let value =
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(pointer.expect("移除责任缺失"));
                 let result = notifications.append_removed(info.id, entity, tick, value);
                 *pointer = None;
                 if let Err(value) = result {
@@ -1200,7 +1166,6 @@ impl World {
     }
 }
 
-#[cfg(feature = "rc")]
 struct UnpublishedBundle<'w> {
     world: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
     provisional_entity: Option<Entity>,
@@ -1208,7 +1173,6 @@ struct UnpublishedBundle<'w> {
     written: usize,
 }
 
-#[cfg(feature = "rc")]
 impl Drop for UnpublishedBundle<'_> {
     fn drop(&mut self) {
         if self.provisional_entity.is_none() && self.written == 0 {
@@ -1224,7 +1188,7 @@ impl Drop for UnpublishedBundle<'_> {
             if let Some(entity) = self.provisional_entity.take() {
                 (&*std::ptr::addr_of!((*root).entities))
                     .borrow_mut()
-                    .discard_unpublished_spawn(entity);
+                    .discard_unpublished_insert(entity);
             }
             let registry = &*std::ptr::addr_of!((*root).registry);
             let context = crate::destruction::ReleaseContext {
@@ -1236,19 +1200,17 @@ impl Drop for UnpublishedBundle<'_> {
                 crate::destruction::release_value(
                     &context,
                     info,
-                    crate::ptr::OwningPtr::from_raw(pointer),
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(pointer),
                 );
             }
         }
     }
 }
 
-#[cfg(feature = "rc")]
 struct IncompleteRemoval<'a> {
     access: &'a crate::world::AccessState,
 }
 
-#[cfg(feature = "rc")]
 impl Drop for IncompleteRemoval<'_> {
     fn drop(&mut self) {
         self.access.mode.set(crate::world::AccessMode::Stopped);
@@ -1256,13 +1218,11 @@ impl Drop for IncompleteRemoval<'_> {
     }
 }
 
-#[cfg(feature = "rc")]
 struct RemovalGuard<'a> {
     access: &'a crate::world::AccessState,
     armed: bool,
 }
 
-#[cfg(feature = "rc")]
 impl Drop for RemovalGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
@@ -1271,13 +1231,11 @@ impl Drop for RemovalGuard<'_> {
     }
 }
 
-#[cfg(feature = "rc")]
 struct DetachedComponents<'a, 'w> {
     cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
     values: Vec<(&'a ComponentInfo, Option<std::ptr::NonNull<u8>>)>,
 }
 
-#[cfg(feature = "rc")]
 impl<'w> DetachedComponents<'_, 'w> {
     fn context(&self) -> crate::destruction::ReleaseContext<'w> {
         crate::destruction::ReleaseContext {
@@ -1287,7 +1245,6 @@ impl<'w> DetachedComponents<'_, 'w> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Drop for DetachedComponents<'_, '_> {
     fn drop(&mut self) {
         let context = self.context();
@@ -1302,7 +1259,7 @@ impl Drop for DetachedComponents<'_, '_> {
                     crate::destruction::release_value(
                         &context,
                         info,
-                        crate::ptr::OwningPtr::from_raw(pointer),
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(pointer),
                     );
                 }
             }
@@ -1311,14 +1268,9 @@ impl Drop for DetachedComponents<'_, '_> {
 }
 impl World {
     pub(crate) fn read_change_tick_inner(_world: &World) -> crate::change_detection::ChangeTick {
-        #[cfg(feature = "rc")]
         let tick = _world.change_tick;
-        #[cfg(not(feature = "rc"))]
-        let tick = _world
-            .change_tick
-            .load(std::sync::atomic::Ordering::Relaxed);
         crate::change_detection::ChangeTick::new(
-            std::num::NonZeroU64::new(tick).expect("World 非零变化时钟"),
+            std::num::NonZeroU32::new(tick).expect("World 非零变化时钟"),
         )
     }
 }
@@ -1327,38 +1279,25 @@ impl World {
         world: WorldRef<'_>,
         entity: Entity,
     ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             host_idle(world)?;
             world.entities.get_mut().acquire_strong(entity)?;
             Ok(crate::owned_entity::OwnedEntity {
-                world_identity: world.identity,
                 entity,
                 entities: &world.entities,
                 pending_destruction: &world.pending_destruction,
                 access: &world.access,
             })
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (world, entity);
-            Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::Unsupported,
-                "非 RC 拥有实体后端延期",
-            ))
-        }
     }
 }
 impl World {
     pub(crate) fn pin_inner(_world: WorldRef<'_>) -> Result<crate::world::WorldPin<'_>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             host_idle(_world)?;
             _world.access.mode.set(crate::world::AccessMode::Pinning(1));
             Ok(crate::world::WorldPin { world: _world })
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T78，尚未实现， 非 RC 多读授权申请")
     }
 }
 impl<'w> crate::world::WorldPin<'w> {
@@ -1366,26 +1305,22 @@ impl<'w> crate::world::WorldPin<'w> {
         _pin: &'a crate::world::WorldPin<'w>,
         _entity: Entity,
     ) -> Option<crate::component::ComponentRead<'a, 'w, C>> {
-        #[cfg(feature = "rc")]
         {
             let world = crate::unsafe_world_cell::UnsafeWorldCell::from_ref(_pin.world);
             let location = _pin.world.locate(_entity)?;
             // SAFETY: the original pin covers shared access for the returned short borrow.
             unsafe { World::read_component_at::<C>(world, _entity, location) }
         }
-        #[cfg(not(feature = "rc"))]
-        panic!("非 RC pin 读取延期")
     }
 }
 impl<'w> crate::world::WorldPin<'w> {
     pub(crate) fn drop_pin_inner(_pin: &mut crate::world::WorldPin<'w>) {
-        #[cfg(feature = "rc")]
         {
             let mode = _pin
                 .world
                 .access
                 .mode
-                .replace(crate::world::AccessMode::Stopped);
+                .get();
             match mode {
                 crate::world::AccessMode::Pinning(1) => {
                     _pin.world.access.mode.set(crate::world::AccessMode::Idle)
@@ -1399,8 +1334,6 @@ impl<'w> crate::world::WorldPin<'w> {
                 _ => std::process::abort(),
             }
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T79，尚未实现， 非 RC 读授权释放")
     }
 }
 impl World {
@@ -1416,7 +1349,6 @@ impl World {
     pub(crate) fn write_inner(
         _world: WorldRef<'_>,
     ) -> Result<crate::world::WorldWrite<'_>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             host_idle(_world)?;
             let next = _world.change_tick.checked_add(1).ok_or_else(|| {
@@ -1431,7 +1363,7 @@ impl World {
                 .mode
                 .set(crate::world::AccessMode::Maintaining);
             let tick = crate::change_detection::ChangeTick::new(
-                std::num::NonZeroU64::new(next).expect("非零时钟"),
+                std::num::NonZeroU32::new(next).expect("非零时钟"),
             );
             Ok(crate::world::WorldWrite {
                 world: _world,
@@ -1439,31 +1371,27 @@ impl World {
                 point_declaration: None,
             })
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T80，尚未实现， 非 RC 宿主独占组件授权")
     }
 }
 impl<'w> crate::world::WorldWrite<'w> {
     pub(crate) fn drop_write_inner(_access: &mut crate::world::WorldWrite<'w>) {
-        #[cfg(feature = "rc")]
         {
             let mode = _access
                 .world
                 .access
                 .mode
-                .replace(crate::world::AccessMode::Stopped);
+                .get();
             match mode {
                 crate::world::AccessMode::Maintaining if !std::thread::panicking() => _access
                     .world
                     .access
                     .mode
                     .set(crate::world::AccessMode::Idle),
-                crate::world::AccessMode::Maintaining | crate::world::AccessMode::Stopped => {}
+                crate::world::AccessMode::Maintaining => _access.world.access.stop(),
+                crate::world::AccessMode::Stopped => {}
                 _ => std::process::abort(),
             }
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T81，尚未实现， 非 RC 写授权释放")
     }
 }
 impl World {
@@ -1475,7 +1403,6 @@ impl World {
         Ok(_run(&mut write))
     }
 }
-#[cfg(feature = "rc")]
 impl<'w> crate::world::WorldWrite<'w> {
     pub(crate) fn write_get_inner<'a, C: crate::component::Component>(
         _access: &'a crate::world::WorldWrite<'w>,
@@ -1488,16 +1415,6 @@ impl<'w> crate::world::WorldWrite<'w> {
         unsafe { World::read_component_at::<C>(world, _entity, location) }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<'w> crate::world::WorldWrite<'w> {
-    pub(crate) fn write_get_inner<'a, C: crate::component::Component>(
-        _access: &'a crate::world::WorldWrite<'w>,
-        _entity: Entity,
-    ) -> Option<crate::component::ComponentRead<'a, 'w, C>> {
-        todo!("编号：T82，尚未实现， 授权共享读取")
-    }
-}
-#[cfg(feature = "rc")]
 impl<'w> crate::world::WorldWrite<'w> {
     pub(crate) fn write_get_mut_inner<'a, C: crate::component::Component>(
         _access: &'a mut crate::world::WorldWrite<'w>,
@@ -1511,23 +1428,12 @@ impl<'w> crate::world::WorldWrite<'w> {
         unsafe { World::write_component_at::<C>(world, _entity, location, tick) }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl<'w> crate::world::WorldWrite<'w> {
-    pub(crate) fn write_get_mut_inner<'a, C: crate::component::Component>(
-        _access: &'a mut crate::world::WorldWrite<'w>,
-        _entity: Entity,
-    ) -> Option<crate::component::ComponentWrite<'a, 'w, C>> {
-        todo!("编号：T83，尚未实现， 授权写读取")
-    }
-}
-#[cfg(feature = "rc")]
 impl<'w> crate::world::WorldWrite<'w> {
     pub(crate) fn write_query_one_inner<'a, Q: crate::query::QueryData>(
         _access: &'a mut crate::world::WorldWrite<'w>,
         _entity: Entity,
     ) -> Result<Q::Item<'a, 'a>, EcsError> {
         use crate::{
-            error::{classified_error, ErrorKind},
             query::{
                 missing_entity, unmatched_entity, FetchStateResult, NoFilter,
                 QueryAccessDeclaration, QueryFilter,
@@ -1535,6 +1441,7 @@ impl<'w> crate::world::WorldWrite<'w> {
             query_fetch::{FetchAccess, FetchBinding, FetchEntity, FetchScope, QueryFetch},
             unsafe_world_cell::UnsafeWorldCell,
         };
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         let world = &*_access.world;
         if world.access.mode.get() != crate::world::AccessMode::Maintaining
             || !world.registry.frozen
@@ -1572,7 +1479,6 @@ impl<'w> crate::world::WorldWrite<'w> {
                 .storage
                 .as_ref()
                 .ok_or_else(|| classified_error(ErrorKind::InvalidState, "冻结点查存储缺失"))?,
-            world_identity: world.identity,
             archetypes: &world.registry.archetypes,
         };
         let plan = match Q::init_fetch_state(&state, scope, &binding)? {
@@ -1594,21 +1500,13 @@ impl<'w> crate::world::WorldWrite<'w> {
             declaration,
             window: None,
             write_tick: Some(_access.tick),
+            table_scan_end: None,
         };
         // SAFETY: 计划只绑定同源目标原型，Q 的声明已排除别名，且直到结果结束令牌保持独占。
         unsafe {
             let mut fetch = Q::Fetch::prepare(&access, scope, &state, &plan)?;
             Ok(fetch.fetch_at(&target))
         }
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<'w> crate::world::WorldWrite<'w> {
-    pub(crate) fn write_query_one_inner<'a, Q: crate::query::QueryData>(
-        _access: &'a mut crate::world::WorldWrite<'w>,
-        _entity: Entity,
-    ) -> Result<Q::Item<'a, 'w>, EcsError> {
-        todo!("编号：T84，尚未实现， 目标原型组合及别名验证")
     }
 }
 impl World {
@@ -1622,17 +1520,10 @@ impl World {
     pub(crate) fn query_filtered_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         _world: &mut World,
     ) -> Result<crate::query::QueryState<Q, F>, EcsError> {
-        #[cfg(feature = "rc")]
         return crate::query::QueryState::new(_world);
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 查询状态延期",
-        ))
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
     pub(super) unsafe fn scope_write_component_at_inner<
         'a,
@@ -1648,7 +1539,7 @@ impl World {
             Self::write_component_with_tick::<C>(cell, entity, location, || {
                 let root = cell.pointer.as_ptr();
                 let clock = &mut (*root).change_tick;
-                let Some(next) = clock.checked_add(1).and_then(std::num::NonZeroU64::new) else {
+                let Some(next) = clock.checked_add(1).and_then(std::num::NonZeroU32::new) else {
                     (*root).access.mode.set(crate::world::AccessMode::Stopped);
                     panic!("变化时钟耗尽");
                 };
@@ -1756,7 +1647,7 @@ impl World {
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
         location: EntityLocation,
     ) -> Option<(
-        &'w crate::storage::WorldStorage,
+        &'w pi_ecs_storage::storage::WorldStorage,
         &'w ComponentInfo,
         crate::archetype::ComponentSource,
     )> {
@@ -1783,7 +1674,6 @@ impl World {
     }
 }
 
-#[cfg(feature = "rc")]
 impl crate::world::WorldWrite<'_> {
     pub(crate) fn require_active(&self) {
         // Option-returning APIs reserve None for a missing value.
@@ -1794,12 +1684,10 @@ impl crate::world::WorldWrite<'_> {
     }
 }
 
-#[cfg(feature = "rc")]
 fn host_idle(world: &World) -> Result<(), EcsError> {
     // Cell 不实现 Copy 的模式以 replace/read/restore 短读，绝不解除授权。
-    let mode = world.access.mode.replace(crate::world::AccessMode::Stopped);
+    let mode = world.access.mode.get();
     let idle = matches!(mode, crate::world::AccessMode::Idle);
-    world.access.mode.set(mode);
     if !idle || !matches!(world.shutdown, crate::shutdown::ShutdownState::Open) {
         return Err(pi_ecs_types::error::classified_error(
             pi_ecs_types::error::ErrorKind::InvalidState,
@@ -1811,25 +1699,33 @@ fn host_idle(world: &World) -> Result<(), EcsError> {
 use crate::{
     archetype::Archetype,
     component::{ComponentId, ComponentInfo, StoragePolicy},
+    partition::PartitionMove,
+    world::{World, WorldRef},
+};
+use pi_ecs_storage::table::{TableLayout, TableRow};
+use pi_ecs_types::{
     entity::ArchetypeId,
     entity::{Entity, EntityLocation},
     error::EcsError,
-    partition::PartitionMove,
-    table::{TableLayout, TableRow},
-    world::{World, WorldRef},
 };
 impl World {
     pub(super) fn validate_building_inner(&self) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(self)?;
-        #[cfg(feature = "rc")]
         if self.commands.has_receiver_claims() {
-            return Err(crate::error::classified_error(crate::error::ErrorKind::InvalidState, "World 仍有外部命令消费资格"));
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "World 仍有外部命令消费资格",
+            ));
         }
-        if self.registry.frozen || self.storage.is_some()
+        if self.registry.frozen
+            || self.storage.is_some()
             || self.notifications.subscriptions.iter().next().is_some()
-            || self.tracking.queries.iter().next().is_some() {
-            return Err(crate::error::classified_error(crate::error::ErrorKind::InvalidState, "只接受未冻结且无外部登记责任的 World"));
+            || self.tracking.queries.iter().next().is_some()
+        {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "只接受未冻结且无外部登记责任的 World",
+            ));
         }
         Ok(())
     }
@@ -1837,10 +1733,12 @@ impl World {
         world: &mut World,
         storage: StoragePolicy,
     ) -> Result<ComponentId, EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(world)?;
         let id = world.registry.register_component::<T>(storage)?;
         let info = world.registry.component(id).expect("已登记组件");
+        if info.uses_node_pool {
+            world.entity_nodes.register::<T>();
+        }
         let index = id.0 as usize;
         if world.notifications.components.len() <= index {
             world.notifications.components.resize_with(index + 1, || {
@@ -1867,14 +1765,12 @@ impl World {
         world: &mut World,
         components: &[ComponentId],
     ) -> Result<ArchetypeId, EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(world)?;
         world.registry.register_table(components)
     }
 }
 impl World {
     pub(crate) fn finish_registration_inner(world: &mut World) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(world)?;
         if world.storage.is_some() {
             return Ok(());
@@ -1898,7 +1794,7 @@ impl World {
 /// 顺序固定：Table 升序 → 组件升序，构建 Table/列/全局稀疏/基础原型成员；不按分区复制。
 pub(crate) fn build_world_storage_inner(
     registry: &crate::registry::TypeRegistry,
-) -> Result<crate::storage::WorldStorage, EcsError> {
+) -> Result<pi_ecs_storage::storage::WorldStorage, EcsError> {
     let component_count = registry.components.len();
     let mut sparse: Vec<Option<pi_ecs_storage::sparse_set::SparseSetStorage>> =
         (0..component_count).map(|_| None).collect();
@@ -1931,20 +1827,19 @@ pub(crate) fn build_world_storage_inner(
                 })?;
             columns.push(pi_ecs_storage::column::Column::new(component, info.layout)?);
         }
-        tables.push(crate::table::Table::new(
+        tables.push(pi_ecs_storage::table::Table::new(
             layout,
             columns.into_boxed_slice(),
         )?);
     }
 
-    crate::storage::WorldStorage::new(tables.into_boxed_slice(), sparse.into_boxed_slice())
+    pi_ecs_storage::storage::WorldStorage::new(tables.into_boxed_slice(), sparse.into_boxed_slice())
 }
 impl World {
     pub(crate) fn register_archetype_inner(
         world: &mut World,
         components: &[ComponentId],
     ) -> Result<ArchetypeId, EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(world)?;
         let plan = world.registry.plan_archetype(components)?;
         install_archetype(world, plan)
@@ -2012,66 +1907,41 @@ impl World {
 
 impl World {
     pub(crate) fn with_partitions_inner<const PARTITION_COUNT: usize>() -> Result<World, EcsError> {
-        if !(1..=crate::entity::MAX_PARTITIONS).contains(&PARTITION_COUNT) {
+        if !(1..=pi_ecs_types::entity::MAX_PARTITIONS).contains(&PARTITION_COUNT) {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidInput,
                 "分区数量超出允许范围",
             ));
         }
-        let identity = Self::allocate_identity();
-        let identity = identity?;
+        let binding = Self::allocate_identity()?;
         let entities = crate::entity_store::EntityStore::new(PARTITION_COUNT)?;
-        let commands = crate::command::CommandHub::new()?;
+        let commands = pi_ecs_command::command::CommandHub::new()?;
 
-        #[cfg(feature = "rc")]
         let resources = crate::resource::ResourceStore {
             entries: Vec::new(),
             ids: Default::default(),
         };
-        #[cfg(not(feature = "rc"))]
-        let resources = crate::resource::ResourceStore { _pending: () };
 
-        #[cfg(feature = "rc")]
         let multi_resources = crate::resource::MultiResourceStore {
             entries: Default::default(),
             ids: Default::default(),
         };
-        #[cfg(not(feature = "rc"))]
-        let multi_resources = crate::resource::MultiResourceStore { _pending: () };
 
-        #[cfg(feature = "rc")]
-        let entity_nodes = crate::entity_container::EntityNodePools {
-            links: std::cell::RefCell::new(crate::entity_container::NodePool {
-                slots: Default::default(),
-            }),
-            deque: std::cell::RefCell::new(pi_slot_deque::DequeStorage::new()),
-        };
-        #[cfg(not(feature = "rc"))]
-        let entity_nodes = crate::entity_container::EntityNodePools { _pending: () };
+        let entity_nodes = Default::default();
 
-        #[cfg(feature = "rc")]
-        let access = crate::world::AccessState {
-            mode: std::cell::Cell::new(crate::world::AccessMode::Idle),
-        };
-        #[cfg(not(feature = "rc"))]
-        let access = crate::world::AccessState(std::sync::atomic::AtomicU32::new(0));
-
-        #[cfg(feature = "rc")]
+        let access = crate::world::AccessState::new();
         let change_tick = 1;
-        #[cfg(not(feature = "rc"))]
-        let change_tick = std::sync::atomic::AtomicU64::new(1);
 
         Ok(World {
             tracking: crate::tracking::TrackingRegistry {
                 queries: pi_slotmap::SlotMap::with_key(),
             },
-            #[cfg(feature = "rc")]
             shutdown: crate::shutdown::ShutdownState::Open,
-            identity,
+            binding,
             entities: entities.into(),
             commands,
-            epoch: crate::command::WorldEpoch::initial(),
-            simulation_tick: crate::command::SimulationTick(0),
+
+            simulation_tick: pi_ecs_command::command::SimulationTick(0),
             resources,
             query_defaults: crate::query_data::QueryDefaults {
                 values: Default::default(),
@@ -2098,11 +1968,8 @@ impl World {
     }
 }
 impl World {
-    pub(crate) fn despawn_inner(world: &mut World, entity: Entity) -> Result<bool, EcsError> {
-        #[cfg(feature = "rc")]
+    pub(crate) fn delete_inner(world: &mut World, entity: Entity) -> Result<bool, EcsError> {
         let zero = world.entities.get_mut().release_strong(entity)?;
-        #[cfg(not(feature = "rc"))]
-        let zero = world.entities.release_strong(entity)?;
         if zero {
             world.pending_destruction.enqueue(entity);
         }
@@ -2115,7 +1982,6 @@ impl World {
         base: ArchetypeId,
         components: &[ComponentId],
     ) -> Result<ArchetypeId, EcsError> {
-        #[cfg(feature = "rc")]
         host_idle(world)?;
         let plan = world.registry.plan_archetype_on(base, components)?;
         install_archetype(world, plan)
@@ -2123,18 +1989,10 @@ impl World {
 }
 impl World {
     pub(crate) fn locate_inner(world: &World, entity: Entity) -> Option<EntityLocation> {
-        #[cfg(feature = "rc")]
-        {
-            world.entities.borrow().locate(entity)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            world.entities.locate(entity)
-        }
+        world.entities.borrow().locate(entity)
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
     pub(crate) fn reclaim_notifications_inner(world: &mut World) -> Result<(), EcsError> {
         Self::destruction_maintenance(world, false, Self::reclaim_notifications_authorized)
@@ -2166,7 +2024,7 @@ impl World {
                         (&(*root).registry)
                             .component(component)
                             .expect("Removed 组件元数据缺失"),
-                        crate::ptr::OwningPtr::from_raw(
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(
                             std::ptr::NonNull::new(pointer).expect("Removed 值地址为空"),
                         ),
                     );
@@ -2204,21 +2062,14 @@ impl World {
         Ok(())
     }
 }
-#[cfg(not(feature = "rc"))]
-impl World {
-    pub(crate) fn reclaim_notifications_inner(_world: &mut World) -> Result<(), EcsError> {
-        todo!("编号：T85，尚未实现， 非 rc 通知旧值回收尚未实现")
-    }
-}
 impl World {
     pub(crate) fn settle_inner(world: &mut World) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             let (mut guard, storage, entities) = begin_host_maintenance(world)?;
             let result = storage.settle().map(|positions| {
                 for repair in positions {
-                    let domain = crate::entity::domain_bits(&repair.entity) as usize;
-                    let local = crate::entity::with_domain_bits(repair.entity, 0);
+                    let domain = pi_ecs_types::entity::domain_bits(&repair.entity) as usize;
+                    let local = pi_ecs_types::entity::with_domain_bits(repair.entity, 0);
                     let record = entities
                         .slots
                         .get_mut(domain)
@@ -2240,14 +2091,6 @@ impl World {
             guard.complete();
             result
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = world;
-            Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::Unsupported,
-                "非 RC 整理延期",
-            ))
-        }
     }
 }
 impl World {
@@ -2256,7 +2099,6 @@ impl World {
         request: PartitionMove,
     ) -> Result<(), EcsError> {
         use pi_ecs_types::error::{classified_error, ErrorKind};
-        #[cfg(feature = "rc")]
         {
             host_idle(world)?;
             if request.target.0 as usize >= world.partition_count {
@@ -2281,24 +2123,15 @@ impl World {
             guard.complete();
             result
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (world, request);
-            Err(classified_error(
-                ErrorKind::Unsupported,
-                "非 RC 宿主迁区延期",
-            ))
-        }
     }
 }
 
-#[cfg(feature = "rc")]
 fn begin_host_maintenance(
     world: &mut World,
 ) -> Result<
     (
         crate::entity_scope::EntityScopeSession<'_>,
-        &mut crate::storage::WorldStorage,
+        &mut pi_ecs_storage::storage::WorldStorage,
         &mut crate::entity_store::EntityStore,
     ),
     EcsError,
@@ -2323,13 +2156,8 @@ fn begin_host_maintenance(
     Ok((guard, storage, world.entities.get_mut()))
 }
 
-#[cfg(feature = "rc")]
 pub fn reborrow_world<'a, 'b>(world: &'a mut WorldRef<'b>) -> WorldRef<'a> {
     &mut **world
-}
-#[cfg(not(feature = "rc"))]
-pub fn reborrow_world<'a, 'b>(world: &'a mut WorldRef<'b>) -> WorldRef<'a> {
-    &**world
 }
 
 #[cfg(test)]
@@ -2395,7 +2223,6 @@ mod build_tests {
         assert_eq!(world.layout_epoch, 1);
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_host_component_read_and_write_use_the_published_slot() {
         let mut world = World::new().unwrap();
@@ -2411,7 +2238,7 @@ mod build_tests {
         // SAFETY: this physical seam consumes the single prepared value exactly once.
         unsafe {
             table
-                .column_mut(crate::table::ColumnId(0))
+                .column_mut(pi_ecs_storage::table::ColumnId(0))
                 .unwrap()
                 .insert_raw(
                     row.index() as usize,
@@ -2423,13 +2250,13 @@ mod build_tests {
             .entities
             .get_mut()
             .allocate(
-                crate::entity::AllocationDomain(0),
+                pi_ecs_types::entity::AllocationDomain(0),
                 EntityLocation::from_parts(
                     0,
                     0,
                     row.index(),
                     archetype.table,
-                    crate::entity::VariantId(0),
+                    pi_ecs_types::entity::VariantId(0),
                 ),
             )
             .unwrap();
@@ -2470,7 +2297,6 @@ mod build_tests {
         world.close().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_schedule_scope_preserves_the_original_error_after_stop() {
         let mut world = World::new().unwrap();
@@ -2478,8 +2304,8 @@ mod build_tests {
         let error = world
             .schedule_scope::<()>(|world| {
                 world.stop_in_run()?;
-                Err(crate::error::classified_error(
-                    crate::error::ErrorKind::ResourceExhausted,
+                Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::ResourceExhausted,
                     "original stage diagnostic",
                 ))
             })
@@ -2489,7 +2315,6 @@ mod build_tests {
         world.close().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_host_scopes_release_authority_and_stop_on_unwind() {
         let mut world = World::new().unwrap();
@@ -2517,20 +2342,19 @@ mod build_tests {
         world.close().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_host_move_and_settle_preserve_identity_without_changing_tick() {
         let mut world = World::with_partitions::<2>().unwrap();
         world.finish_registration().unwrap();
         let archetype = ArchetypeId {
-            table: crate::entity::TableId(0),
-            variant: crate::entity::VariantId(0),
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         // Populate the empty Table using its existing physical publication seam.
         let mut publish = || {
             let storage = world.storage.as_mut().unwrap();
             let row = storage
-                .table_mut(crate::entity::TableId(0))
+                .table_mut(pi_ecs_types::entity::TableId(0))
                 .unwrap()
                 .claim_row()
                 .unwrap();
@@ -2539,20 +2363,20 @@ mod build_tests {
                 0,
                 member,
                 row.index(),
-                crate::entity::TableId(0),
-                crate::entity::VariantId(0),
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0),
             );
             let entity = world
                 .entities
                 .get_mut()
-                .allocate(crate::entity::AllocationDomain(0), location)
+                .allocate(pi_ecs_types::entity::AllocationDomain(0), location)
                 .unwrap();
             assert_eq!(
                 storage.append_member(archetype, entity, row).unwrap(),
                 member
             );
             storage
-                .table_mut(crate::entity::TableId(0))
+                .table_mut(pi_ecs_types::entity::TableId(0))
                 .unwrap()
                 .publish_row(row, entity)
                 .unwrap();
@@ -2562,29 +2386,28 @@ mod build_tests {
         let last = publish();
         let mv = |entity, target| PartitionMove {
             entity,
-            target: crate::entity::PartitionId(target),
+            target: pi_ecs_types::entity::PartitionId(target),
         };
         let before = world.locate(last).unwrap();
         assert!(world.move_partition(mv(last, 2)).is_err());
         assert_eq!(world.locate(last), Some(before));
         world.move_partition(mv(last, 1)).unwrap();
         assert_eq!(world.locate(last).unwrap().table_row(), before.table_row());
-        assert!(unsafe { world.despawn(first) }.unwrap());
+        assert!(unsafe { world.delete(first) }.unwrap());
         assert!(world.move_partition(mv(first, 0)).is_err());
         world.flush_destruction().unwrap();
         let tick = world.read_change_tick();
         // A published row with strong=0 is still present until the next destruction round.
-        assert!(unsafe { world.despawn(last) }.unwrap());
+        assert!(unsafe { world.delete(last) }.unwrap());
         world.settle().unwrap();
         let after = world.locate(last).unwrap();
-        assert_eq!(after.partition(), crate::entity::PartitionId(1));
+        assert_eq!(after.partition(), pi_ecs_types::entity::PartitionId(1));
         assert_eq!((after.table_row(), after.archetype_row().index()), (0, 0));
         assert_eq!(world.read_change_tick(), tick);
         world.flush_destruction().unwrap();
         assert!(world.locate(last).is_none());
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_host_archetype_registration_is_atomic_and_idempotent() {
         let mut world = World::new().unwrap();
@@ -2608,46 +2431,42 @@ mod build_tests {
             .unwrap();
         assert_eq!(world.archetypes().unwrap().len(), count);
         let id = world.register_archetype_on(base, &[tag, position]).unwrap();
-        assert_eq!(id.variant, crate::entity::VariantId(1));
+        assert_eq!(id.variant, pi_ecs_types::entity::VariantId(1));
         assert_eq!(world.archetype(id).unwrap().table(), base);
         assert_eq!(world.register_archetype(&[position, tag]).unwrap(), id);
         assert_eq!(world.archetypes().unwrap().len(), count + 1);
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn rc_empty_spawn_rejects_invalid_domain_and_publishes_owned_entity() {
-        use crate::entity::AllocationDomain;
+    fn rc_empty_insert_rejects_invalid_domain_and_publishes_owned_entity() {
+        use pi_ecs_types::entity::AllocationDomain;
         let mut world = World::with_partitions::<2>().unwrap();
         world.finish_registration().unwrap();
         let before = world.read_change_tick();
-        assert!(world.spawn(AllocationDomain(2), ()).is_err());
+        assert!(world.insert(AllocationDomain(2), ()).is_err());
         assert_eq!(world.read_change_tick(), before);
 
-        let entity = world.spawn(AllocationDomain(1), ()).unwrap().forget();
+        let entity = world.insert(AllocationDomain(1), ()).unwrap().forget();
         assert_eq!(world.locate(entity).unwrap().partition().0, 1);
-        let after_spawn = world.read_change_tick();
-        assert_eq!(after_spawn.get(), before.get() + 1);
+        let after_insert = world.read_change_tick();
+        assert_eq!(after_insert.get(), before.get() + 1);
         let location = world.locate(entity);
         assert!(world
             .change_archetype(entity, (), &[ComponentId(0)])
             .is_err());
         world.change_archetype(entity, (), &[]).unwrap();
-        assert_eq!(world.read_change_tick(), after_spawn);
+        assert_eq!(world.read_change_tick(), after_insert);
         assert_eq!(world.locate(entity), location);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         assert!(world.locate(entity).is_none());
         world.close().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn rc_spawn_rejects_writer_violation_even_if_bundle_catches_panic() {
-        use crate::{
-            bundle::{Bundle, BundleContext, BundleWriter},
-            entity::AllocationDomain,
-        };
+    fn rc_insert_rejects_writer_violation_even_if_bundle_catches_panic() {
+        use crate::bundle::{Bundle, BundleContext, BundleWriter};
+        use pi_ecs_types::entity::AllocationDomain;
         use std::{
             any::TypeId,
             panic::{catch_unwind, AssertUnwindSafe},
@@ -2687,7 +2506,7 @@ mod build_tests {
         let before = world.read_change_tick();
         let drops = Arc::new(AtomicU32::new(0));
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let _ = world.spawn(
+            let _ = world.insert(
                 AllocationDomain(0),
                 CatchesRejection(Undeclared(Arc::clone(&drops))),
             );
@@ -2696,14 +2515,13 @@ mod build_tests {
         assert!(world.is_stopped());
         assert_eq!(world.read_change_tick(), before);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert!(world.spawn(AllocationDomain(0), ()).is_err());
+        assert!(world.insert(AllocationDomain(0), ()).is_err());
         world.close().unwrap();
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn spawn_locate_despawn_and_flush_table_entity() {
+    fn insert_locate_delete_and_flush_table_entity() {
         let mut world = World::new().unwrap();
         let position = world
             .register_component::<Position>(StoragePolicy::TableEligible)
@@ -2713,18 +2531,17 @@ mod build_tests {
 
         let values = (crate::bundle::ComponentValue(Position(7)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
         assert!(world.locate(entity).is_some());
 
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         assert!(world.locate(entity).is_none());
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn alter_cross_table_publishes_and_moves_retained() {
         let mut world = World::new().unwrap();
@@ -2740,7 +2557,7 @@ mod build_tests {
 
         let values = (crate::bundle::ComponentValue(Position(9)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -2754,12 +2571,11 @@ mod build_tests {
 
         let location = world.locate(entity).unwrap();
         assert_eq!(location.archetype(), target_table);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         assert!(world.locate(entity).is_none());
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn alter_same_table_adds_sparse_variant_member() {
         let mut world = World::new().unwrap();
@@ -2776,7 +2592,7 @@ mod build_tests {
 
         let values = (crate::bundle::ComponentValue(Position(8)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -2789,12 +2605,11 @@ mod build_tests {
             .unwrap();
 
         assert_eq!(world.locate(entity).unwrap().archetype(), target_variant);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         assert!(world.locate(entity).is_none());
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn alter_cross_table_drops_removed_component() {
         let mut world = World::new().unwrap();
@@ -2814,7 +2629,7 @@ mod build_tests {
             crate::bundle::ComponentValue(Dropped(counter.clone())),
         );
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -2828,11 +2643,10 @@ mod build_tests {
 
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(world.locate(entity).unwrap().archetype(), target_table);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn alter_appends_added_changed_and_removed_notices() {
         let mut world = World::new().unwrap();
@@ -2855,7 +2669,7 @@ mod build_tests {
             crate::bundle::ComponentValue(Dropped(counter.clone())),
         );
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -2890,8 +2704,8 @@ mod build_tests {
         assert!(world.notifications.has_removed(dropped));
         let streams = &world.notifications.components[dropped.0 as usize];
         let removed = streams.removed.as_ref().unwrap().borrow();
-        assert_eq!(removed.notices.range.end.0, 1);
-        assert_eq!(removed.values.len(), 1);
+        assert_eq!(removed.end().0, 1);
+        assert_eq!(removed.len(), 1);
         drop(removed);
         let mut removed_batch = world
             .notifications
@@ -2908,14 +2722,13 @@ mod build_tests {
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
         let streams = &world.notifications.components[dropped.0 as usize];
         let removed = streams.removed.as_ref().unwrap().borrow();
-        assert_eq!(removed.notices.range.first.0, 1);
-        assert_eq!(removed.values.len(), 0);
+        assert_eq!(removed.first().0, 1);
+        assert_eq!(removed.len(), 0);
         drop(removed);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn change_archetype_cross_table_moves_and_notifies() {
         let mut world = World::new().unwrap();
@@ -2935,7 +2748,7 @@ mod build_tests {
 
         let values = (crate::bundle::ComponentValue(Position(5)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -2946,11 +2759,10 @@ mod build_tests {
         let batch = world.notifications.read(&mut reader).unwrap();
         assert_eq!(batch.into_iter().next().unwrap().entity, entity);
         world.notifications.unsubscribe(reader).unwrap();
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn rc_structural_removal_preserves_table_value_and_identity() {
         for route in ["world", "alter", "query_alter"] {
@@ -2960,7 +2772,6 @@ mod build_tests {
         }
     }
 
-    #[cfg(feature = "rc")]
     fn check_rc_structural_removal(route: &str, subscribe: bool) {
         let mut world = World::new().unwrap();
         let keep = world
@@ -2993,7 +2804,7 @@ mod build_tests {
             // SAFETY: the fixture owns one initialized value for each prepared column.
             unsafe {
                 table
-                    .column_mut(crate::table::ColumnId(column))
+                    .column_mut(pi_ecs_storage::table::ColumnId(column))
                     .unwrap()
                     .insert_raw(row.index() as usize, address, layout)
             };
@@ -3002,7 +2813,7 @@ mod build_tests {
         let entity = world
             .entities
             .get_mut()
-            .allocate(crate::entity::AllocationDomain(0), location)
+            .allocate(pi_ecs_types::entity::AllocationDomain(0), location)
             .unwrap();
         table.publish_row(row, entity).unwrap();
         storage.append_member(source, entity, row).unwrap();
@@ -3142,7 +2953,6 @@ mod build_tests {
         world.close().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
     fn change_archetype_removes_and_drops_component() {
         let mut world = World::new().unwrap();
@@ -3161,7 +2971,7 @@ mod build_tests {
             crate::bundle::ComponentValue(Dropped(counter.clone())),
         );
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -3170,13 +2980,12 @@ mod build_tests {
         world.change_archetype(entity, empty, &[dropped]).unwrap();
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(world.locate(entity).unwrap().archetype(), target_table);
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn spawn_appends_added_and_changed_notices() {
+    fn insert_appends_added_and_changed_notices() {
         let mut world = World::new().unwrap();
         let velocity = world
             .register_component::<Velocity>(StoragePolicy::TableEligible)
@@ -3194,7 +3003,7 @@ mod build_tests {
 
         let values = (crate::bundle::ComponentValue(Velocity(3)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -3205,13 +3014,12 @@ mod build_tests {
         assert_eq!(changed_batch.into_iter().next().unwrap().entity, entity);
         world.notifications.unsubscribe(added_reader).unwrap();
         world.notifications.unsubscribe(changed_reader).unwrap();
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn despawn_appends_removed_notice() {
+    fn delete_appends_removed_notice() {
         let mut world = World::new().unwrap();
         let velocity = world
             .register_component::<Velocity>(StoragePolicy::TableEligible)
@@ -3220,7 +3028,7 @@ mod build_tests {
         world.finish_registration().unwrap();
         let values = (crate::bundle::ComponentValue(Velocity(2)),);
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -3229,22 +3037,21 @@ mod build_tests {
             .notifications
             .subscribe(velocity, crate::notification::NoticeKind::Removed)
             .unwrap();
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         let streams = &world.notifications.components[velocity.0 as usize];
         let removed = streams.removed.as_ref().unwrap().borrow();
-        assert_eq!(removed.notices.range.end.0, 1);
-        assert_eq!(removed.values.len(), 1);
+        assert_eq!(removed.end().0, 1);
+        assert_eq!(removed.len(), 1);
         drop(removed);
         world.notifications.unsubscribe(reader).unwrap();
         world.reclaim_notifications().unwrap();
         let streams = &world.notifications.components[velocity.0 as usize];
-        assert_eq!(streams.removed.as_ref().unwrap().borrow().values.len(), 0);
+        assert_eq!(streams.removed.as_ref().unwrap().borrow().len(), 0);
     }
 
-    #[cfg(feature = "rc")]
     #[test]
-    fn spawn_sparse_component_and_flush() {
+    fn insert_sparse_component_and_flush() {
         let mut world = World::new().unwrap();
         let position = world
             .register_component::<Position>(StoragePolicy::TableEligible)
@@ -3261,7 +3068,7 @@ mod build_tests {
             crate::bundle::ComponentValue(SparseTag(42)),
         );
         let owned = world
-            .spawn(crate::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -3270,7 +3077,7 @@ mod build_tests {
         // SAFETY: 借用仅用于读取，且在销毁前已经结束。
         assert_eq!(unsafe { query.get(&mut world, entity) }.unwrap().0, 42);
 
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
         assert!(world.locate(entity).is_none());
     }

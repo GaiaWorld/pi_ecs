@@ -1,6 +1,6 @@
 //! 类型化系统参数生命周期：保留参数位置和 Core 授权边界。
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod reader_tests {
     use crate::{
         notification_reader::AddedReader,
@@ -285,14 +285,9 @@ pub(super) trait RebindImpl: SystemParam {
 use pi_ecs_core::access::{
     AccessDeclaration, AccessMode, EntityScope, ResolvedAccess, StructuralAccess,
 };
-use pi_ecs_core::error::{classified_error, ErrorKind};
-#[cfg(feature = "rc")]
 use pi_ecs_core::unsafe_world_cell::UnsafeWorldCell;
+use pi_ecs_types::error::{classified_error, ErrorKind};
 
-#[cfg(not(feature = "rc"))]
-fn unsupported(feature: &'static str) -> EcsError {
-    classified_error(ErrorKind::Unsupported, feature)
-}
 
 fn empty_leaf() -> AccessDeclaration {
     AccessDeclaration {
@@ -331,7 +326,6 @@ fn non_entity_ordering(declaration: AccessDeclaration) -> Vec<OrderingAccess> {
     }]
 }
 
-#[cfg(feature = "rc")]
 fn unique_leaf(state: &ResourceParamState, mode: AccessMode) -> AccessDeclaration {
     AccessDeclaration {
         resources: Box::new([(state.resource, mode)]),
@@ -339,7 +333,6 @@ fn unique_leaf(state: &ResourceParamState, mode: AccessMode) -> AccessDeclaratio
     }
 }
 
-#[cfg(feature = "rc")]
 fn prepare_unique<T: Send + Sync + 'static>(
     state: &ResourceParamState,
     world: WorldRef<'_>,
@@ -348,7 +341,7 @@ fn prepare_unique<T: Send + Sync + 'static>(
 ) -> Result<ParamAccess, EcsError> {
     let leaf = AccessTree::Leaf(unique_leaf(state, mode));
     let revision = UnsafeWorldCell::from_ref(world).archetype_revision().0;
-    // SAFETY: prepare has the sole RC World borrow. The only value access is a
+    // SAFETY: prepare has the sole World borrow. The only value access is a
     // short shared existence check against this parameter's own leaf; nothing escapes.
     unsafe {
         world.system_scope(&leaf, revision, |access| {
@@ -359,7 +352,6 @@ fn prepare_unique<T: Send + Sync + 'static>(
     Ok(non_entity_access(unique_leaf(state, mode)))
 }
 
-#[cfg(feature = "rc")]
 fn require_unique(exists: bool, required: bool) -> Result<(), EcsError> {
     if required && !exists {
         return Err(classified_error(
@@ -370,7 +362,6 @@ fn require_unique(exists: bool, required: bool) -> Result<(), EcsError> {
     Ok(())
 }
 
-#[cfg(feature = "rc")]
 unsafe fn read_unique<'r, T: Send + Sync + 'static>(
     state: &ResourceParamState,
     context: SystemRunContext<'r>,
@@ -385,7 +376,6 @@ unsafe fn read_unique<'r, T: Send + Sync + 'static>(
         })
 }
 
-#[cfg(feature = "rc")]
 unsafe fn write_unique<'r, T: Send + Sync + 'static>(
     state: &ResourceParamState,
     context: SystemRunContext<'r>,
@@ -411,36 +401,23 @@ macro_rules! unique_impl {
                 Ok(ResourceParamState { resource })
             }
             fn prepare_inner(state: &mut ResourceParamState, world: WorldRef<'_>) -> Result<ParamAccess, EcsError> {
-                #[cfg(feature = "rc")]
                 { prepare_unique::<T>(state, world, AccessMode::$mode, $required) }
-                #[cfg(not(feature = "rc"))]
-                { let _ = (state, world); Err(unsupported("non-RC resource binding is unavailable")) }
             }
             fn declaration_inner(state: &ResourceParamState, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-                #[cfg(feature = "rc")]
                 { Ok(AccessTree::Leaf(unique_leaf(state, AccessMode::$mode))) }
-                #[cfg(not(feature = "rc"))]
-                { let _ = state; Err(unsupported("non-RC resource binding is unavailable")) }
             }
             fn ordering_inner(state: &ResourceParamState, _: &OrderingArchetypes) -> Result<Vec<OrderingAccess>, EcsError> {
-                #[cfg(feature = "rc")]
                 { Ok(non_entity_ordering(unique_leaf(state, AccessMode::$mode))) }
-                #[cfg(not(feature = "rc"))]
-                { let _ = state; Err(unsupported("non-RC resource binding is unavailable")) }
             }
             unit_pending!();
             unsafe fn fetch_inner<'r>(state: &'r mut ResourceParamState, _: &'r mut (), context: SystemRunContext<'r>) -> Self::Item<'r> {
-                #[cfg(feature = "rc")]
                 { unsafe { $bind::<T>(state, context) } $(.expect($missing))? }
-                #[cfg(not(feature = "rc"))]
-                { let _ = (state, context); panic!("non-RC resource binding is unavailable") }
             }
             fn unregister_inner(_: ResourceParamState, _: &mut ParamRegistration<'_>) -> Result<(), EcsError> { Ok(()) }
         }
 
         impl<T: Send + Sync + 'static> RebindImpl for $parameter {
             unsafe fn rebind_inner<'r>(state: &mut ResourceParamState, context: SystemRunContext<'r>) -> Result<SystemRunContext<'r>, EcsError> {
-                #[cfg(feature = "rc")]
                 {
                     // SAFETY: no sibling result survives the ParamSet short borrow. This
                     // temporary shared binding ends before fetch can issue a write binding.
@@ -448,8 +425,6 @@ macro_rules! unique_impl {
                     require_unique(exists, $required)?;
                     Ok(context)
                 }
-                #[cfg(not(feature = "rc"))]
-                { let _ = (state, context); Err(unsupported("non-RC resource binding is unavailable")) }
             }
         }
     };
@@ -472,7 +447,6 @@ unique_impl!(
 );
 unique_impl!(Option<ResMut<'_, T>>, Write, false, write_unique);
 
-#[cfg(feature = "rc")]
 fn matches_query(
     query: &pi_ecs_core::query::QueryAccessDeclaration,
     has: &impl Fn(pi_ecs_core::component::ComponentId) -> bool,
@@ -501,7 +475,6 @@ fn matches_query(
         && matches_filter(&query.filter.expression, has)
 }
 
-#[cfg(feature = "rc")]
 fn alter_target(
     source: &[pi_ecs_core::component::ComponentId],
     added: &[pi_ecs_core::component::ComponentId],
@@ -522,7 +495,6 @@ fn alter_target(
     Some(target)
 }
 
-#[cfg(feature = "rc")]
 fn prepare_query<Q: QueryData, F: QueryFilter>(
     state: &mut QueryState<Q, F>,
     world: WorldRef<'_>,
@@ -534,7 +506,6 @@ fn prepare_query<Q: QueryData, F: QueryFilter>(
     })
 }
 
-#[cfg(feature = "rc")]
 fn prepare_query_access(
     world: WorldRef<'_>,
     query: &pi_ecs_core::query::QueryAccessDeclaration,
@@ -544,7 +515,7 @@ fn prepare_query_access(
     use pi_ecs_core::access::{ResolvedStructureAccess, ResolvedValueAccess, StructuralAccess};
     let leaf = AccessTree::Leaf(access);
     let revision = UnsafeWorldCell::from_ref(world).archetype_revision().0;
-    // SAFETY: this short RC scope performs only the metadata refresh of this exact leaf.
+    // SAFETY: this short scope performs only the metadata refresh of this exact leaf.
     unsafe { world.system_scope(&leaf, revision, refresh)? }?;
     let AccessTree::Leaf(access) = leaf else {
         unreachable!()
@@ -576,10 +547,10 @@ fn prepare_query_access(
     };
     let structure = match access.structure {
         StructuralAccess::None => None,
-        StructuralAccess::Spawn { .. } => {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::InvalidState,
-                "Spawn 不使用查询参数准备入口",
+        StructuralAccess::Insert { .. } => {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "Insert 不使用查询参数准备入口",
             ));
         }
         StructuralAccess::Alter { added, removed } => {
@@ -636,7 +607,6 @@ fn prepare_query_access(
     }]))
 }
 
-#[cfg(feature = "rc")]
 fn order_query<Q: QueryData, F: QueryFilter>(
     state: &QueryState<Q, F>,
     logical: &OrderingArchetypes,
@@ -645,7 +615,6 @@ fn order_query<Q: QueryData, F: QueryFilter>(
     Ok(order_query_access(&query, query.to_access()?, logical))
 }
 
-#[cfg(feature = "rc")]
 fn order_query_access(
     query: &pi_ecs_core::query::QueryAccessDeclaration,
     mut declaration: pi_ecs_core::access::AccessDeclaration,
@@ -708,28 +677,16 @@ macro_rules! query_impl {
                 _: (),
                 registration: &mut ParamRegistration<'_>,
             ) -> Result<Self::State, EcsError> {
-                #[cfg(feature = "rc")]
                 {
                     registration.access().query_state::<Q, F>()
-                }
-                #[cfg(not(feature = "rc"))]
-                {
-                    let _ = registration;
-                    Err(unsupported("non-RC query registration is unavailable"))
                 }
             }
             fn prepare_inner(
                 state: &mut Self::State,
                 world: WorldRef<'_>,
             ) -> Result<ParamAccess, EcsError> {
-                #[cfg(feature = "rc")]
                 {
                     prepare_query(state, world)
-                }
-                #[cfg(not(feature = "rc"))]
-                {
-                    let _ = (state, world);
-                    Err(unsupported("non-RC query preparation is unavailable"))
                 }
             }
             fn declaration_inner(
@@ -742,14 +699,8 @@ macro_rules! query_impl {
                 state: &Self::State,
                 logical: &OrderingArchetypes,
             ) -> Result<Vec<OrderingAccess>, EcsError> {
-                #[cfg(feature = "rc")]
                 {
                     order_query(state, logical)
-                }
-                #[cfg(not(feature = "rc"))]
-                {
-                    let _ = (state, logical);
-                    Err(unsupported("non-RC query ordering is unavailable"))
                 }
             }
             unit_pending!();
@@ -758,29 +709,17 @@ macro_rules! query_impl {
                 _: &'r mut (),
                 context: SystemRunContext<'r>,
             ) -> Self::Item<'r> {
-                #[cfg(feature = "rc")]
                 {
                     unsafe { context.access.$bind(state, context.window) }
                         .expect("invalid query binding")
-                }
-                #[cfg(not(feature = "rc"))]
-                {
-                    let _ = (state, context);
-                    panic!("non-RC query binding is unavailable")
                 }
             }
             fn unregister_inner(
                 mut state: Self::State,
                 registration: &mut ParamRegistration<'_>,
             ) -> Result<(), EcsError> {
-                #[cfg(feature = "rc")]
                 {
                     registration.access().unregister_query(&mut state)
-                }
-                #[cfg(not(feature = "rc"))]
-                {
-                    let _ = (&mut state, registration);
-                    Err(unsupported("non-RC query registration is unavailable"))
                 }
             }
         }
@@ -802,8 +741,10 @@ query_impl!(Query, ReadOnlyQueryData, bind_query);
 query_impl!(QueryMut, QueryData, bind_query_mut);
 query_impl!(Lookup, QueryData, bind_lookup);
 
-#[cfg(feature = "rc")]
-fn command_world(expected: u64, actual: u64) -> Result<(), EcsError> {
+fn command_world(
+    expected: pi_ecs_core::world::WorldBinding,
+    actual: pi_ecs_core::world::WorldBinding,
+) -> Result<(), EcsError> {
     if expected != actual {
         return Err(classified_error(
             ErrorKind::InvalidState,
@@ -813,21 +754,20 @@ fn command_world(expected: u64, actual: u64) -> Result<(), EcsError> {
     Ok(())
 }
 
-#[cfg(feature = "rc")]
 macro_rules! command_impl {
     ($parameter:ty, $state:ident, $handle:ident, $get:ident, $binding:ident) => {
         impl<C: Send + 'static> ParamImpl for $parameter {
             fn initialize_inner(_: (), registration: &mut ParamRegistration<'_>) -> Result<Self::State, EcsError> {
                 let access = registration.access();
-                let world_identity = access.world_id();
-                Ok($state { world_identity, $handle: access.$get::<C>()? })
+                let world_binding = access.world_binding();
+                Ok($state { world_binding, $handle: access.$get::<C>()? })
             }
             fn prepare_inner(state: &mut Self::State, world: WorldRef<'_>) -> Result<ParamAccess, EcsError> {
-                command_world(state.world_identity, UnsafeWorldCell::from_ref(world).id())?;
+                command_world(state.world_binding, UnsafeWorldCell::from_ref(world).world_binding())?;
                 Ok(ParamAccess::Together(Vec::new()))
             }
             fn declaration_inner(state: &Self::State, world: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-                command_world(state.world_identity, UnsafeWorldCell::from_ref(world).id())?;
+                command_world(state.world_binding, UnsafeWorldCell::from_ref(world).world_binding())?;
                 Ok(AccessTree::Together(Vec::new()))
             }
             fn ordering_inner(_: &Self::State, _: &OrderingArchetypes) -> Result<Vec<OrderingAccess>, EcsError> {
@@ -835,11 +775,11 @@ macro_rules! command_impl {
             }
             unit_pending!();
             unsafe fn fetch_inner<'r>(state: &'r mut Self::State, _: &'r mut (), context: SystemRunContext<'r>) -> Self::Item<'r> {
-                command_world(state.world_identity, context.access.world_cell().id()).expect("invalid command parameter source");
+                command_world(state.world_binding, context.access.world_cell().world_binding()).expect("invalid command parameter source");
                 command_impl!(@bind state.$handle, $binding)
             }
             fn unregister_inner(state: Self::State, registration: &mut ParamRegistration<'_>) -> Result<(), EcsError> {
-                let result = command_world(state.world_identity, registration.access().world_id());
+                let result = command_world(state.world_binding, registration.access().world_binding());
                 drop(state);
                 result
             }
@@ -849,7 +789,6 @@ macro_rules! command_impl {
     (@bind $handle:expr, receiver) => { $handle.view() };
 }
 
-#[cfg(feature = "rc")]
 command_impl!(
     &CommandSender<C>,
     CommandSenderParamState,
@@ -857,7 +796,6 @@ command_impl!(
     command_sender,
     sender
 );
-#[cfg(feature = "rc")]
 command_impl!(
     CommandRead<'_, C>,
     CommandReceiverParamState,
@@ -866,7 +804,6 @@ command_impl!(
     receiver
 );
 
-#[cfg(feature = "rc")]
 fn reader_leaf(state: &ReaderParamState) -> AccessDeclaration {
     AccessDeclaration {
         observations: Box::new([(state.component, state.kind)]),
@@ -874,7 +811,6 @@ fn reader_leaf(state: &ReaderParamState) -> AccessDeclaration {
     }
 }
 
-#[cfg(feature = "rc")]
 macro_rules! reader_impl {
     ($parameter:ident) => {
         impl<T: pi_ecs_core::component::Component> $parameter<'_, T> {
@@ -907,42 +843,30 @@ macro_rules! reader_impl {
         }
     };
 }
-#[cfg(feature = "rc")]
 reader_impl!(AddedReader);
-#[cfg(feature = "rc")]
 reader_impl!(ChangedReader);
-#[cfg(feature = "rc")]
 reader_impl!(RemovedReader);
 
-#[cfg(not(feature = "rc"))]
-const NON_RC_SPAWN: &str = "non-RC Spawn is unavailable";
 
-impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Spawn<'_, B> {
+impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Insert<'_, B> {
     fn initialize_inner(
-        config: SpawnConfig,
+        config: InsertConfig,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError> {
-        #[cfg(feature = "rc")]
         {
-            registration.access().spawn_state::<B>(config.partition)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (config, registration);
-            Err(unsupported(NON_RC_SPAWN))
+            registration.access().insert_state::<B>(config.partition)
         }
     }
     fn prepare_inner(
         state: &mut Self::State,
         world: WorldRef<'_>,
     ) -> Result<ParamAccess, EcsError> {
-        #[cfg(feature = "rc")]
         {
             use pi_ecs_core::access::{ResolvedStructureAccess, StructuralAccess};
             let AccessTree::Leaf(declaration) = Self::declaration_inner(state, world)? else {
                 unreachable!()
             };
-            let StructuralAccess::Spawn { components, .. } = declaration.structure else {
+            let StructuralAccess::Insert { components, .. } = declaration.structure else {
                 unreachable!()
             };
             let targets = world
@@ -971,37 +895,25 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Spawn<'_, B> {
                 }),
             }]))
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, world);
-            Err(unsupported(NON_RC_SPAWN))
-        }
     }
     fn declaration_inner(state: &Self::State, world: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        #[cfg(feature = "rc")]
         {
-            if state.world_id() != UnsafeWorldCell::from_ref(world).id() {
+            if state.world_binding() != UnsafeWorldCell::from_ref(world).world_binding() {
                 return Err(classified_error(
                     ErrorKind::InvalidState,
-                    "Spawn parameter belongs to a different World",
+                    "Insert parameter belongs to a different World",
                 ));
             }
             Ok(AccessTree::Leaf(state.declaration()))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, world);
-            Err(unsupported(NON_RC_SPAWN))
         }
     }
     fn ordering_inner(
         state: &Self::State,
         logical: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let declaration = state.declaration();
-            let pi_ecs_core::access::StructuralAccess::Spawn { components, .. } =
+            let pi_ecs_core::access::StructuralAccess::Insert { components, .. } =
                 &declaration.structure
             else {
                 unreachable!()
@@ -1013,7 +925,7 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Spawn<'_, B> {
                 .ok_or_else(|| {
                     classified_error(
                         ErrorKind::InvalidState,
-                        "Spawn target missing from stage ordering",
+                        "Insert target missing from stage ordering",
                     )
                 })?;
             Ok(vec![OrderingAccess {
@@ -1023,11 +935,6 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Spawn<'_, B> {
                 targets: Box::new([target]),
             }])
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, logical);
-            Err(unsupported(NON_RC_SPAWN))
-        }
     }
     unit_pending!();
     unsafe fn fetch_inner<'r>(
@@ -1035,35 +942,26 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Spawn<'_, B> {
         _: &'r mut (),
         context: SystemRunContext<'r>,
     ) -> Self::Item<'r> {
-        #[cfg(feature = "rc")]
         {
-            unsafe { context.access.bind_spawn(state, context.window.this_run) }
-                .expect("invalid Spawn binding")
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, context);
-            panic!("{NON_RC_SPAWN}")
+            unsafe { context.access.bind_insert(state, context.window.this_run) }
+                .expect("invalid Insert binding")
         }
     }
     fn unregister_inner(
         state: Self::State,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
-        if state.world_id() != registration.access().world_id() {
+        if state.world_binding() != registration.access().world_binding() {
             return Err(classified_error(
                 ErrorKind::InvalidState,
-                "Spawn parameter belongs to a different World",
+                "Insert parameter belongs to a different World",
             ));
         }
-        #[cfg(not(feature = "rc"))]
-        let _ = (state, registration);
         Ok(())
     }
 }
 
-impl<B: SystemBundle<Shape = B> + 'static> RebindImpl for Spawn<'_, B> {
+impl<B: SystemBundle<Shape = B> + 'static> RebindImpl for Insert<'_, B> {
     unsafe fn rebind_inner<'r>(
         _: &mut Self::State,
         context: SystemRunContext<'r>,
@@ -1072,8 +970,6 @@ impl<B: SystemBundle<Shape = B> + 'static> RebindImpl for Spawn<'_, B> {
     }
 }
 
-#[cfg(not(feature = "rc"))]
-const NON_RC_ALTER: &str = "non-RC QueryAlter is unavailable";
 impl<Q, F, Add, Remove> ParamImpl for QueryAlter<'_, Q, F, Add, Remove>
 where
     Q: QueryData + 'static,
@@ -1085,23 +981,16 @@ where
         (): Self::Config,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError> {
-        #[cfg(feature = "rc")]
         {
             registration
                 .access()
                 .typed_query_alter_state::<Q, F, Add, Remove>()
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = registration;
-            Err(unsupported(NON_RC_ALTER))
         }
     }
     fn prepare_inner(
         state: &mut Self::State,
         world: WorldRef<'_>,
     ) -> Result<ParamAccess, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let (query, declaration) = state.declaration()?;
             prepare_query_access(world, &query, declaration, |access| {
@@ -1109,36 +998,19 @@ where
                 unsafe { access.refresh_alter(state) }.map(|_| ())
             })
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, world);
-            Err(unsupported(NON_RC_ALTER))
-        }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        #[cfg(feature = "rc")]
         {
             Ok(AccessTree::Leaf(state.declaration()?.1))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = state;
-            Err(unsupported(NON_RC_ALTER))
         }
     }
     fn ordering_inner(
         state: &Self::State,
         logical: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let (query, declaration) = state.declaration()?;
             Ok(order_query_access(&query, declaration, logical))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, logical);
-            Err(unsupported(NON_RC_ALTER))
         }
     }
     unit_pending!();
@@ -1147,29 +1019,17 @@ where
         _: &'r mut (),
         context: SystemRunContext<'r>,
     ) -> Self::Item<'r> {
-        #[cfg(feature = "rc")]
         {
             unsafe { context.access.bind_alter(state, context.window) }
                 .expect("invalid QueryAlter binding")
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, context);
-            panic!("{NON_RC_ALTER}")
         }
     }
     fn unregister_inner(
         mut state: Self::State,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             registration.access().unregister_query_alter(&mut state)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (&mut state, registration);
-            Err(unsupported(NON_RC_ALTER))
         }
     }
 }
@@ -1190,10 +1050,7 @@ where
     }
 }
 
-#[cfg(not(feature = "rc"))]
-const NON_RC_PRODUCER: &str = "non-RC multi-resource producers are unavailable";
 
-#[cfg(feature = "rc")]
 fn producer_leaf(state: &MultiResourceProducerState) -> AccessDeclaration {
     let (resource, producer) = state.registration.slot_identity();
     AccessDeclaration {
@@ -1210,7 +1067,6 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
         config: Self::Config,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let (system, parameter) = registration.producer_position()?;
             Ok(MultiResourceProducerState {
@@ -1223,17 +1079,11 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
                 recovery: config.recovery,
             })
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (config, registration);
-            Err(unsupported(NON_RC_PRODUCER))
-        }
     }
     fn prepare_inner(
         state: &mut Self::State,
         world: WorldRef<'_>,
     ) -> Result<ParamAccess, EcsError> {
-        #[cfg(feature = "rc")]
         {
             // Even with unchanged archetypes, this collection may have compacted.
             let binding = match world.producer_binding(&state.registration) {
@@ -1253,35 +1103,18 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
             }
             Ok(non_entity_access(producer_leaf(state)))
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, world);
-            Err(unsupported(NON_RC_PRODUCER))
-        }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        #[cfg(feature = "rc")]
         {
             Ok(AccessTree::Leaf(producer_leaf(state)))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = state;
-            Err(unsupported(NON_RC_PRODUCER))
         }
     }
     fn ordering_inner(
         state: &Self::State,
         _: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             Ok(non_entity_ordering(producer_leaf(state)))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = state;
-            Err(unsupported(NON_RC_PRODUCER))
         }
     }
     unit_pending!();
@@ -1290,7 +1123,6 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
         _: &'r mut (),
         context: SystemRunContext<'r>,
     ) -> Self::Item<'r> {
-        #[cfg(feature = "rc")]
         {
             let binding = state.producer.binding.as_ref().unwrap_or_else(|| {
                 panic!(
@@ -1313,26 +1145,15 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
                 window: context.window,
             }
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, context);
-            panic!("{NON_RC_PRODUCER}")
-        }
     }
     fn unregister_inner(
         state: Self::State,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
         {
             registration
                 .access()
                 .unregister_producer::<T>(state.registration)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, registration);
-            Err(unsupported(NON_RC_PRODUCER))
         }
     }
 }
@@ -1341,7 +1162,6 @@ impl<T: Send + Sync + 'static> RebindImpl for MultiResMut<'_, T> {
         state: &mut Self::State,
         context: SystemRunContext<'r>,
     ) -> Result<SystemRunContext<'r>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             // Slots cannot move during execution. No view is retained between borrows;
             // the immediately following fetch validates the version and projects the slot.
@@ -1353,15 +1173,9 @@ impl<T: Send + Sync + 'static> RebindImpl for MultiResMut<'_, T> {
             }
             Ok(context)
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, context);
-            Err(unsupported(NON_RC_PRODUCER))
-        }
     }
 }
 
-#[cfg(feature = "rc")]
 fn multi_read_leaf(state: &MultiResourceParamState) -> AccessDeclaration {
     use pi_ecs_core::access::MultiResourceAccess;
     AccessDeclaration {
@@ -1390,7 +1204,6 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiRes<'_, T> {
         state: &mut Self::State,
         world: WorldRef<'_>,
     ) -> Result<ParamAccess, EcsError> {
-        #[cfg(feature = "rc")]
         {
             let leaf = AccessTree::Leaf(multi_read_leaf(state));
             let revision = UnsafeWorldCell::from_ref(world).archetype_revision().0;
@@ -1402,35 +1215,18 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiRes<'_, T> {
             }?;
             Ok(non_entity_access(multi_read_leaf(state)))
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, world);
-            Err(unsupported("non-RC multi-resource binding is unavailable"))
-        }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        #[cfg(feature = "rc")]
         {
             Ok(AccessTree::Leaf(multi_read_leaf(state)))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = state;
-            Err(unsupported("non-RC multi-resource binding is unavailable"))
         }
     }
     fn ordering_inner(
         state: &Self::State,
         _: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             Ok(non_entity_ordering(multi_read_leaf(state)))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = state;
-            Err(unsupported("non-RC multi-resource binding is unavailable"))
         }
     }
     fn begin_inner(_: &mut Self::State) -> Self::Pending {
@@ -1443,7 +1239,6 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiRes<'_, T> {
         pending: &'r mut Self::Pending,
         context: SystemRunContext<'r>,
     ) -> Self::Item<'r> {
-        #[cfg(feature = "rc")]
         {
             // SAFETY: the ReadAll leaf excludes every writer of this collection for this borrow.
             let view = unsafe { context.access.multi_resource_parts::<T>(state.resource) }
@@ -1456,11 +1251,6 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiRes<'_, T> {
                 previous_structure_version: state.previous_version,
                 window: context.window,
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, pending, context);
-            panic!("non-RC multi-resource binding is unavailable")
         }
     }
     fn finish_inner(state: &mut Self::State, pending: Self::Pending, _: &SystemRunContext<'_>) {
@@ -1477,16 +1267,10 @@ impl<T: Send + Sync + 'static> RebindImpl for MultiRes<'_, T> {
         state: &mut Self::State,
         context: SystemRunContext<'r>,
     ) -> Result<SystemRunContext<'r>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             // SAFETY: the previous short borrow has ended; the authorized view is not retained.
             unsafe { context.access.multi_resource_parts::<T>(state.resource)? };
             Ok(context)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (state, context);
-            Err(unsupported("non-RC multi-resource binding is unavailable"))
         }
     }
 }

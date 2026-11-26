@@ -1,7 +1,7 @@
 //! 帧间和阶段入口数据流的登记、计划与串行执行。
 use super::*;
 use crate::system::SystemInputKind;
-use pi_ecs_core::error::{classified_error, ErrorKind};
+use pi_ecs_types::error::{classified_error, ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn flow_error(message: &'static str) -> EcsError {
@@ -239,7 +239,7 @@ impl SegmentPlan<'_> {
                             inputs.hand_off(*target, PendingInput::Owned(value))?
                         }
                         Some(OutputEdges::Shared(targets)) => {
-                            let shared: std::rc::Rc<dyn Any> = value.into();
+                            let shared: std::sync::Arc<dyn Any> = value.into();
                             for target in targets {
                                 inputs.hand_off(*target, PendingInput::Shared(shared.clone()))?;
                             }
@@ -288,7 +288,7 @@ impl QueueRoute {
     fn checked_status(
         &self,
         world: &World,
-    ) -> Result<pi_ecs_core::command::CommandQueueStatus, EcsError> {
+    ) -> Result<pi_ecs_command::command::CommandQueueStatus, EcsError> {
         let status = (self.status)(world)?;
         if self.receiver_claim.is_none() || status.receiver_claim != self.receiver_claim {
             return Err(flow_error("帧间队列的实际接收资格与绑定不符"));
@@ -350,7 +350,7 @@ impl SystemFlow {
     pub(super) fn new_inner() -> Self {
         Self {
             identity: None,
-            world_identity: None,
+            world_binding: None,
             systems: Vec::new(),
             queues: Vec::new(),
             notices: Vec::new(),
@@ -579,12 +579,12 @@ impl SystemFlow {
 
     pub(super) fn validate_stage_install_inner(&self) -> Result<(), EcsError> {
         if !matches!(self.state, FlowState::Building)
-            || self.world_identity.is_some()
+            || self.world_binding.is_some()
             || !self.queues.is_empty()
             || !self.notices.is_empty()
         {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::InvalidState,
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "阶段入口只接受未绑定且无队列或通知路由的构建中图",
             ));
         }
@@ -598,13 +598,13 @@ impl SystemFlow {
     fn prepare(&mut self, world: &mut World, stage_entry: bool) -> Result<(), EcsError> {
         use crate::system_param::ParamRegistration;
         use pi_ecs_core::unsafe_world_cell::UnsafeWorldCell;
-        let identity = UnsafeWorldCell::from_ref(&mut *world).id();
-        if self.world_identity.is_some_and(|owner| owner != identity) {
+        let identity = UnsafeWorldCell::from_ref(&mut *world).world_binding();
+        if self.world_binding.is_some_and(|owner| owner != identity) {
             return Err(flow_error("入口图来自其他 World"));
         }
         match &self.state {
             FlowState::Building => {
-                self.world_identity = Some(identity);
+                self.world_binding = Some(identity);
                 self.state = FlowState::Failed;
                 self.validate_configuration(stage_entry)?;
                 for (slot, entry) in self.systems.iter_mut().enumerate() {
@@ -820,8 +820,10 @@ impl SystemFlow {
     }
 
     fn require_idle_world(&self, world: &mut World) -> Result<(), EcsError> {
-        if self.world_identity.is_some_and(|owner| {
-            owner != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(&mut *world).id()
+        if self.world_binding.is_some_and(|owner| {
+            owner
+                != pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(&mut *world)
+                    .world_binding()
         }) {
             return Err(flow_error("入口图来自其他 World"));
         }
@@ -922,7 +924,7 @@ impl SystemFlow {
     }
     pub(super) fn run_stage_entry_inner(&mut self, _world: &mut World) -> Result<(), EcsError> {
         if matches!(self.state, FlowState::Building)
-            && self.world_identity.is_none()
+            && self.world_binding.is_none()
             && self.systems.is_empty()
             && self.queues.is_empty()
             && self.notices.is_empty()
@@ -958,10 +960,11 @@ impl SystemFlow {
         if self.is_closed() {
             return Ok(());
         }
-        let identity = pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(&mut *world).id();
-        if self.world_identity.is_some_and(|owner| owner != identity) {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::InvalidState,
+        let identity =
+            pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(&mut *world).world_binding();
+        if self.world_binding.is_some_and(|owner| owner != identity) {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "关闭入口图必须使用所属 World",
             ));
         }
@@ -970,7 +973,7 @@ impl SystemFlow {
                 self.state,
                 FlowState::Building | FlowState::ClosingUnregistered
             ) {
-                self.world_identity = Some(identity);
+                self.world_binding = Some(identity);
                 self.state = FlowState::ClosingUnregistered;
                 while let Some(system) = self.systems.pop() {
                     drop(system);

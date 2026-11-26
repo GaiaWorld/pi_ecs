@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 use pi_ecs_storage::column::Column;
 use pi_ecs_types::component::ComponentId;
 use std::alloc::Layout;

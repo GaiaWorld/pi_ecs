@@ -157,18 +157,17 @@ mod registry_tests {
 use crate::{
     archetype::{Archetype, ArchetypeComponent, ComponentSource},
     component::{ComponentId, ComponentInfo, StoragePolicy},
-    entity::ArchetypeId,
-    error::EcsError,
     registry::TypeRegistry,
-    table::{ColumnId, TableLayout},
 };
+use pi_ecs_storage::table::{ColumnId, TableLayout};
+use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
 use std::{alloc::Layout, any::TypeId, collections::HashMap};
 
 // SAFETY: 登记绑定真实 T；调用者提供同类型、已撤销且唯一的值责任及同源清理上下文。
 // 只将该责任转给 T::Access，不追加普通析构；底层分配仍归来源所有。
 unsafe fn release_component<T: crate::component::Component>(
     context: &crate::destruction::ReleaseContext<'_>,
-    value: crate::ptr::OwningPtr<'_>,
+    value: pi_ecs_storage::ptr::OwningPtr<'_>,
 ) {
     let value = unsafe { &mut *value.into_raw().cast::<std::mem::ManuallyDrop<T>>() };
     unsafe {
@@ -187,8 +186,8 @@ fn error(kind: pi_ecs_types::error::ErrorKind, message: &str) -> EcsError {
 impl TypeRegistry {
     pub(crate) fn new_inner() -> TypeRegistry {
         let empty_id = ArchetypeId {
-            table: crate::entity::TableId(0),
-            variant: crate::entity::VariantId(0),
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let empty = TableLayout::new(empty_id, Box::new([])).expect("empty table layout is valid");
         let mut table_ids = HashMap::new();
@@ -234,6 +233,7 @@ impl TypeRegistry {
         })?;
         let id = ComponentId(index);
         registry.components.push(ComponentInfo {
+            uses_node_pool: <T::Access as crate::component::ComponentPolicy<T>>::USES_NODE_POOL,
             id,
             type_id,
             name: std::any::type_name::<T>(),
@@ -295,8 +295,8 @@ impl TypeRegistry {
             ));
         }
         let id = ArchetypeId {
-            table: crate::entity::TableId(registry.tables.len() as u16),
-            variant: crate::entity::VariantId(0),
+            table: pi_ecs_types::entity::TableId(registry.tables.len() as u16),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let layout = TableLayout::new(id, canonical.clone())?;
         registry.tables.push(layout);
@@ -313,7 +313,7 @@ impl TypeRegistry {
         if registry.frozen {
             return Ok(());
         }
-        if !(1..=crate::entity::MAX_PARTITIONS).contains(&partition_count) {
+        if !(1..=pi_ecs_types::entity::MAX_PARTITIONS).contains(&partition_count) {
             return Err(error(
                 pi_ecs_types::error::ErrorKind::InvalidInput,
                 "分区数量超出允许范围",
@@ -489,7 +489,7 @@ fn build_plan(
     }
     let id = ArchetypeId {
         table: base_id.table,
-        variant: crate::entity::VariantId(variant as u16),
+        variant: pi_ecs_types::entity::VariantId(variant as u16),
     };
     let mut mapped = Vec::with_capacity(canonical.len());
     let mut sparse = Vec::new();

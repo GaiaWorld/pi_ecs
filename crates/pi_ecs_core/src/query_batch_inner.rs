@@ -1,7 +1,7 @@
 //! 批量查询配对芯，仅失败桩。
-use crate::{entity::Entity, query::*, query_batch::*};
+use crate::{query::*, query_batch::*};
+use pi_ecs_types::entity::Entity;
 
-#[cfg(feature = "rc")]
 unsafe fn prepare_batch<'a, Q: QueryData, F: QueryFilter, const N: usize>(
     state: &QueryState<Q, F>,
     access: &crate::query_fetch::FetchAccess<'a>,
@@ -45,18 +45,12 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Query<'w, Q, F> {
         _query: &'a Query<'_, Q, F>,
         _entities: [Entity; N],
     ) -> Result<[Q::Item<'a, 'a>; N], BatchQueryError> {
-        #[cfg(feature = "rc")]
         {
             let mut access = _query.access.fetch_access()?;
             access.window = _query.window;
             // SAFETY: read-only data permits duplicate entity results.
             unsafe { prepare_batch(_query.state, &access, _entities) }
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 批量查询延期",
-        ))
     }
 }
 impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
@@ -64,13 +58,12 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
         _query: &'a mut QueryMut<'_, Q, F>,
         _entities: [Entity; N],
     ) -> Result<[Q::Item<'a, 'a>; N], BatchQueryError> {
-        #[cfg(feature = "rc")]
         {
             let mut seen = std::collections::HashSet::new();
             for (index, entity) in _entities.into_iter().enumerate() {
                 if !seen.insert(entity) {
-                    return Err(crate::error::classified_error(
-                        crate::error::ErrorKind::Conflict,
+                    return Err(pi_ecs_types::error::classified_error(
+                        pi_ecs_types::error::ErrorKind::Conflict,
                         "可变批次包含重复实体",
                     )
                     .attach(BatchQueryContext {
@@ -86,11 +79,6 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
             // SAFETY: the exclusive short borrow protects this batch and full identities are unique.
             unsafe { prepare_batch(_query.state, &access, _entities) }
         }
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 批量查询延期",
-        ))
     }
 }
 impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Query<'w, Q, F> {

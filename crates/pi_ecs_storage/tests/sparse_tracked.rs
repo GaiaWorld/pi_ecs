@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 use pi_ecs_storage::{ptr::OwningPtr, sparse_set::SparseSetStorage, storage::WorldStorage};
 use pi_ecs_types::{
     change_detection::ComponentTicks,

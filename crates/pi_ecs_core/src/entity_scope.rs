@@ -1,9 +1,11 @@
 //! 宿主实体操作会话；与 access::EntityScope 的查询范围声明不同。
 use crate::{
     component::{Component, ComponentId, ComponentRead, ComponentWrite},
+    owned_entity::OwnedEntity,
+};
+use pi_ecs_types::{
     entity::{AllocationDomain, Entity},
     error::EcsError,
-    owned_entity::OwnedEntity,
 };
 #[path = "entity_scope_inner.rs"]
 mod entity_scope_inner;
@@ -12,7 +14,6 @@ mod entity_scope_inner;
 /// 由 World::entity_scope 的外层调用栈持有，独立于传给用户的 EntityScope。
 /// 只借门禁字段；不保存业务字段，不公开构造或提前解除接口，失败不能把 Stopped 恢复为 Idle。
 pub(crate) struct EntityScopeSession<'a> {
-    /// 与业务字段分开的门禁引用；rc 用 Cell，非 rc 用原子字；会话入口唯一认领维护态。
     pub(crate) access: &'a crate::world::AccessState,
     /// 仅 run 正常返回（含普通 Err）且字段借用已结束后置位；未完成退出保守停止。
     pub(crate) completed: bool,
@@ -45,16 +46,12 @@ impl Drop for EntityScopeSession<'_> {
 /// 普通输入错误不标停；首次创建修改后的不可恢复失败先标停再 panic，后续操作不得继续。
 pub struct EntityScope<'s> {
     /// 本 World 不复用身份，用于拒绝跨 World 引用/请求转交。
-    pub(crate) world_identity: u64,
-    /// rc 为 RefCell<EntityStore>，非 rc 为原子身份表；不保存长期 Ref/RefMut。
     pub(crate) entities: &'s crate::entity_store::EntityIdentityStore,
     /// strong 归零仅登记，不在临时引用 Drop 中物理销毁。
     pub(crate) pending_destruction: &'s crate::destruction::PendingDestruction,
     /// 宿主独占根派生的同源能力；不与长期独占字段引用共存，组件结果仅占用操作短借用。
-    #[cfg(feature = "rc")]
     pub(crate) world: crate::unsafe_world_cell::UnsafeWorldCell<'s>,
     /// 与外层会话共用的状态字段；操作只检查或将其置 Stopped，不能解锁或恢复 Idle。
-    /// rc 使用 Cell<AccessMode>，非 rc 原子状态；不依赖 catch_unwind 后才记录失败。
     pub(crate) access: &'s crate::world::AccessState,
 }
 
@@ -63,7 +60,7 @@ mod compile_checks {
     use super::*;
     use crate::world::World;
     // 仅编译验证最高壳入口的寿命组合；运行时行为由独立测试覆盖。
-    fn transfer_queue_to_spawn(
+    fn transfer_queue_to_insert(
         world: &mut World,
         owner: Entity,
         domain: AllocationDomain,
@@ -82,7 +79,7 @@ mod compile_checks {
             };
             let values = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
                 .map_err(|rejected| rejected.error)?;
-            let created = scope.spawn(domain, values)?;
+            let created = scope.insert(domain, values)?;
             let id = created.entity();
             drop(created);
             Ok(Some(id))
@@ -113,7 +110,7 @@ mod compile_checks {
             let strong = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
                 .map_err(|rejected| rejected.error)?;
             let input = (strong, weak, crate::bundle_input::EmptyQueue::<()>::new());
-            let created = scope.spawn(domain, input)?;
+            let created = scope.insert(domain, input)?;
             let entity = created.entity();
             drop(created);
             Ok(entity)
@@ -168,12 +165,12 @@ impl<'s> EntityScope<'s> {
     /// 校验错误释放未安装输入。首次创建修改后不可恢复失败标停；行已发布后的通知失败不回滚。
     /// 结果绑定 's，不借住 self；输入中的强/弱责任只安装一次。
     /// 内置安装及未发布清理遵守 bundle::Bundle 的责任协议；通过 BundleWriter 的封闭内置写通道直接安装。
-    pub fn spawn<B: crate::bundle::Bundle>(
+    pub fn insert<B: crate::bundle::Bundle>(
         &mut self,
         domain: AllocationDomain,
         values: B,
     ) -> Result<OwnedEntity<'s>, EcsError> {
-        self.spawn_inner(domain, values)
+        self.insert_inner(domain, values)
     }
     /// # 用途
     /// entity 为存活完整键；added 是源中不存在的已登记新增值，removed 为源中存在的无重复编号。

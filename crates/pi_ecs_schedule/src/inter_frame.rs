@@ -1,13 +1,13 @@
-//! RC 数据流实例：App 帧间入口和 Stage 入口各持独立作用域，共用普通 System 和组图规则。
+//! 数据流实例：App 帧间入口和 Stage 入口各持独立作用域，共用普通 System 和组图规则。
 #[path = "inter_frame_inner.rs"]
 mod inter_frame_inner;
 use crate::system::{System, SystemId};
 use pi_ecs_core::{
     component::ComponentId,
-    error::EcsError,
     notification::{NoticeKind, NoticeSubscription},
     world::World,
 };
+use pi_ecs_types::error::EcsError;
 use std::{
     any::{Any, TypeId},
     marker::PhantomData,
@@ -88,7 +88,7 @@ pub struct SystemFlow {
     /// 首次登记时分配图身份；空图不占用编号。
     identity: Option<u64>,
     /// 在首笔参数或路由登记前绑定 World，清偿也必须同源。
-    world_identity: Option<u64>,
+    world_binding: Option<pi_ecs_core::world::WorldBinding>,
     /// 登记顺序即稳定槽；仅整体关闭移除。
     systems: Vec<RegisteredSystem>,
     /// 只有帧间图允许登记队列候选，队列仍由 World 的 CommandHub 持有。
@@ -135,7 +135,7 @@ struct QueueRoute {
     /// 默认中，Ready/Idle 时可更新，不改图顺序。
     priority: QueuePriority,
     /// 通过 World 只读查询就绪与唯一资格，不领取或消费 payload。
-    status: fn(&World) -> Result<pi_ecs_core::command::CommandQueueStatus, EcsError>,
+    status: fn(&World) -> Result<pi_ecs_command::command::CommandQueueStatus, EcsError>,
 }
 
 /// 一个实际通知流的独立路由。
@@ -178,7 +178,7 @@ enum OutputEdges {
 
 /// 某一段的拥有型交付区；正常结束或展开时销毁未交付值，不跨轮保存。
 struct SegmentInputs {
-    /// 按实例槽排列的触发输入，保留实际发布顺序；只读扇出以同一 Rc 保活，不克隆业务值。
+    /// 按实例槽排列的触发输入，保留实际发布顺序；只读扇出以同一 固定句柄 保活，不克隆业务值。
     pending: Vec<std::collections::VecDeque<PendingInput>>,
     /// 每目标至多一个未消费的单位通知唤醒；与数据输出分开记账。
     notice_ready: Vec<bool>,
@@ -196,7 +196,7 @@ enum PendingInput {
     /// 共享上游拥有值，只在调用期间兑现只读引用。
     Shared(
         /// 段工作区共享保活；不跨轮、不借 World。
-        std::rc::Rc<dyn Any>,
+        std::sync::Arc<dyn Any>,
     ),
 }
 
@@ -346,7 +346,7 @@ impl SystemFlow {
     /// 候选边由非单位端口按负载类型推导。多生产者争同一输入、多个拥有型消费者、借用与拥有混用均报错。
     /// 通知候选边由声明叶子潜在 Write 匹配路由，运行只看真实发布。全图触发自环/环报错。
     /// 全图触发边先判环，再按各显式/队列入口、全部屏障 Removed 根的联合闭包、或阶段单位根的联合闭包叠加严格访问边。
-    /// 各闭包用全部 Spawn/Alter 的保守原型集合，不采用普通 Stage 回退；计划冲突只使图 Failed，不停止 World。
+    /// 各闭包用全部 Insert/Alter 的保守原型集合，不采用普通 Stage 回退；计划冲突只使图 Failed，不停止 World。
     /// 首次登记资格不匹配也是候选拒绝：图 Failed、World 不标停，不消费消息，保留成功登记供关闭清偿。
     /// 首次必须拿到 Some(claim) 且探针返回同一 Some(claim)；None 与 None 永远不算有效。
     /// 参数登记（含回滚）或追踪维护返回 Err 时，先检查 World::is_stopped。

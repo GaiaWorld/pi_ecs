@@ -1,7 +1,4 @@
-#[cfg(feature = "rc")]
 impl<C: Send + 'static> Sealed for &CommandSender<C> {}
-// SAFETY: 仅借用本位置 State 中的句柄，RC 限所属线程；队列内部按操作短借，不取 World 业务引用。
-#[cfg(feature = "rc")]
 unsafe impl<C: Send + 'static> SystemParam for &CommandSender<C> {
     type Config = ();
     type State = CommandSenderParamState<C>;
@@ -18,7 +15,6 @@ unsafe impl<C: Send + 'static> SystemParam for &CommandSender<C> {
     }
     /// # 用途
     /// state 须属于 world 且服务开放；返回空 Together，不访问组件/资源，不制造生产消费排序边。
-    /// RC 执行受所属线程限制；即时可见性取决于实际运行顺序，有先后需求由宿主阶段安排。
     fn prepare(state: &mut Self::State, world: WorldRef<'_>) -> Result<ParamAccess, EcsError> {
         <Self as ParamImpl>::prepare_inner(state, world)
     }
@@ -47,7 +43,7 @@ unsafe impl<C: Send + 'static> SystemParam for &CommandSender<C> {
     /// 核对 state/context 同源，只短借 State 句柄；不重建 World 引用或申请运行门禁。
     /// pending 为单位工作区；Receiver 及 read batch 不得越过本次 state 借用。
     /// # Safety
-    /// 调用者保证本位置 State 独占借用及 RC 所属线程；同位置不能重复兑现或延长结果寿命。
+    /// 调用者保证本位置 State 独占借用及 所属线程；同位置不能重复兑现或延长结果寿命。
     unsafe fn fetch<'run>(
         state: &'run mut Self::State,
         pending: &'run mut Self::Pending,
@@ -71,10 +67,7 @@ unsafe impl<C: Send + 'static> SystemParam for &CommandSender<C> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl<C: Send + 'static> Sealed for CommandRead<'_, C> {}
-// SAFETY: 仅借用本位置 State 中的句柄，RC 限所属线程；队列内部按操作短借，不取 World 业务引用。
-#[cfg(feature = "rc")]
 unsafe impl<C: Send + 'static> SystemParam for CommandRead<'_, C> {
     type Config = ();
     type State = CommandReceiverParamState<C>;
@@ -91,7 +84,6 @@ unsafe impl<C: Send + 'static> SystemParam for CommandRead<'_, C> {
     }
     /// # 用途
     /// state 须属于 world 且服务开放；返回空 Together，不访问组件/资源，不制造生产消费排序边。
-    /// RC 执行受所属线程限制；即时可见性取决于实际运行顺序，有先后需求由宿主阶段安排。
     fn prepare(state: &mut Self::State, world: WorldRef<'_>) -> Result<ParamAccess, EcsError> {
         <Self as ParamImpl>::prepare_inner(state, world)
     }
@@ -120,7 +112,7 @@ unsafe impl<C: Send + 'static> SystemParam for CommandRead<'_, C> {
     /// 核对 state/context 同源，只短借 State 句柄；不重建 World 引用或申请运行门禁。
     /// pending 为单位工作区；Receiver 及 read batch 不得越过本次 state 借用。
     /// # Safety
-    /// 调用者保证本位置 State 独占借用及 RC 所属线程；同位置不能重复兑现或延长结果寿命。
+    /// 调用者保证本位置 State 独占借用及 所属线程；同位置不能重复兑现或延长结果寿命。
     unsafe fn fetch<'run>(
         state: &'run mut Self::State,
         pending: &'run mut Self::Pending,
@@ -145,6 +137,7 @@ unsafe impl<C: Send + 'static> SystemParam for CommandRead<'_, C> {
 }
 
 use crate::{
+    insert::InsertConfig,
     local::{Local, LocalConfig, LocalState},
     notification_reader::*,
     param_composition::{
@@ -152,21 +145,19 @@ use crate::{
     },
     param_state::*,
     resource_param::*,
-    spawn::SpawnConfig,
     system::SystemRunContext,
     system_param::{private::Sealed, ParamRegistration, SystemParam},
 };
-#[cfg(feature = "rc")]
-use pi_ecs_core::command::{CommandRead, CommandSender};
+use pi_ecs_command::command::{CommandRead, CommandSender};
 use pi_ecs_core::{
     alter::{QueryAlter, QueryAlterState},
     bundle::{Bundle, SystemBundle},
-    error::EcsError,
+    insert::{Insert, InsertState},
     lookup::Lookup,
     query::{Query, QueryData, QueryFilter, QueryMut, QueryState, ReadOnlyQueryData},
-    spawn::{Spawn, SpawnState},
     world::WorldRef,
 };
+use pi_ecs_types::error::EcsError;
 #[path = "system_param_impls_inner.rs"]
 mod system_param_impls_inner;
 use system_param_impls_inner::{ParamImpl, RebindImpl};
@@ -521,11 +512,11 @@ where
     }
 }
 
-impl<B: SystemBundle<Shape = B> + 'static> Sealed for Spawn<'_, B> {}
-// SAFETY: the ParamSet short borrow excludes sibling results; Spawn retains no physical cache.
-unsafe impl<B: SystemBundle<Shape = B> + 'static> SequentialParam for Spawn<'_, B> {
+impl<B: SystemBundle<Shape = B> + 'static> Sealed for Insert<'_, B> {}
+// SAFETY: the ParamSet short borrow excludes sibling results; Insert retains no physical cache.
+unsafe impl<B: SystemBundle<Shape = B> + 'static> SequentialParam for Insert<'_, B> {
     /// # 用途
-    /// state 为固定目标登记，context 为 Spawn 位置短授权；没有物理地址缓存可刷新。
+    /// state 为固定目标登记，context 为 Insert 位置短授权；没有物理地址缓存可刷新。
     /// 实际绑定仍检查同源及完整目标，不重新申请门禁、分配 tick 或创建原型。
     /// # Safety
     /// 上一成员所有派生结果均已离开；不得在子位置活跃时使用父授权。
@@ -536,12 +527,12 @@ unsafe impl<B: SystemBundle<Shape = B> + 'static> SequentialParam for Spawn<'_, 
         unsafe { <Self as RebindImpl>::rebind_inner(state, context) }
     }
 }
-// SAFETY: fetch 仅兑现当前 Spawn 位置的同源结构叶子，不交付组件借用。
-unsafe impl<B: SystemBundle<Shape = B> + 'static> SystemParam for Spawn<'_, B> {
-    type Config = SpawnConfig;
-    type State = SpawnState<B>;
+// SAFETY: fetch 仅兑现当前 Insert 位置的同源结构叶子，不交付组件借用。
+unsafe impl<B: SystemBundle<Shape = B> + 'static> SystemParam for Insert<'_, B> {
+    type Config = InsertConfig;
+    type State = InsertState<B>;
     type Pending = ();
-    type Item<'run> = Spawn<'run, B>;
+    type Item<'run> = Insert<'run, B>;
     /// # 用途
     /// config 给出本位置固定分区，registration 只查冻结 World 的分区和 B 目标；失败不登记状态。
     fn initialize(
@@ -1195,7 +1186,6 @@ unsafe impl<T: Send + 'static> SystemParam for Local<'_, T> {
 }
 
 impl<T: pi_ecs_core::component::Component> Sealed for AddedReader<'_, T> {}
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SystemParam for AddedReader<'_, T> {
     type Config = ();
     type State = ReaderParamState;
@@ -1263,7 +1253,6 @@ unsafe impl<T: pi_ecs_core::component::Component> SystemParam for AddedReader<'_
 }
 
 impl<T: pi_ecs_core::component::Component> Sealed for ChangedReader<'_, T> {}
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SystemParam for ChangedReader<'_, T> {
     type Config = ();
     type State = ReaderParamState;
@@ -1331,7 +1320,6 @@ unsafe impl<T: pi_ecs_core::component::Component> SystemParam for ChangedReader<
 }
 
 impl<T: pi_ecs_core::component::Component> Sealed for RemovedReader<'_, T> {}
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SystemParam for RemovedReader<'_, T> {
     type Config = ();
     type State = ReaderParamState;
@@ -2332,7 +2320,6 @@ where
 }
 
 // SAFETY: 成员结果及批次受 ParamSet 短借限制；Alter 即时发布，Reader 不保留旧批次。
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SequentialParam for AddedReader<'_, T> {
     /// # 用途
     /// 每次成员短借前核对同源并同步当前结构；不重新登记、分配 tick 或扩大声明。
@@ -2347,7 +2334,6 @@ unsafe impl<T: pi_ecs_core::component::Component> SequentialParam for AddedReade
 }
 
 // SAFETY: 成员结果及批次受 ParamSet 短借限制；Alter 即时发布，Reader 不保留旧批次。
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SequentialParam for ChangedReader<'_, T> {
     /// # 用途
     /// 每次成员短借前核对同源并同步当前结构；不重新登记、分配 tick 或扩大声明。
@@ -2362,7 +2348,6 @@ unsafe impl<T: pi_ecs_core::component::Component> SequentialParam for ChangedRea
 }
 
 // SAFETY: 成员结果及批次受 ParamSet 短借限制；Alter 即时发布，Reader 不保留旧批次。
-#[cfg(feature = "rc")]
 unsafe impl<T: pi_ecs_core::component::Component> SequentialParam for RemovedReader<'_, T> {
     /// # 用途
     /// 每次成员短借前核对同源并同步当前结构；不重新登记、分配 tick 或扩大声明。

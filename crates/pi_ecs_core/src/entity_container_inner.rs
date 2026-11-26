@@ -1,14 +1,11 @@
 //! 容器专用访问配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod container_deque_batch {
     use crate::{
         change_detection::*, destruction::PendingDestruction, entity_container::*, entity_store::*,
         owned_entity::OwnedEntity, world::*,
     };
-    use std::{
-        cell::{Cell, RefCell},
-        marker::PhantomData,
-    };
+    use std::{cell::Cell, marker::PhantomData};
     struct Fields {
         nodes: EntityNodePools,
         entities: EntityIdentityStore,
@@ -19,19 +16,17 @@ mod container_deque_batch {
         fn new() -> Self {
             Self {
                 nodes: EntityNodePools {
-                    links: RefCell::new(NodePool {
+                    links: NodePoolLock::new(NodePool {
                         slots: pi_slotmap::SlotMap::with_key(),
                     }),
-                    deque: RefCell::new(Default::default()),
+                    deque: NodePoolLock::new(Default::default()),
                 },
-                entities: RefCell::new(EntityStore::new(1).unwrap()),
+                entities: EntityStore::new(1).unwrap().into(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
                 },
-                access: AccessState {
-                    mode: Cell::new(AccessMode::Idle),
-                },
+                access: AccessState::new(),
             }
         }
         fn allocate(&self) -> OwnedEntity<'_> {
@@ -39,18 +34,17 @@ mod container_deque_batch {
                 .entities
                 .borrow_mut()
                 .allocate(
-                    crate::entity::AllocationDomain(0),
-                    crate::entity::EntityLocation::from_parts(
+                    pi_ecs_types::entity::AllocationDomain(0),
+                    pi_ecs_types::entity::EntityLocation::from_parts(
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
             OwnedEntity {
-                world_identity: 17,
                 entity,
                 entities: &self.entities,
                 pending_destruction: &self.pending,
@@ -65,7 +59,6 @@ mod container_deque_batch {
             EntityDequeMut {
                 value: head,
                 nodes: &self.nodes,
-                world_identity: 17,
                 entities: &self.entities,
                 pending_destruction: &self.pending,
                 access: &self.access,
@@ -77,8 +70,8 @@ mod container_deque_batch {
             }
         }
     }
-    fn tick(n: u64) -> ChangeTick {
-        ChangeTick::new(std::num::NonZeroU64::new(n).unwrap())
+    fn tick(n: u32) -> ChangeTick {
+        ChangeTick::new(std::num::NonZeroU32::new(n).unwrap())
     }
     fn head() -> EntityDeque<()> {
         EntityDeque {
@@ -118,9 +111,10 @@ mod container_deque_batch {
         }
         if case.starts_with("release/") {
             use crate::{
-                component::*, component_policy::ReleaseMode, destruction::*, ptr::OwningPtr,
+                component::*, component_policy::ReleaseMode, destruction::*,
                 unsafe_world_cell::UnsafeWorldCell,
             };
+            use pi_ecs_storage::ptr::OwningPtr;
             let parts: Vec<_> = case.split('/').collect();
             let (kind, fault, mode) = (parts[1], parts[2], parts[3]);
             let mode = if mode == "normal" {
@@ -134,25 +128,23 @@ mod container_deque_batch {
             macro_rules! release_case {
                 ($container:ident, $policy:ident, $push:ident, $head:expr, $pool:ident, $corrupt:expr) => {{
                     let id = world
-                        .registry
                         .register_component::<$container<String>>(StoragePolicy::SparseOnly)
                         .unwrap();
                     let entity = world
                         .entities
                         .borrow_mut()
                         .allocate(
-                            crate::entity::AllocationDomain(0),
-                            crate::entity::EntityLocation::from_parts(
+                            pi_ecs_types::entity::AllocationDomain(0),
+                            pi_ecs_types::entity::EntityLocation::from_parts(
                                 0,
                                 0,
                                 0,
-                                crate::entity::TableId(0),
-                                crate::entity::VariantId(0),
+                                pi_ecs_types::entity::TableId(0),
+                                pi_ecs_types::entity::VariantId(0),
                             ),
                         )
                         .unwrap();
                     let owned = OwnedEntity {
-                        world_identity: world.identity,
                         entity,
                         entities: &world.entities,
                         pending_destruction: &world.pending_destruction,
@@ -176,9 +168,22 @@ mod container_deque_batch {
                     if fault == "corrupt" {
                         ($corrupt)(&mut *head);
                     }
-                    let _old_pool = (fault == "corrupt" && kind == "deque")
-                        .then(|| std::mem::take(&mut *world.entity_nodes.deque.borrow_mut()));
-                    let _pool = (fault == "pool-borrow").then(|| world.entity_nodes.$pool.borrow());
+                    let _old_pool = (fault == "corrupt" && kind == "deque").then(|| {
+                        std::mem::take(
+                            &mut *world
+                                .entity_nodes
+                                .get::<EntityDeque<String>>()
+                                .deque
+                                .borrow_mut(),
+                        )
+                    });
+                    let _pool = (fault == "pool-borrow").then(|| {
+                        world
+                            .entity_nodes
+                            .get::<$container<String>>()
+                            .$pool
+                            .borrow()
+                    });
                     let _entities = (fault == "entity-borrow").then(|| world.entities.borrow());
                     OBSERVED.with(|slot| slot.set(&world.access));
                     let address = std::ptr::NonNull::from(&mut *head).cast();
@@ -297,7 +302,6 @@ mod container_deque_batch {
             read!(EntityDequeRef {
                 value: &h,
                 nodes: &f.nodes,
-                world_identity: 17,
                 entities: &f.entities,
                 pending_destruction: &f.pending,
                 access: &f.access
@@ -367,9 +371,10 @@ mod container_deque_batch {
     }
     fn release_failure(case: &str) -> ! {
         use crate::{
-            component::*, component_policy::ReleaseMode, destruction::*, ptr::OwningPtr,
+            component::*, component_policy::ReleaseMode, destruction::*,
             unsafe_world_cell::UnsafeWorldCell,
         };
+        use pi_ecs_storage::ptr::OwningPtr;
         let parts: Vec<_> = case.split('/').collect();
         let (kind, fault) = (parts[1], parts[2]);
         let mode = if parts[3] == "normal" {
@@ -382,25 +387,23 @@ mod container_deque_batch {
         macro_rules! run {
             ($container:ident, $policy:ident, $push:ident, $head:expr, $pool:ident, $empty_pool:expr) => {{
                 let id = world
-                    .registry
                     .register_component::<$container<String>>(StoragePolicy::SparseOnly)
                     .unwrap();
                 let entity = world
                     .entities
                     .borrow_mut()
                     .allocate(
-                        crate::entity::AllocationDomain(0),
-                        crate::entity::EntityLocation::from_parts(
+                        pi_ecs_types::entity::AllocationDomain(0),
+                        pi_ecs_types::entity::EntityLocation::from_parts(
                             0,
                             0,
                             0,
-                            crate::entity::TableId(0),
-                            crate::entity::VariantId(0),
+                            pi_ecs_types::entity::TableId(0),
+                            pi_ecs_types::entity::VariantId(0),
                         ),
                     )
                     .unwrap();
                 let owned = OwnedEntity {
-                    world_identity: world.identity,
                     entity,
                     entities: &world.entities,
                     pending_destruction: &world.pending_destruction,
@@ -423,9 +426,22 @@ mod container_deque_batch {
                 drop(view);
                 // 坏链：头保留原键，原池保活至终止。
                 let _original = (fault == "corrupt").then(|| {
-                    std::mem::replace(&mut *world.entity_nodes.$pool.borrow_mut(), $empty_pool)
+                    std::mem::replace(
+                        &mut *world
+                            .entity_nodes
+                            .get::<$container<String>>()
+                            .$pool
+                            .borrow_mut(),
+                        $empty_pool,
+                    )
                 });
-                let _held = (fault == "pool-borrow").then(|| world.entity_nodes.$pool.borrow());
+                let _held = (fault == "pool-borrow").then(|| {
+                    world
+                        .entity_nodes
+                        .get::<$container<String>>()
+                        .$pool
+                        .borrow()
+                });
                 let _entities = (fault == "entity-borrow").then(|| world.entities.borrow());
                 OBSERVED.with(|slot| slot.set(&world.access));
                 let address = std::ptr::NonNull::from(&mut *head).cast();
@@ -624,14 +640,14 @@ mod container_deque_batch {
         let mut subscriptions = pi_slotmap::SlotMap::with_key();
         subscriptions.insert(SubscriptionState {
             stream: (component, NoticeKind::Changed),
-            next: Cell::new(0),
+            next: crate::notification::NoticeCursor::new(0),
         });
         let notices = Notifications {
             subscriptions,
             components: vec![ComponentNoticeStreams {
                 added: None,
                 removed: None,
-                changed: Some(RefCell::new(NoticeStream {
+                changed: Some(crate::notification::NoticeLock::new(NoticeStream {
                     headers: Default::default(),
                     range: NoticeStreamRange {
                         first: NoticeSequence(0),
@@ -649,7 +665,6 @@ mod container_deque_batch {
         let mut v = EntityDequeMut {
             value: &mut h,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -686,11 +701,10 @@ mod container_deque_batch {
         v.clear().unwrap();
         assert_eq!(f.entities.borrow().counts(last_id), Some((0, 0)));
         drop(v);
-        f.access.mode.set(AccessMode::Idle);
+        f.access.mode.set_for_test(AccessMode::Idle);
         let mut v = EntityDequeMut {
             value: &mut h,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -811,7 +825,6 @@ mod container_deque_batch {
         let r = EntityDequeRef {
             value: &*v.value,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -826,7 +839,7 @@ mod container_deque_batch {
         f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = u32::MAX;
         assert_eq!(
             *owned.next().unwrap().err().unwrap().current_context(),
-            crate::error::ErrorKind::ResourceExhausted
+            pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = 2;
         let copy = owned.next().unwrap().unwrap();
@@ -918,7 +931,6 @@ mod container_deque_batch {
         let r = EntityDequeRef {
             value: &*v.value,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -933,16 +945,13 @@ mod container_deque_batch {
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod container_link_batch {
     use crate::{
         change_detection::*, destruction::PendingDestruction, entity_container::*, entity_store::*,
         owned_entity::OwnedEntity, world::*,
     };
-    use std::{
-        cell::{Cell, RefCell},
-        marker::PhantomData,
-    };
+    use std::{cell::Cell, marker::PhantomData};
     struct Fields {
         nodes: EntityNodePools,
         entities: EntityIdentityStore,
@@ -953,19 +962,17 @@ mod container_link_batch {
         fn new() -> Self {
             Self {
                 nodes: EntityNodePools {
-                    links: RefCell::new(NodePool {
+                    links: NodePoolLock::new(NodePool {
                         slots: pi_slotmap::SlotMap::with_key(),
                     }),
-                    deque: RefCell::new(Default::default()),
+                    deque: NodePoolLock::new(Default::default()),
                 },
-                entities: RefCell::new(EntityStore::new(1).unwrap()),
+                entities: EntityStore::new(1).unwrap().into(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
                 },
-                access: AccessState {
-                    mode: Cell::new(AccessMode::Idle),
-                },
+                access: AccessState::new(),
             }
         }
         fn allocate(&self) -> OwnedEntity<'_> {
@@ -973,18 +980,17 @@ mod container_link_batch {
                 .entities
                 .borrow_mut()
                 .allocate(
-                    crate::entity::AllocationDomain(0),
-                    crate::entity::EntityLocation::from_parts(
+                    pi_ecs_types::entity::AllocationDomain(0),
+                    pi_ecs_types::entity::EntityLocation::from_parts(
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
             OwnedEntity {
-                world_identity: 17,
                 entity,
                 entities: &self.entities,
                 pending_destruction: &self.pending,
@@ -999,7 +1005,6 @@ mod container_link_batch {
             EntityListMut {
                 value: head,
                 nodes: &self.nodes,
-                world_identity: 17,
                 entities: &self.entities,
                 pending_destruction: &self.pending,
                 access: &self.access,
@@ -1026,12 +1031,10 @@ mod container_link_batch {
             changed: tick(1),
         };
         let mut v = f.list(&mut head, &mut ticks);
-        let mut foreign = other.allocate();
-        foreign.world_identity = 18;
+        let foreign = other.allocate();
         let foreign_id = foreign.entity();
         let error = v.push_front(foreign).err().unwrap();
         assert_eq!(error.value.entity(), foreign_id);
-        assert_eq!(error.value.world_identity, 18);
         assert!(!v.marked);
         assert!(v.is_empty());
         assert_eq!(other.entities.borrow().counts(foreign_id), Some((1, 0)));
@@ -1042,7 +1045,6 @@ mod container_link_batch {
         let read = EntityListRef {
             value: &*v.value,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -1069,7 +1071,6 @@ mod container_link_batch {
         let read = EntityQueueRef {
             value: &q,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -1097,7 +1098,6 @@ mod container_link_batch {
         let mut v = EntityQueueMut {
             value: &mut head,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -1129,7 +1129,7 @@ mod container_link_batch {
         f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = u32::MAX;
         assert_eq!(
             *owned.next().unwrap().err().unwrap().current_context(),
-            crate::error::ErrorKind::ResourceExhausted
+            pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = 2;
         assert_eq!(owned.next().unwrap().unwrap().entity(), id);
@@ -1176,13 +1176,13 @@ mod container_link_batch {
         let mut subscriptions = pi_slotmap::SlotMap::with_key();
         subscriptions.insert(SubscriptionState {
             stream: (component, NoticeKind::Changed),
-            next: Cell::new(0),
+            next: crate::notification::NoticeCursor::new(0),
         });
         let notices = Notifications {
             subscriptions,
             components: vec![ComponentNoticeStreams {
                 added: None,
-                changed: Some(RefCell::new(NoticeStream {
+                changed: Some(crate::notification::NoticeLock::new(NoticeStream {
                     headers: Default::default(),
                     range: NoticeStreamRange {
                         first: NoticeSequence(0),
@@ -1201,7 +1201,6 @@ mod container_link_batch {
         let mut v = EntityListMut {
             value: &mut head,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -1343,7 +1342,6 @@ mod container_link_batch {
             exercise!(EntityListRef {
                 value: &list,
                 nodes: &f.nodes,
-                world_identity: 17,
                 entities: &f.entities,
                 pending_destruction: &f.pending,
                 access: &f.access
@@ -1352,7 +1350,6 @@ mod container_link_batch {
             exercise!(EntityQueueRef {
                 value: &queue,
                 nodes: &f.nodes,
-                world_identity: 17,
                 entities: &f.entities,
                 pending_destruction: &f.pending,
                 access: &f.access
@@ -1389,7 +1386,6 @@ mod container_link_batch {
                     EntityQueueMut {
                         value: &mut queue,
                         nodes: &f.nodes,
-                        world_identity: 17,
                         entities: &f.entities,
                         pending_destruction: &f.pending,
                         access: &f.access,
@@ -1570,13 +1566,13 @@ mod container_link_batch {
         let mut subscriptions = pi_slotmap::SlotMap::with_key();
         subscriptions.insert(SubscriptionState {
             stream: (component, NoticeKind::Changed),
-            next: Cell::new(0),
+            next: crate::notification::NoticeCursor::new(0),
         });
         let notices = Notifications {
             subscriptions,
             components: vec![ComponentNoticeStreams {
                 added: None,
-                changed: Some(RefCell::new(NoticeStream {
+                changed: Some(crate::notification::NoticeLock::new(NoticeStream {
                     headers: Default::default(),
                     range: NoticeStreamRange {
                         first: NoticeSequence(0),
@@ -1601,7 +1597,6 @@ mod container_link_batch {
         let mut v = EntityListMut {
             value: &mut head,
             nodes: &f.nodes,
-            world_identity: 17,
             entities: &f.entities,
             pending_destruction: &f.pending,
             access: &f.access,
@@ -1644,8 +1639,8 @@ mod container_link_batch {
         assert_eq!(stream.headers[0].entity, id);
         assert_eq!(stream.headers[0].tick, tick(9));
     }
-    fn tick(n: u64) -> ChangeTick {
-        ChangeTick::new(std::num::NonZeroU64::new(n).unwrap())
+    fn tick(n: u32) -> ChangeTick {
+        ChangeTick::new(std::num::NonZeroU32::new(n).unwrap())
     }
     #[test]
     fn container_link_batch_list_transfers_and_interleaves() {
@@ -1707,8 +1702,7 @@ mod container_link_batch {
 impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
     pub(crate) fn list_ref_front_owned<'w>(
         _v: &crate::entity_container::EntityListRef<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             match link_front(
                 _v.nodes,
@@ -1717,27 +1711,19 @@ impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )? {
-                Some(entity) => acquire_member(
-                    entity,
-                    _v.world_identity,
-                    _v.entities,
-                    _v.pending_destruction,
-                    _v.access,
-                )
-                .map(Some),
+                Some(entity) => {
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access).map(Some)
+                }
                 None => Ok(None),
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T11，尚未实现， 非 RC 成员增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
     pub(crate) fn list_ref_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityListRef<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: link_iter(
                 _v.nodes,
@@ -1746,7 +1732,6 @@ impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -1756,8 +1741,7 @@ impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_mut_front_owned<'w>(
         _v: &crate::entity_container::EntityListMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             match link_front(
                 _v.nodes,
@@ -1766,27 +1750,19 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )? {
-                Some(entity) => acquire_member(
-                    entity,
-                    _v.world_identity,
-                    _v.entities,
-                    _v.pending_destruction,
-                    _v.access,
-                )
-                .map(Some),
+                Some(entity) => {
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access).map(Some)
+                }
                 None => Ok(None),
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T12，尚未实现， 非 RC 成员增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_mut_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityListMut<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: link_iter(
                 _v.nodes,
@@ -1795,7 +1771,6 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -1805,8 +1780,7 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
     pub(crate) fn queue_ref_front_owned<'w>(
         _v: &crate::entity_container::EntityQueueRef<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             match link_front(
                 _v.nodes,
@@ -1815,27 +1789,19 @@ impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )? {
-                Some(entity) => acquire_member(
-                    entity,
-                    _v.world_identity,
-                    _v.entities,
-                    _v.pending_destruction,
-                    _v.access,
-                )
-                .map(Some),
+                Some(entity) => {
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access).map(Some)
+                }
                 None => Ok(None),
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T13，尚未实现， 非 RC 成员增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
     pub(crate) fn queue_ref_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityQueueRef<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: link_iter(
                 _v.nodes,
@@ -1844,7 +1810,6 @@ impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -1854,8 +1819,7 @@ impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_mut_front_owned<'w>(
         _v: &crate::entity_container::EntityQueueMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             match link_front(
                 _v.nodes,
@@ -1864,27 +1828,19 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )? {
-                Some(entity) => acquire_member(
-                    entity,
-                    _v.world_identity,
-                    _v.entities,
-                    _v.pending_destruction,
-                    _v.access,
-                )
-                .map(Some),
+                Some(entity) => {
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access).map(Some)
+                }
                 None => Ok(None),
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T14，尚未实现， 非 RC 成员增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_mut_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityQueueMut<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: link_iter(
                 _v.nodes,
@@ -1893,7 +1849,6 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
                 _v.value.len,
                 _v.access,
             )?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -1903,35 +1858,24 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_ref_front_owned<'w>(
         _v: &crate::entity_container::EntityDequeRef<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let entity = deque_end(_v.nodes, &_v.value.deque, _v.access, false)?;
             entity
                 .map(|entity| {
-                    acquire_member(
-                        entity,
-                        _v.world_identity,
-                        _v.entities,
-                        _v.pending_destruction,
-                        _v.access,
-                    )
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
                 })
                 .transpose()
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T15，尚未实现， 非 RC Deque 增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_ref_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityDequeRef<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: deque_iter(_v.nodes, &_v.value.deque, _v.access)?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -1941,25 +1885,14 @@ impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_ref_back_owned<'w>(
         _v: &crate::entity_container::EntityDequeRef<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let entity = deque_end(_v.nodes, &_v.value.deque, _v.access, true)?;
             entity
                 .map(|entity| {
-                    acquire_member(
-                        entity,
-                        _v.world_identity,
-                        _v.entities,
-                        _v.pending_destruction,
-                        _v.access,
-                    )
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
                 })
                 .transpose()
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T16，尚未实现， 非 RC Deque 增持延期")
         }
     }
 }
@@ -1967,8 +1900,7 @@ impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_ref_get_owned<'w>(
         _v: &crate::entity_container::EntityDequeRef<'_, 'w, T>,
         _key: crate::entity_container::DequeKey,
-    ) -> Result<crate::owned_entity::OwnedEntity<'w>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         {
             let entity = {
                 let pool = _v
@@ -1983,52 +1915,31 @@ impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
                     .unwrap_or_else(|| broken_with_access(Some(_v.access)))
                     .value
             };
-            acquire_member(
-                entity,
-                _v.world_identity,
-                _v.entities,
-                _v.pending_destruction,
-                _v.access,
-            )
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T17，尚未实现， 非 RC Deque 增持延期")
+            acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_mut_front_owned<'w>(
         _v: &crate::entity_container::EntityDequeMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let entity = deque_end(_v.nodes, &_v.value.deque, _v.access, false)?;
             entity
                 .map(|entity| {
-                    acquire_member(
-                        entity,
-                        _v.world_identity,
-                        _v.entities,
-                        _v.pending_destruction,
-                        _v.access,
-                    )
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
                 })
                 .transpose()
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T18，尚未实现， 非 RC Deque 增持延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_mut_iter_owned<'a, 'w>(
         _v: &'a crate::entity_container::EntityDequeMut<'_, 'w, T>,
-    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityOwnedIter<'a, 'w>, pi_ecs_types::error::EcsError>
+    {
         Ok(crate::entity_container::EntityOwnedIter {
             chain: deque_iter(_v.nodes, &_v.value.deque, _v.access)?,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -2038,25 +1949,14 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_mut_back_owned<'w>(
         _v: &crate::entity_container::EntityDequeMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let entity = deque_end(_v.nodes, &_v.value.deque, _v.access, true)?;
             entity
                 .map(|entity| {
-                    acquire_member(
-                        entity,
-                        _v.world_identity,
-                        _v.entities,
-                        _v.pending_destruction,
-                        _v.access,
-                    )
+                    acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
                 })
                 .transpose()
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T19，尚未实现， 非 RC Deque 增持延期")
         }
     }
 }
@@ -2064,8 +1964,7 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_mut_get_owned<'w>(
         _v: &crate::entity_container::EntityDequeMut<'_, 'w, T>,
         _key: crate::entity_container::DequeKey,
-    ) -> Result<crate::owned_entity::OwnedEntity<'w>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         {
             let entity = {
                 let pool = _v
@@ -2080,30 +1979,18 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
                     .unwrap_or_else(|| broken_with_access(Some(_v.access)))
                     .value
             };
-            acquire_member(
-                entity,
-                _v.world_identity,
-                _v.entities,
-                _v.pending_destruction,
-                _v.access,
-            )
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T20，尚未实现， 非 RC Deque 增持延期")
+            acquire_member(entity, _v.entities, _v.pending_destruction, _v.access)
         }
     }
 }
 impl crate::entity_container::EntityOwnedIter<'_, '_> {
     pub(crate) fn owned_next<'w>(
         _iter: &mut crate::entity_container::EntityOwnedIter<'_, 'w>,
-    ) -> Option<Result<crate::owned_entity::OwnedEntity<'w>, crate::error::EcsError>> {
-        #[cfg(feature = "rc")]
+    ) -> Option<Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError>> {
         {
             let (entity, next) = chain_peek(&_iter.chain, Some(_iter.access))?;
             match acquire_member(
                 entity,
-                _iter.world_identity,
                 _iter.entities,
                 _iter.pending_destruction,
                 _iter.access,
@@ -2115,10 +2002,6 @@ impl crate::entity_container::EntityOwnedIter<'_, '_> {
                 }
                 Err(error) => Some(Err(error)),
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T21，尚未实现， 非 RC 后端延期")
         }
     }
 }
@@ -2140,7 +2023,7 @@ impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
     pub(crate) fn list_read_front<'a>(
         _v: &'a crate::entity_container::EntityListRef<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         link_front(
             _v.nodes,
             _v.value.head,
@@ -2153,7 +2036,7 @@ impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListRef<'_, '_, T> {
     pub(crate) fn list_read_iter<'a>(
         _v: &'a crate::entity_container::EntityListRef<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         link_iter(
             _v.nodes,
             _v.value.head,
@@ -2171,7 +2054,7 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_write_iter<'a>(
         _v: &'a crate::entity_container::EntityListMut<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         link_iter(
             _v.nodes,
             _v.value.head,
@@ -2198,7 +2081,7 @@ impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
     pub(crate) fn queue_read_front<'a>(
         _v: &'a crate::entity_container::EntityQueueRef<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         link_front(
             _v.nodes,
             _v.value.head,
@@ -2211,7 +2094,7 @@ impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueRef<'_, '_, T> {
     pub(crate) fn queue_read_iter<'a>(
         _v: &'a crate::entity_container::EntityQueueRef<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         link_iter(
             _v.nodes,
             _v.value.head,
@@ -2231,7 +2114,7 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_write_iter<'a>(
         _v: &'a crate::entity_container::EntityQueueMut<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         link_iter(
             _v.nodes,
             _v.value.head,
@@ -2258,14 +2141,14 @@ impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_read_front<'a>(
         _v: &'a crate::entity_container::EntityDequeRef<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         deque_front_value(_v.nodes, &_v.value.deque, _v.access)
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeRef<'_, '_, T> {
     pub(crate) fn deque_read_iter<'a>(
         _v: &'a crate::entity_container::EntityDequeRef<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         deque_iter(_v.nodes, &_v.value.deque, _v.access)
     }
 }
@@ -2279,24 +2162,19 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_write_iter<'a>(
         _v: &'a crate::entity_container::EntityDequeMut<'_, '_, T>,
-    ) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
+    ) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
         deque_iter(_v.nodes, &_v.value.deque, _v.access)
     }
 }
 impl crate::entity_container::EntityChainIter<'_> {
     pub(crate) fn chain_next(
         _iter: &mut crate::entity_container::EntityChainIter<'_>,
-    ) -> Option<crate::entity::Entity> {
-        #[cfg(feature = "rc")]
+    ) -> Option<pi_ecs_types::entity::Entity> {
         {
             let (entity, next) = chain_peek(_iter, None)?;
             _iter.next = next;
             _iter.remaining -= 1;
             Some(entity)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T22，尚未实现， 非 RC 后端延期")
         }
     }
 }
@@ -2309,7 +2187,7 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_front(
         _v: &crate::entity_container::EntityListMut<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         link_front(
             _v.nodes,
             _v.value.head,
@@ -2322,7 +2200,7 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_clear(
         _v: &mut crate::entity_container::EntityListMut<'_, '_, T>,
-    ) -> Result<(), crate::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         while let Some(value) = Self::list_pop_front(_v)? {
             drop(value);
         }
@@ -2334,7 +2212,6 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
         _v: &mut crate::entity_container::EntityListMut<'_, 'w, T>,
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<(), crate::entity_container::EntityInsertError<'w>> {
-        #[cfg(feature = "rc")]
         {
             push_link(
                 _v.value.head,
@@ -2342,7 +2219,6 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
                 &mut _v.value.tail,
                 &mut _v.value.len,
                 _v.nodes,
-                _v.world_identity,
                 _v.access,
                 _value,
                 false,
@@ -2350,24 +2226,18 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
             mark_changed(&mut _v.marker, &mut _v.marked, _v.access);
             Ok(())
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T23，尚未实现， 非 RC 后端延期")
-        }
     }
 }
 impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
     pub(crate) fn list_pop_front<'w>(
         _v: &mut crate::entity_container::EntityListMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let value = pop_link(
                 &mut _v.value.head,
                 &mut _v.value.tail,
                 &mut _v.value.len,
                 _v.nodes,
-                _v.world_identity,
                 _v.entities,
                 _v.pending_destruction,
                 _v.access,
@@ -2376,10 +2246,6 @@ impl<T: 'static> crate::entity_container::EntityListMut<'_, '_, T> {
                 mark_changed(&mut _v.marker, &mut _v.marked, _v.access);
             }
             Ok(value)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T24，尚未实现， 非 RC 后端延期")
         }
     }
 }
@@ -2391,7 +2257,7 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_front(
         _v: &crate::entity_container::EntityQueueMut<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         link_front(
             _v.nodes,
             _v.value.head,
@@ -2404,7 +2270,7 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_clear(
         _v: &mut crate::entity_container::EntityQueueMut<'_, '_, T>,
-    ) -> Result<(), crate::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         while let Some(value) = Self::queue_pop_front(_v)? {
             drop(value);
         }
@@ -2416,7 +2282,6 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
         _v: &mut crate::entity_container::EntityQueueMut<'_, 'w, T>,
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<(), crate::entity_container::EntityInsertError<'w>> {
-        #[cfg(feature = "rc")]
         {
             push_link(
                 _v.value.head,
@@ -2424,7 +2289,6 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
                 &mut _v.value.tail,
                 &mut _v.value.len,
                 _v.nodes,
-                _v.world_identity,
                 _v.access,
                 _value,
                 true,
@@ -2432,24 +2296,18 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
             mark_changed(&mut _v.marker, &mut _v.marked, _v.access);
             Ok(())
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T25，尚未实现， 非 RC 后端延期")
-        }
     }
 }
 impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
     pub(crate) fn queue_pop_front<'w>(
         _v: &mut crate::entity_container::EntityQueueMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             let value = pop_link(
                 &mut _v.value.head,
                 &mut _v.value.tail,
                 &mut _v.value.len,
                 _v.nodes,
-                _v.world_identity,
                 _v.entities,
                 _v.pending_destruction,
                 _v.access,
@@ -2458,10 +2316,6 @@ impl<T: 'static> crate::entity_container::EntityQueueMut<'_, '_, T> {
                 mark_changed(&mut _v.marker, &mut _v.marked, _v.access);
             }
             Ok(value)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T26，尚未实现， 非 RC 后端延期")
         }
     }
 }
@@ -2473,14 +2327,14 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_front(
         _v: &crate::entity_container::EntityDequeMut<'_, '_, T>,
-    ) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+    ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
         deque_front_value(_v.nodes, &_v.value.deque, _v.access)
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_clear(
         _v: &mut crate::entity_container::EntityDequeMut<'_, '_, T>,
-    ) -> Result<(), crate::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         while let Some(value) = Self::deque_pop_front(_v)? {
             drop(value);
         }
@@ -2493,13 +2347,8 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        #[cfg(feature = "rc")]
         {
             deque_insert(_v, _value, DequeInsert::Front)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T27，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
@@ -2509,41 +2358,26 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        #[cfg(feature = "rc")]
         {
             deque_insert(_v, _value, DequeInsert::Back)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T28，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_pop_front<'w>(
         _v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             deque_take(_v, None, false)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T29，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_pop_back<'w>(
         _v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         {
             deque_take(_v, None, true)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T30，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
@@ -2554,13 +2388,8 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        #[cfg(feature = "rc")]
         {
             deque_insert(_v, _value, DequeInsert::Before(_key))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T31，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
@@ -2571,13 +2400,8 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        #[cfg(feature = "rc")]
         {
             deque_insert(_v, _value, DequeInsert::After(_key))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T32，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
@@ -2585,24 +2409,17 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_remove<'w>(
         _v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
         _key: crate::entity_container::DequeKey,
-    ) -> Result<crate::owned_entity::OwnedEntity<'w>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         {
             Ok(deque_take(_v, Some(_key), false)?
                 .unwrap_or_else(|| broken_with_access(Some(_v.access))))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T33，尚未实现， 非 RC Deque 后端延期")
         }
     }
 }
 
 type DequeHead =
     pi_slot_deque::Deque<crate::entity_container::DequeKey, crate::entity_container::EntityNode>;
-#[cfg(feature = "rc")]
 use pi_key::__impl::Null;
-#[cfg(feature = "rc")]
 fn validate_deque(
     pool: &pi_slot_deque::DequeStorage<
         crate::entity_container::DequeKey,
@@ -2634,8 +2451,7 @@ fn deque_iter<'a>(
     nodes: &'a crate::entity_container::EntityNodePools,
     head: &DequeHead,
     access: &crate::world::AccessState,
-) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
-    #[cfg(feature = "rc")]
+) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
     {
         let pool = nodes
             .deque
@@ -2648,27 +2464,21 @@ fn deque_iter<'a>(
             remaining: head.len(),
         })
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        let _ = (nodes, head, access);
-        todo!("编号：T34，尚未实现， 非 RC Deque 后端延期")
-    }
 }
 fn deque_front_value(
     nodes: &crate::entity_container::EntityNodePools,
     head: &DequeHead,
     access: &crate::world::AccessState,
-) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
     let mut iter = deque_iter(nodes, head, access)?;
     Ok(iter.next())
 }
-#[cfg(feature = "rc")]
 fn deque_end(
     nodes: &EntityNodePools,
     head: &DequeHead,
     access: &crate::world::AccessState,
     back: bool,
-) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
     let pool = nodes
         .deque
         .try_borrow()
@@ -2685,12 +2495,11 @@ fn deque_end(
         )
     })
 }
-#[cfg(feature = "rc")]
 fn deque_take<'w, T: 'static>(
     v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
     key: Option<crate::entity_container::DequeKey>,
     back: bool,
-) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, crate::error::EcsError> {
+) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
     let mut pool = v
         .nodes
         .deque
@@ -2711,7 +2520,6 @@ fn deque_take<'w, T: 'static>(
     }
     .unwrap_or_else(|| broken_with_access(Some(v.access)));
     let value = crate::owned_entity::OwnedEntity {
-        world_identity: v.world_identity,
         entity: node.value,
         entities: v.entities,
         pending_destruction: v.pending_destruction,
@@ -2721,28 +2529,25 @@ fn deque_take<'w, T: 'static>(
     mark_changed(&mut v.marker, &mut v.marked, v.access);
     Ok(Some(value))
 }
-#[cfg(feature = "rc")]
 enum DequeInsert {
     Front,
     Back,
     Before(crate::entity_container::DequeKey),
     After(crate::entity_container::DequeKey),
 }
-#[cfg(feature = "rc")]
 fn deque_insert<'w, T: 'static>(
     v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
     value: crate::owned_entity::OwnedEntity<'w>,
     position: DequeInsert,
 ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>> {
-    if value.world_identity != v.world_identity
-        || !std::ptr::eq(value.entities, v.entities)
+    if !std::ptr::eq(value.entities, v.entities)
         || !std::ptr::eq(value.pending_destruction, v.pending_destruction)
         || !std::ptr::eq(value.access, v.access)
         || stopped(v.access)
     {
         return Err(crate::entity_container::EntityInsertError {
-            error: crate::error::classified_error(
-                crate::error::ErrorKind::InvalidState,
+            error: pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "跨 World 输入或 World 已停止",
             ),
             value,
@@ -2766,8 +2571,8 @@ fn deque_insert<'w, T: 'static>(
     }
     if v.value.deque.len().checked_add(1).is_none() {
         return Err(crate::entity_container::EntityInsertError {
-            error: crate::error::classified_error(
-                crate::error::ErrorKind::ResourceExhausted,
+            error: pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::ResourceExhausted,
                 "容器长度耗尽",
             ),
             value,
@@ -2811,28 +2616,23 @@ fn deque_insert<'w, T: 'static>(
     mark_changed(&mut v.marker, &mut v.marked, v.access);
     Ok(key)
 }
-#[cfg(feature = "rc")]
-fn invalid_deque_key() -> crate::error::EcsError {
-    crate::error::classified_error(
-        crate::error::ErrorKind::NotFound,
+fn invalid_deque_key() -> pi_ecs_types::error::EcsError {
+    pi_ecs_types::error::classified_error(
+        pi_ecs_types::error::ErrorKind::NotFound,
         "节点键不属于当前 Deque 或已失效",
     )
 }
-#[cfg(feature = "rc")]
 use crate::entity_container::{LinkKey, NodePool};
-#[cfg(feature = "rc")]
 impl<N> crate::entity_container::NodePool<N> {
     pub(crate) fn node_pool_insert_inner(_pool: &mut NodePool<N>, _node: N) -> LinkKey {
         _pool.slots.insert(_node)
     }
 }
-#[cfg(feature = "rc")]
 impl<N> crate::entity_container::NodePool<N> {
     pub(crate) fn node_pool_get_inner(_pool: &NodePool<N>, _key: LinkKey) -> Option<&N> {
         _pool.slots.get(_key)
     }
 }
-#[cfg(feature = "rc")]
 impl<N> crate::entity_container::NodePool<N> {
     pub(crate) fn node_pool_get_mut_inner(
         _pool: &mut NodePool<N>,
@@ -2841,16 +2641,14 @@ impl<N> crate::entity_container::NodePool<N> {
         _pool.slots.get_mut(_key)
     }
 }
-#[cfg(feature = "rc")]
 impl<N> crate::entity_container::NodePool<N> {
     pub(crate) fn node_pool_remove_inner(_pool: &mut NodePool<N>, _key: LinkKey) -> Option<N> {
         _pool.slots.remove(_key)
     }
 }
 
-#[cfg(feature = "rc")]
 fn release_member(
-    entity: crate::entity::Entity,
+    entity: pi_ecs_types::entity::Entity,
     entities: &crate::entity_store::EntityIdentityStore,
     pending: &crate::destruction::PendingDestruction,
     access: &crate::world::AccessState,
@@ -2868,7 +2666,6 @@ fn release_member(
     }
 }
 
-#[cfg(feature = "rc")]
 #[allow(clippy::too_many_arguments)]
 fn release_links(
     head: &mut Option<LinkKey>,
@@ -2907,9 +2704,8 @@ fn release_links(
 
 pub(crate) unsafe fn release_list_inner<'a, 'w, T: 'static>(
     _context: &crate::destruction::ReleaseContext<'w>,
-    _head: crate::ptr::OwningPtr<'a>,
+    _head: pi_ecs_storage::ptr::OwningPtr<'a>,
 ) {
-    #[cfg(feature = "rc")]
     {
         // SAFETY: 登记的真实 EntityList<T>，唯一清偿且来源分配保持有效。
         let head = unsafe {
@@ -2921,7 +2717,8 @@ pub(crate) unsafe fn release_list_inner<'a, 'w, T: 'static>(
         // SAFETY: 只投影节点、身份、停止状态与归零登记字段，无整 World 引用。
         let (nodes, entities, pending, access) = unsafe {
             (
-                &*std::ptr::addr_of!((*world).entity_nodes),
+                (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityList<T>>(),
                 &*std::ptr::addr_of!((*world).entities),
                 &*std::ptr::addr_of!((*world).pending_destruction),
                 &*std::ptr::addr_of!((*world).access),
@@ -2939,17 +2736,11 @@ pub(crate) unsafe fn release_list_inner<'a, 'w, T: 'static>(
         );
         // 头仅含非拥有链接及 PhantomData；节点责任已逐份清偿，不再普通 Drop 补刀。
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        let _ = (_context, _head);
-        todo!("编号：T35，尚未实现， 非 RC 整头释放后端延期")
-    }
 }
 pub(crate) unsafe fn release_queue_inner<'a, 'w, T: 'static>(
     _context: &crate::destruction::ReleaseContext<'w>,
-    _head: crate::ptr::OwningPtr<'a>,
+    _head: pi_ecs_storage::ptr::OwningPtr<'a>,
 ) {
-    #[cfg(feature = "rc")]
     {
         // SAFETY: 登记的真实 EntityQueue<T>，唯一清偿且来源分配保持有效。
         let head = unsafe {
@@ -2961,7 +2752,8 @@ pub(crate) unsafe fn release_queue_inner<'a, 'w, T: 'static>(
         // SAFETY: 只投影节点、身份、停止状态与归零登记字段，无整 World 引用。
         let (nodes, entities, pending, access) = unsafe {
             (
-                &*std::ptr::addr_of!((*world).entity_nodes),
+                (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityQueue<T>>(),
                 &*std::ptr::addr_of!((*world).entities),
                 &*std::ptr::addr_of!((*world).pending_destruction),
                 &*std::ptr::addr_of!((*world).access),
@@ -2979,17 +2771,11 @@ pub(crate) unsafe fn release_queue_inner<'a, 'w, T: 'static>(
         );
         // 头仅含非拥有链接及 PhantomData；节点责任已逐份清偿，不再普通 Drop 补刀。
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        let _ = (_context, _head);
-        todo!("编号：T36，尚未实现， 非 RC 整头释放后端延期")
-    }
 }
 pub(crate) unsafe fn release_deque_inner<'a, 'w, T: 'static>(
     _context: &crate::destruction::ReleaseContext<'w>,
-    _head: crate::ptr::OwningPtr<'a>,
+    _head: pi_ecs_storage::ptr::OwningPtr<'a>,
 ) {
-    #[cfg(feature = "rc")]
     {
         // SAFETY: 登记的真实 EntityDeque<T>，唯一清偿且来源分配保持有效。
         let head = unsafe {
@@ -3001,7 +2787,8 @@ pub(crate) unsafe fn release_deque_inner<'a, 'w, T: 'static>(
         // SAFETY: 只投影节点、身份、停止状态与归零登记字段，无整 World 引用。
         let (nodes, entities, pending, access) = unsafe {
             (
-                &*std::ptr::addr_of!((*world).entity_nodes),
+                (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityDeque<T>>(),
                 &*std::ptr::addr_of!((*world).entities),
                 &*std::ptr::addr_of!((*world).pending_destruction),
                 &*std::ptr::addr_of!((*world).access),
@@ -3036,16 +2823,9 @@ pub(crate) unsafe fn release_deque_inner<'a, 'w, T: 'static>(
         }
         // 头仅含非拥有链接及 PhantomData；节点责任已逐份清偿，不再普通 Drop 补刀。
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        let _ = (_context, _head);
-        todo!("编号：T37，尚未实现， 非 RC 整头释放后端延期")
-    }
 }
 
-#[cfg(feature = "rc")]
 use crate::entity_container::{ChainCursor, EntityChainIter, EntityLink, EntityNodePools};
-#[cfg(feature = "rc")]
 fn mark_changed(
     marker: &mut crate::change_detection::ChangeMarker<'_>,
     marked: &mut bool,
@@ -3055,17 +2835,16 @@ fn mark_changed(
     impl Drop for StopOnPanic<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                self.0.mode.set(crate::world::AccessMode::Stopped);
+                self.0.stop();
             }
         }
     }
     let _guard = StopOnPanic(access);
     marker.set_changed(marked);
 }
-#[cfg(feature = "rc")]
 fn broken_with_access(access: Option<&crate::world::AccessState>) -> ! {
     if let Some(access) = access {
-        access.mode.set(crate::world::AccessMode::Stopped);
+        access.stop();
     }
     #[cfg(test)]
     {
@@ -3074,14 +2853,9 @@ fn broken_with_access(access: Option<&crate::world::AccessState>) -> ! {
     }
     std::process::abort()
 }
-#[cfg(feature = "rc")]
 fn stopped(access: &crate::world::AccessState) -> bool {
-    let mode = access.mode.replace(crate::world::AccessMode::Idle);
-    let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-    access.mode.set(mode);
-    stopped
+    access.is_stopped()
 }
-#[cfg(feature = "rc")]
 fn validate(
     pool: &NodePool<EntityLink>,
     head: Option<LinkKey>,
@@ -3109,8 +2883,7 @@ fn link_iter<'a>(
     tail: Option<crate::entity_container::LinkKey>,
     len: usize,
     access: &crate::world::AccessState,
-) -> Result<crate::entity_container::EntityChainIter<'a>, crate::error::EcsError> {
-    #[cfg(feature = "rc")]
+) -> Result<crate::entity_container::EntityChainIter<'a>, pi_ecs_types::error::EcsError> {
     {
         {
             let pool = nodes
@@ -3125,11 +2898,6 @@ fn link_iter<'a>(
             remaining: len,
         })
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        let _ = (nodes, head, tail, len, access);
-        todo!("编号：T38，尚未实现， 非 RC 单链后端延期")
-    }
 }
 fn link_front(
     nodes: &crate::entity_container::EntityNodePools,
@@ -3137,22 +2905,16 @@ fn link_front(
     tail: Option<crate::entity_container::LinkKey>,
     len: usize,
     access: &crate::world::AccessState,
-) -> Result<Option<crate::entity::Entity>, crate::error::EcsError> {
+) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
     let iter = link_iter(nodes, head, tail, len, access)?;
-    #[cfg(feature = "rc")]
     {
         Ok(chain_peek(&iter, Some(access)).map(|(entity, _)| entity))
     }
-    #[cfg(not(feature = "rc"))]
-    {
-        Ok(iter.into_iter().next())
-    }
 }
-#[cfg(feature = "rc")]
 fn chain_peek(
     iter: &EntityChainIter<'_>,
     access: Option<&crate::world::AccessState>,
-) -> Option<(crate::entity::Entity, Option<ChainCursor>)> {
+) -> Option<(pi_ecs_types::entity::Entity, Option<ChainCursor>)> {
     if iter.remaining == 0 {
         if iter.next.is_some() {
             broken_with_access(access);
@@ -3190,17 +2952,15 @@ fn chain_peek(
     }
     Some((node.value, node.next.map(ChainCursor::Link)))
 }
-#[cfg(feature = "rc")]
 fn acquire_member<'w>(
-    entity: crate::entity::Entity,
-    world_identity: u64,
+    entity: pi_ecs_types::entity::Entity,
     entities: &'w crate::entity_store::EntityIdentityStore,
     pending: &'w crate::destruction::PendingDestruction,
     access: &'w crate::world::AccessState,
-) -> Result<crate::owned_entity::OwnedEntity<'w>, crate::error::EcsError> {
+) -> Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
     if stopped(access) {
-        return Err(crate::error::classified_error(
-            crate::error::ErrorKind::InvalidState,
+        return Err(pi_ecs_types::error::classified_error(
+            pi_ecs_types::error::ErrorKind::InvalidState,
             "World 已停止",
         ));
     }
@@ -3209,20 +2969,18 @@ fn acquire_member<'w>(
         Err(_) => broken_with_access(Some(access)),
     };
     if let Err(error) = result {
-        if *error.current_context() == crate::error::ErrorKind::ResourceExhausted {
+        if *error.current_context() == pi_ecs_types::error::ErrorKind::ResourceExhausted {
             return Err(error);
         }
         broken_with_access(Some(access));
     }
     Ok(crate::owned_entity::OwnedEntity {
-        world_identity,
         entity,
         entities,
         pending_destruction: pending,
         access,
     })
 }
-#[cfg(feature = "rc")]
 #[allow(clippy::too_many_arguments)]
 fn push_link<'w>(
     old_head: Option<LinkKey>,
@@ -3230,15 +2988,14 @@ fn push_link<'w>(
     tail: &mut Option<LinkKey>,
     len: &mut usize,
     nodes: &EntityNodePools,
-    world_identity: u64,
     access: &crate::world::AccessState,
     value: crate::owned_entity::OwnedEntity<'w>,
     back: bool,
 ) -> Result<(), crate::entity_container::EntityInsertError<'w>> {
-    if value.world_identity != world_identity || stopped(access) {
+    if !std::ptr::eq(value.access, access) || stopped(access) {
         return Err(crate::entity_container::EntityInsertError {
-            error: crate::error::classified_error(
-                crate::error::ErrorKind::InvalidState,
+            error: pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "跨 World 输入或 World 已停止",
             ),
             value,
@@ -3277,14 +3034,12 @@ fn push_link<'w>(
     }
     Ok(())
 }
-#[cfg(feature = "rc")]
 #[allow(clippy::too_many_arguments)]
 fn pop_link<'w>(
     head: &mut Option<LinkKey>,
     tail: &mut Option<LinkKey>,
     len: &mut usize,
     nodes: &EntityNodePools,
-    world_identity: u64,
     entities: &'w crate::entity_store::EntityIdentityStore,
     pending: &'w crate::destruction::PendingDestruction,
     access: &'w crate::world::AccessState,
@@ -3304,7 +3059,6 @@ fn pop_link<'w>(
         *tail = None;
     }
     let value = crate::owned_entity::OwnedEntity {
-        world_identity,
         entity: node.value,
         entities,
         pending_destruction: pending,

@@ -1,6 +1,6 @@
 //! 插件只组装，数据归 World，执行状态归调度。
 use crate::app::App;
-use pi_ecs_core::error::EcsError;
+use pi_ecs_types::error::EcsError;
 /// 插件是可带字段的安装配置，不持独立身份分配器，不提供每帧 update。
 /// 同具体类型仅安装一次，顺序显式；业务状态归组件/资源/Local，无热卸载或解冻。
 pub trait Plugin: 'static {

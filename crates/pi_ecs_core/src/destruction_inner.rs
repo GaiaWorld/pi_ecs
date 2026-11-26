@@ -1,5 +1,5 @@
 //! 阶段末销毁配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod destruction_lifecycle_batch {
     use super::*;
     use std::mem::ManuallyDrop;
@@ -15,10 +15,9 @@ mod destruction_lifecycle_batch {
             macro_rules! clear { ($($field:ident),*) => { $(unsafe { std::ptr::drop_in_place(&mut world.$field) };)* }; }
             clear!(
                 tracking,
-                identity,
+                binding,
                 entities,
                 commands,
-                epoch,
                 simulation_tick,
                 resources,
                 query_defaults,
@@ -37,9 +36,8 @@ mod destruction_lifecycle_batch {
         }
     }
     fn stopped(world: &World) -> bool {
-        let mode = world.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = world.access.mode.get();
         let result = matches!(mode, crate::world::AccessMode::Stopped);
-        world.access.mode.set(mode);
         result
     }
     struct Payload(u32, std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
@@ -51,7 +49,7 @@ mod destruction_lifecycle_batch {
             self.1.lock().unwrap().push(self.0);
         }
     }
-    fn install(world: &mut World, archetype: crate::entity::ArchetypeId) -> Entity {
+    fn install(world: &mut World, archetype: pi_ecs_types::entity::ArchetypeId) -> Entity {
         let row = world
             .storage
             .as_mut()
@@ -64,8 +62,8 @@ mod destruction_lifecycle_batch {
             .entities
             .borrow_mut()
             .allocate(
-                crate::entity::AllocationDomain(0),
-                crate::entity::EntityLocation::from_parts(
+                pi_ecs_types::entity::AllocationDomain(0),
+                pi_ecs_types::entity::EntityLocation::from_parts(
                     0,
                     0,
                     row.index(),
@@ -85,7 +83,7 @@ mod destruction_lifecycle_batch {
             .borrow_mut()
             .relocate(
                 entity,
-                crate::entity::EntityLocation::from_parts(
+                pi_ecs_types::entity::EntityLocation::from_parts(
                     0,
                     member,
                     row.index(),
@@ -143,7 +141,7 @@ mod destruction_lifecycle_batch {
             w.0.notifications
                 .subscribe(id, crate::notification::NoticeKind::Removed)
                 .unwrap();
-        assert!(unsafe { w.0.despawn(entity) }.unwrap());
+        assert!(unsafe { w.0.delete(entity) }.unwrap());
         w.0.flush_destruction().unwrap();
         assert!(w.0.locate(entity).is_none());
         assert!(log.lock().unwrap().is_empty());
@@ -161,7 +159,7 @@ mod destruction_lifecycle_batch {
         assert_eq!(w.0.change_tick, tick);
         w.0.notifications.unsubscribe(reader).unwrap();
     }
-    // Seam: World::despawn + flush_destruction；只通过测试夹具注入不可自然到达的序号耗尽。
+    // Seam: World::delete + flush_destruction；只通过测试夹具注入不可自然到达的序号耗尽。
     #[test]
     fn destruction_lifecycle_batch_removed_exhaustion_releases_plain_once() {
         for policy in [
@@ -191,7 +189,9 @@ mod destruction_lifecycle_batch {
                 let row = w.0.locate(entity).unwrap().table_row();
                 let mut value = ManuallyDrop::new(Payload(71, log.clone()));
                 let mut storage = w.0.storage.as_mut().unwrap().table_mut(ty.table).unwrap();
-                let mut column = storage.column_mut(crate::table::ColumnId(0)).unwrap();
+                let mut column = storage
+                    .column_mut(pi_ecs_storage::table::ColumnId(0))
+                    .unwrap();
                 unsafe {
                     column.insert_raw(
                         row as usize,
@@ -215,10 +215,15 @@ mod destruction_lifecycle_batch {
                     .as_mut()
                     .unwrap()
                     .get_mut();
-                stream.notices.range.first = crate::notification::NoticeSequence(u64::MAX);
-                stream.notices.range.end = crate::notification::NoticeSequence(u64::MAX);
+                assert!(stream.is_empty());
+                *stream = unsafe {
+                    pi_ecs_storage::removed_notice_buffer::RemovedNoticeBuffer::new(
+                        layout,
+                        crate::notification::NoticeSequence(u64::MAX),
+                    )
+                };
             }
-            assert!(unsafe { w.0.despawn(entity) }.unwrap());
+            assert!(unsafe { w.0.delete(entity) }.unwrap());
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w
                 .0
                 .flush_destruction()))
@@ -236,7 +241,7 @@ mod destruction_lifecycle_batch {
                     .storage
                     .as_ref()
                     .unwrap()
-                    .row_entity(ty.table, crate::table::TableRow::new(source_row))
+                    .row_entity(ty.table, pi_ecs_storage::table::TableRow::new(source_row))
                     .is_none());
             } else {
                 let sparse = w.0.storage.as_ref().unwrap().sparse_address(id).unwrap();
@@ -265,7 +270,7 @@ mod destruction_lifecycle_batch {
         {
             let mut w = TestWorld::new();
             let id = if list {
-                w.0.registry
+                w.0
                     .register_component::<EntityList<String>>(StoragePolicy::SparseOnly)
                     .unwrap()
             } else {
@@ -284,14 +289,13 @@ mod destruction_lifecycle_batch {
             let entity = install(&mut w.0, ty);
             let target = install(
                 &mut w.0,
-                crate::entity::ArchetypeId {
-                    table: crate::entity::TableId(0),
-                    variant: crate::entity::VariantId(0),
+                pi_ecs_types::entity::ArchetypeId {
+                    table: pi_ecs_types::entity::TableId(0),
+                    variant: pi_ecs_types::entity::VariantId(0),
                 },
             );
             if list {
                 let owner = crate::owned_entity::OwnedEntity {
-                    world_identity: w.0.identity,
                     entity: target,
                     entities: &w.0.entities,
                     pending_destruction: &w.0.pending_destruction,
@@ -304,7 +308,7 @@ mod destruction_lifecycle_batch {
                     marker: std::marker::PhantomData,
                 });
                 let tick =
-                    crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
+                    crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
                 let mut ticks = crate::resource::ResourceTicks {
                     added: tick,
                     changed: tick,
@@ -324,7 +328,7 @@ mod destruction_lifecycle_batch {
                 .unwrap();
                 // 头不带 Drop；从 ManuallyDrop 读取恰好一次，交给真实 sparse 安装。
                 sparse_value(&mut w.0, id, entity, unsafe { std::ptr::read(&*source) });
-                assert_eq!(w.0.entity_nodes.links.borrow().slots.len(), 1);
+                assert_eq!(w.0.entity_nodes.get::<EntityList<String>>().links.borrow().slots.len(), 1);
             } else {
                 sparse_value(
                     &mut w.0,
@@ -346,18 +350,23 @@ mod destruction_lifecycle_batch {
                     .as_mut()
                     .unwrap()
                     .get_mut();
-                stream.notices.range.first = crate::notification::NoticeSequence(u64::MAX);
-                stream.notices.range.end = crate::notification::NoticeSequence(u64::MAX);
+                assert!(stream.is_empty());
+                *stream = unsafe {
+                    pi_ecs_storage::removed_notice_buffer::RemovedNoticeBuffer::new(
+                        layout,
+                        crate::notification::NoticeSequence(u64::MAX),
+                    )
+                };
             }
             assert_eq!(w.0.entities.borrow().counts(target), Some((1, 0)));
-            assert!(unsafe { w.0.despawn(entity) }.unwrap());
+            assert!(unsafe { w.0.delete(entity) }.unwrap());
             assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w
                 .0
                 .flush_destruction()))
             .is_err());
             assert!(stopped(&w.0));
             assert_eq!(w.0.entities.borrow().counts(target), Some((0, 0)));
-            assert_eq!(w.0.entity_nodes.links.borrow().slots.len(), 0);
+            assert!(w.0.entity_nodes.all_empty());
             assert_eq!(w.0.pending_destruction.pending.len(), 2);
             assert_eq!(w.0.pending_destruction.pending.get(1), Some(&target));
             // 归零仅登记，展开失败不能提前物理回收 target 或源身份。
@@ -368,8 +377,7 @@ mod destruction_lifecycle_batch {
                 .as_ref()
                 .unwrap()
                 .borrow();
-            assert!(stream.values.is_empty());
-            assert!(stream.notices.headers.is_empty());
+            assert!(stream.is_empty());
             drop(stream);
             assert!(w.0.flush_destruction().is_err());
             assert_eq!(w.0.entities.borrow().counts(target), Some((0, 0)));
@@ -380,7 +388,7 @@ mod destruction_lifecycle_batch {
     fn archetype(
         world: &mut World,
         components: &[crate::component::ComponentId],
-    ) -> crate::entity::ArchetypeId {
+    ) -> pi_ecs_types::entity::ArchetypeId {
         let plan = world.registry.plan_archetype(components).unwrap();
         let id = world.registry.commit_archetype(plan);
         world
@@ -458,7 +466,7 @@ mod destruction_lifecycle_batch {
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         sparse_value(&mut w.0, payload, a, Payload(11, log.clone()));
         sparse_value(&mut w.0, payload, b, Payload(22, log.clone()));
-        assert!(unsafe { w.0.despawn(a) }.unwrap());
+        assert!(unsafe { w.0.delete(a) }.unwrap());
         w.0.flush_destruction().unwrap();
         assert_eq!(*log.lock().unwrap(), vec![11, 22]);
         assert_eq!(w.0.change_tick, 2);
@@ -466,8 +474,8 @@ mod destruction_lifecycle_batch {
         assert_eq!(w.0.entities.borrow().counts(b), None);
         let reused = install(&mut w.0, b_type);
         assert_eq!(
-            crate::entity::slot_index(&reused),
-            crate::entity::slot_index(&b)
+            pi_ecs_types::entity::slot_index(&reused),
+            pi_ecs_types::entity::slot_index(&b)
         );
         assert_ne!(reused, b);
         // 新实体没有安装 payload，字段清理不执行业务析构；显式撤销身份和物理行。
@@ -484,19 +492,19 @@ mod destruction_lifecycle_batch {
             .unwrap()
             .table_mut(b_type.table)
             .unwrap()
-            .retire_row(crate::table::TableRow::new(loc.table_row()));
+            .retire_row(pi_ecs_storage::table::TableRow::new(loc.table_row()));
     }
     #[test]
     fn destruction_lifecycle_batch_tick_exhaustion_keeps_pending_and_reclamation() {
         let mut w = TestWorld::new();
         w.0.finish_registration().unwrap();
-        let empty = crate::entity::ArchetypeId {
-            table: crate::entity::TableId(0),
-            variant: crate::entity::VariantId(0),
+        let empty = pi_ecs_types::entity::ArchetypeId {
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let entity = install(&mut w.0, empty);
-        assert!(unsafe { w.0.despawn(entity) }.unwrap());
-        w.0.change_tick = u64::MAX;
+        assert!(unsafe { w.0.delete(entity) }.unwrap());
+        w.0.change_tick = u32::MAX;
         assert!(w.0.flush_destruction().is_err());
         assert!(stopped(&w.0));
         assert_eq!(w.0.pending_destruction.pending.get(0), Some(&entity));
@@ -507,16 +515,15 @@ mod destruction_lifecycle_batch {
     fn running_destruction_barrier_keeps_clock_exhaustion_diagnostic() {
         let mut w = TestWorld::new();
         w.0.finish_registration().unwrap();
-        let empty = crate::entity::ArchetypeId {
-            table: crate::entity::TableId(0),
-            variant: crate::entity::VariantId(0),
+        let empty = pi_ecs_types::entity::ArchetypeId {
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let entity = install(&mut w.0, empty);
-        assert!(unsafe { w.0.despawn(entity) }.unwrap());
-        w.0.change_tick = u64::MAX;
-        let error = w
-            .0
-            .schedule_scope(|world| {
+        assert!(unsafe { w.0.delete(entity) }.unwrap());
+        w.0.change_tick = u32::MAX;
+        let error =
+            w.0.schedule_scope(|world| {
                 // SAFETY: the root holds unique Running access with no live system borrows.
                 unsafe { world.flush_destruction_in_run() }
             })
@@ -547,9 +554,9 @@ mod destruction_lifecycle_batch {
         let a = install(&mut w.0, ty);
         let b = install(
             &mut w.0,
-            crate::entity::ArchetypeId {
-                table: crate::entity::TableId(0),
-                variant: crate::entity::VariantId(0),
+            pi_ecs_types::entity::ArchetypeId {
+                table: pi_ecs_types::entity::TableId(0),
+                variant: pi_ecs_types::entity::VariantId(0),
             },
         );
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -559,7 +566,7 @@ mod destruction_lifecycle_batch {
         w.0.entities.borrow_mut().begin_destroy(b).unwrap();
         w.0.entities.borrow_mut().finish_destroy(b).unwrap();
         w.0.pending_destruction.reclamation.push(b);
-        assert!(unsafe { w.0.despawn(a) }.unwrap());
+        assert!(unsafe { w.0.delete(a) }.unwrap());
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.0.flush_destruction()))
                 .is_err()
@@ -580,12 +587,12 @@ mod destruction_lifecycle_batch {
             AccessMode::Maintaining,
             AccessMode::Running,
         ] {
-            w.0.access.mode.set(mode);
+            w.0.access.mode.set_for_test(mode);
             assert!(w.0.flush_destruction().is_err());
         }
-        w.0.access.mode.set(AccessMode::Running);
+        w.0.access.mode.set_for_test(AccessMode::Running);
         unsafe { w.0.flush_destruction_in_run() }.unwrap();
-        let mode = w.0.access.mode.replace(AccessMode::Stopped);
+        let mode = w.0.access.mode.get();
         assert!(matches!(mode, AccessMode::Running));
         w.0.access.mode.set(AccessMode::Idle);
         assert!(unsafe { w.0.flush_destruction_in_run() }.is_err());
@@ -624,7 +631,7 @@ mod destruction_lifecycle_batch {
                 .unwrap();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
+        let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
         let mut first = ManuallyDrop::new(Panics(count.clone()));
         let mut second = ManuallyDrop::new(Payload(93, log.clone()));
         assert!(w
@@ -672,7 +679,7 @@ mod destruction_lifecycle_batch {
                 .unwrap()
                 .table_mut(ty.table)
                 .unwrap()
-                .column_mut(crate::table::ColumnId(0))
+                .column_mut(pi_ecs_storage::table::ColumnId(0))
                 .unwrap()
                 .insert_raw(
                     row as usize,
@@ -680,7 +687,7 @@ mod destruction_lifecycle_batch {
                     std::alloc::Layout::new::<Payload>(),
                 );
         }
-        assert!(unsafe { w.0.despawn(entity) }.unwrap());
+        assert!(unsafe { w.0.delete(entity) }.unwrap());
         w.0.flush_destruction().unwrap();
         assert_eq!(*log.lock().unwrap(), vec![48]);
         assert!(w
@@ -688,7 +695,7 @@ mod destruction_lifecycle_batch {
             .storage
             .as_ref()
             .unwrap()
-            .row_entity(ty.table, crate::table::TableRow::new(row))
+            .row_entity(ty.table, pi_ecs_storage::table::TableRow::new(row))
             .is_none());
         assert_eq!(w.0.entities.borrow().counts(entity), None);
     }
@@ -704,7 +711,7 @@ mod destruction_lifecycle_batch {
             }
         }
     }
-    // Seam: 真实 World::despawn/flush_destruction；首列或中列 panic 后关闭枚举不得再见半行。
+    // Seam: 真实 World::delete/flush_destruction；首列或中列 panic 后关闭枚举不得再见半行。
     #[test]
     fn destruction_lifecycle_batch_half_row_panic_settles_all_remaining_owners() {
         for (panic_column, retain_prefix) in [(0, false), (1, false), (1, true)] {
@@ -757,9 +764,9 @@ mod destruction_lifecycle_batch {
             let entity = install(&mut w.0, ty);
             let target = install(
                 &mut w.0,
-                crate::entity::ArchetypeId {
-                    table: crate::entity::TableId(0),
-                    variant: crate::entity::VariantId(0),
+                pi_ecs_types::entity::ArchetypeId {
+                    table: pi_ecs_types::entity::TableId(0),
+                    variant: pi_ecs_types::entity::VariantId(0),
                 },
             );
             let row = w.0.locate(entity).unwrap().table_row();
@@ -774,7 +781,7 @@ mod destruction_lifecycle_batch {
                             .unwrap()
                             .table_mut(ty.table)
                             .unwrap()
-                            .column_mut(crate::table::ColumnId($n))
+                            .column_mut(pi_ecs_storage::table::ColumnId($n))
                             .unwrap()
                             .insert_raw(
                                 row as usize,
@@ -797,7 +804,7 @@ mod destruction_lifecycle_batch {
                     marker: std::marker::PhantomData,
                 },
             );
-            assert!(unsafe { w.0.despawn(entity) }.unwrap());
+            assert!(unsafe { w.0.delete(entity) }.unwrap());
             let panic =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.0.flush_destruction()))
                     .unwrap_err();
@@ -807,7 +814,7 @@ mod destruction_lifecycle_batch {
                 w.0.storage
                     .as_ref()
                     .unwrap()
-                    .row_entity(ty.table, crate::table::TableRow::new(row))
+                    .row_entity(ty.table, pi_ecs_storage::table::TableRow::new(row))
                     .is_none(),
                 "half-consumed row must be retired before unwind escapes"
             );
@@ -885,9 +892,8 @@ mod destruction_lifecycle_batch {
         let before = w.0.change_tick;
         w.0.flush_destruction().unwrap();
         assert_eq!(w.0.change_tick, before);
-        let mode = w.0.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = w.0.access.mode.get();
         assert!(matches!(mode, crate::world::AccessMode::Idle));
-        w.0.access.mode.set(mode);
         w.0.access.mode.set(crate::world::AccessMode::Stopped);
         assert!(w.0.flush_destruction().is_err());
         assert_eq!(w.0.change_tick, before);
@@ -897,11 +903,10 @@ mod destruction_lifecycle_batch {
 
 use crate::{
     destruction::{PendingDestruction, ReleaseContext},
-    entity::Entity,
-    error::EcsError,
-    ptr::OwningPtr,
-    world::{World, WorldRef},
+    world::World,
 };
+use pi_ecs_storage::ptr::OwningPtr;
+use pi_ecs_types::{entity::Entity, error::EcsError};
 
 impl PendingDestruction {
     pub(crate) fn enqueue_inner(pending: &PendingDestruction, entity: Entity) {
@@ -909,9 +914,8 @@ impl PendingDestruction {
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
-    pub(crate) fn flush_inner(world: WorldRef<'_>) -> Result<(), EcsError> {
+    pub(crate) fn flush_inner(world: &mut World) -> Result<(), EcsError> {
         Self::destruction_maintenance(world, false, |cell| unsafe { flush_batches(cell) })
     }
 
@@ -922,20 +926,19 @@ impl World {
         work: impl FnOnce(crate::unsafe_world_cell::UnsafeWorldCell<'_>) -> Result<(), EcsError>,
     ) -> Result<(), EcsError> {
         use crate::world::AccessMode;
-        let mode = world.access.mode.replace(AccessMode::Stopped);
+        let mode = world.access.mode.get();
         let accepted = matches!(
             (&mode, running),
             (AccessMode::Idle, false) | (AccessMode::Running, true)
         );
-        world.access.mode.set(mode);
         if !accepted
             || world.shutdown != crate::shutdown::ShutdownState::Open
             || world.storage.is_none()
         {
             return Err(failure("销毁维护需要已冻结的开放 World 及匹配授权"));
         }
-        if !running {
-            world.access.mode.set(AccessMode::Maintaining);
+        if !running && !world.access.mode.transition(AccessMode::Idle, AccessMode::Maintaining) {
+            return Err(failure("销毁维护无法认领独占授权"));
         }
         let cell = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world);
         let mut guard = MaintenanceGuard {
@@ -948,46 +951,35 @@ impl World {
         Ok(())
     }
 }
-#[cfg(feature = "rc")]
 impl World {
     pub(crate) fn flush_in_run_inner(world: &mut World) -> Result<(), EcsError> {
         Self::destruction_maintenance(world, true, |cell| unsafe { flush_batches(cell) })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl World {
-    pub(crate) fn flush_inner(_world: WorldRef<'_>) -> Result<(), EcsError> {
-        todo!("编号：T10，尚未实现， 非 rc 销毁收束尚未实现")
-    }
-}
 
-#[cfg(feature = "rc")]
 fn failure(message: &str) -> EcsError {
     pi_ecs_types::error::classified_error(pi_ecs_types::error::ErrorKind::InvalidState, message)
 }
-#[cfg(feature = "rc")]
 struct MaintenanceGuard {
     access: *const crate::world::AccessState,
     completed: bool,
     running: bool,
 }
-#[cfg(feature = "rc")]
 impl Drop for MaintenanceGuard {
     fn drop(&mut self) {
         // SAFETY: 独占入口保证字段保活，守卫不借业务字段，不分配也不调用用户代码。
         let access = unsafe { &*self.access };
-        let old = access.mode.replace(crate::world::AccessMode::Stopped);
-        if self.completed && !matches!(old, crate::world::AccessMode::Stopped) {
-            access.mode.set(if self.running {
-                crate::world::AccessMode::Running
-            } else {
-                crate::world::AccessMode::Idle
-            });
+        if !self.completed {
+            access.stop();
+        } else if !self.running {
+            use crate::world::AccessMode;
+            if !access.mode.transition(AccessMode::Maintaining, AccessMode::Idle) {
+                access.stop();
+            }
         }
     }
 }
 
-#[cfg(feature = "rc")]
 unsafe fn flush_batches(
     cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
 ) -> Result<(), EcsError> {
@@ -1001,7 +993,7 @@ unsafe fn flush_batches(
     *clock = clock
         .checked_add(1)
         .ok_or_else(|| failure("销毁变化时间耗尽"))?;
-    let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(*clock).unwrap());
+    let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(*clock).unwrap());
     let mut consumed = 0;
     loop {
         let queue = unsafe { &(*root).pending_destruction.pending };
@@ -1012,7 +1004,7 @@ unsafe fn flush_batches(
         // 授权已排除外部追加者；保留原登记直到全部级联成功。
         // 回调只在 end 之后追加，下轮才处理；失败保留尚未处理的身份责任且禁止重试。
         let mut batch: Vec<_> = queue.slice(consumed..end).copied().collect();
-        batch.sort_by_key(|entity| (crate::entity::domain_bits(entity), *entity));
+        batch.sort_by_key(|entity| (pi_ecs_types::entity::domain_bits(entity), *entity));
         consumed = end;
         for entity in batch {
             let location = unsafe { &(*root).entities }
@@ -1088,16 +1080,14 @@ unsafe fn flush_batches(
 }
 
 // 首次移出前建立栈上责任游标；不改变持久行/列布局。
-#[cfg(feature = "rc")]
 struct DestructionRow<'a, 'w> {
     cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
     entity: Entity,
-    location: crate::entity::EntityLocation,
+    location: pi_ecs_types::entity::EntityLocation,
     entries: &'a [crate::archetype::ArchetypeComponent],
     next: usize,
     retired: bool,
 }
-#[cfg(feature = "rc")]
 impl DestructionRow<'_, '_> {
     fn retire(&mut self) {
         let root = self.cell.pointer.as_ptr();
@@ -1111,11 +1101,12 @@ impl DestructionRow<'_, '_> {
         storage
             .table_mut(self.location.archetype().table)
             .expect("销毁 Table 缺失")
-            .retire_row(crate::table::TableRow::new(self.location.table_row()));
+            .retire_row(pi_ecs_storage::table::TableRow::new(
+                self.location.table_row(),
+            ));
         self.retired = true;
     }
 }
-#[cfg(feature = "rc")]
 impl Drop for DestructionRow<'_, '_> {
     fn drop(&mut self) {
         if self.retired {
@@ -1171,13 +1162,11 @@ impl Drop for DestructionRow<'_, '_> {
 }
 
 // 仅拥有移出值的释放责任，不拥有源分配。storage 在整个维护展开期间保活。
-#[cfg(feature = "rc")]
 struct RemovedTransfer<'a, 'w> {
     context: ReleaseContext<'w>,
     info: &'a crate::component::ComponentInfo,
     pointer: Option<std::ptr::NonNull<u8>>,
 }
-#[cfg(feature = "rc")]
 impl Drop for RemovedTransfer<'_, '_> {
     fn drop(&mut self) {
         if let Some(pointer) = self.pointer.take() {
@@ -1195,7 +1184,6 @@ impl Drop for RemovedTransfer<'_, '_> {
     }
 }
 
-#[cfg(feature = "rc")]
 unsafe fn reclaim_identities(root: *mut World) -> Result<(), EcsError> {
     let candidates = unsafe { &mut (*root).pending_destruction.reclamation };
     let mut seen = std::collections::HashSet::new();

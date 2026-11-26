@@ -1,6 +1,5 @@
 //! 组件策略配对芯。
-// 本批只验收 RC：非 RC 的 CommandHub::new 尚为延期桩，无法构造合法 World。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod component_release_batch {
     use crate::{unsafe_world_cell::UnsafeWorldCell, world::World};
     use std::mem::ManuallyDrop;
@@ -24,10 +23,9 @@ mod component_release_batch {
             }
             clear!(
                 tracking,
-                identity,
+                binding,
                 entities,
                 commands,
-                epoch,
                 simulation_tick,
                 resources,
                 query_defaults,
@@ -42,40 +40,85 @@ mod component_release_batch {
                 storage,
                 access
             );
-            #[cfg(feature = "rc")]
             clear!(shutdown);
         }
+    }
+
+    #[test]
+    fn registered_node_pools_are_isolated_by_container_kind_and_tag() {
+        use crate::{
+            component::StoragePolicy,
+            entity_container::{EntityDeque, EntityList, EntityQueue},
+        };
+        let mut w = EmptyWorld::new();
+        w.0.register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        w.0.register_component::<EntityList<u32>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        w.0.register_component::<EntityQueue<()>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        w.0.register_component::<EntityDeque<()>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        let a = w.0.entity_nodes.get::<EntityList<()>>();
+        let held = a.links.try_borrow_mut().unwrap();
+        assert!(w
+            .0
+            .entity_nodes
+            .get::<EntityList<()>>()
+            .links
+            .try_borrow()
+            .is_err());
+        assert!(w
+            .0
+            .entity_nodes
+            .get::<EntityList<u32>>()
+            .links
+            .try_borrow_mut()
+            .is_ok());
+        assert!(w
+            .0
+            .entity_nodes
+            .get::<EntityQueue<()>>()
+            .links
+            .try_borrow_mut()
+            .is_ok());
+        assert!(w
+            .0
+            .entity_nodes
+            .get::<EntityDeque<()>>()
+            .deque
+            .try_borrow_mut()
+            .is_ok());
+        drop(held);
     }
 
     #[test]
     fn container_release_batch_list_registered_modes_and_views() {
         use crate::{
             component::*, component_policy::ReleaseMode, destruction::*, entity_container::*,
-            ptr::OwningPtr,
         };
+        use pi_ecs_storage::ptr::OwningPtr;
         use std::{marker::PhantomData, ptr::NonNull};
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
             let mut w = EmptyWorld::new();
             let id =
-                w.0.registry
-                    .register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+                w.0.register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
                     .unwrap();
             let entity =
                 w.0.entities
                     .borrow_mut()
                     .allocate(
-                        crate::entity::AllocationDomain(0),
-                        crate::entity::EntityLocation::from_parts(
+                        pi_ecs_types::entity::AllocationDomain(0),
+                        pi_ecs_types::entity::EntityLocation::from_parts(
                             0,
                             0,
                             0,
-                            crate::entity::TableId(0),
-                            crate::entity::VariantId(0),
+                            pi_ecs_types::entity::TableId(0),
+                            pi_ecs_types::entity::VariantId(0),
                         ),
                     )
                     .unwrap();
             let owned = crate::owned_entity::OwnedEntity {
-                world_identity: w.0.identity,
                 entity,
                 entities: &w.0.entities,
                 pending_destruction: &w.0.pending_destruction,
@@ -89,7 +132,7 @@ mod component_release_batch {
                 marker: PhantomData,
             }));
             let tick =
-                crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
+                crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
             let mut ticks = crate::resource::ResourceTicks {
                 added: tick,
                 changed: tick,
@@ -138,7 +181,15 @@ mod component_release_batch {
                 usize::from(mode == ReleaseMode::Normal)
             );
             assert!(w.0.pending_destruction.reclamation.is_empty());
-            assert_eq!(w.0.entity_nodes.links.borrow().slots.len(), 0);
+            assert_eq!(
+                w.0.entity_nodes
+                    .get::<EntityList<()>>()
+                    .links
+                    .borrow()
+                    .slots
+                    .len(),
+                0
+            );
             assert_eq!(head.len, 0);
             assert!(head.head.is_none() && head.tail.is_none());
             drop(head);
@@ -147,10 +198,8 @@ mod component_release_batch {
 
     #[test]
     fn owned_array_batch_registered_weak_modes_and_dead_reclamation() {
-        use crate::{
-            component::*, component_policy::ReleaseMode, destruction::*, owned_entity::*,
-            ptr::OwningPtr,
-        };
+        use crate::{component::*, component_policy::ReleaseMode, destruction::*, owned_entity::*};
+        use pi_ecs_storage::ptr::OwningPtr;
         use std::{marker::PhantomData, ptr::NonNull};
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
             let mut world = EmptyWorld::new();
@@ -164,30 +213,29 @@ mod component_release_batch {
                 .entities
                 .borrow_mut()
                 .allocate(
-                    crate::entity::AllocationDomain(0),
-                    crate::entity::EntityLocation::from_parts(
+                    pi_ecs_types::entity::AllocationDomain(0),
+                    pi_ecs_types::entity::EntityLocation::from_parts(
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
             let owner = OwnedEntity {
-                world_identity: world.0.identity,
                 entity,
                 entities: &world.0.entities,
                 pending_destruction: &world.0.pending_destruction,
                 access: &world.0.access,
             };
             let mut head = Box::new(ManuallyDrop::new(WeakEntities::<3, ContainerPurpose> {
-                entities: [crate::entity::Entity::default(); 3],
+                entities: [pi_ecs_types::entity::Entity::default(); 3],
                 marker: PhantomData,
             }));
             let cell = UnsafeWorldCell::from_ref(&world.0);
             let tick =
-                crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(3).unwrap());
+                crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(3).unwrap());
             let mut ticks = crate::resource::ResourceTicks {
                 added: tick,
                 changed: tick,
@@ -258,10 +306,8 @@ mod component_release_batch {
 
     #[test]
     fn owned_array_batch_registered_strong_modes_and_removed() {
-        use crate::{
-            component::*, component_policy::ReleaseMode, destruction::*, owned_entity::*,
-            ptr::OwningPtr,
-        };
+        use crate::{component::*, component_policy::ReleaseMode, destruction::*, owned_entity::*};
+        use pi_ecs_storage::ptr::OwningPtr;
         use std::{marker::PhantomData, ptr::NonNull};
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
             let mut world = EmptyWorld::new();
@@ -277,13 +323,13 @@ mod component_release_batch {
                 .entities
                 .borrow_mut()
                 .allocate(
-                    crate::entity::AllocationDomain(0),
-                    crate::entity::EntityLocation::from_parts(
+                    pi_ecs_types::entity::AllocationDomain(0),
+                    pi_ecs_types::entity::EntityLocation::from_parts(
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
@@ -299,7 +345,7 @@ mod component_release_batch {
             }));
             let cell = UnsafeWorldCell::from_ref(&world.0);
             let tick =
-                crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(3).unwrap());
+                crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(3).unwrap());
             let mut ticks = crate::resource::ResourceTicks {
                 added: tick,
                 changed: tick,
@@ -353,13 +399,13 @@ mod component_release_batch {
                 .entities
                 .borrow_mut()
                 .allocate(
-                    crate::entity::AllocationDomain(0),
-                    crate::entity::EntityLocation::from_parts(
+                    pi_ecs_types::entity::AllocationDomain(0),
+                    pi_ecs_types::entity::EntityLocation::from_parts(
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
@@ -391,33 +437,32 @@ mod component_release_batch {
             fn $test() {
                 use crate::{
                     component::*, component_policy::ReleaseMode, destruction::*,
-                    entity_container::*, ptr::OwningPtr,
+                    entity_container::*,
                 };
+                use pi_ecs_storage::ptr::OwningPtr;
                 use std::ptr::NonNull;
                 for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
                     let mut w = EmptyWorld::new();
                     let id =
-                        w.0.registry
-                            .register_component::<$container<ContainerPurpose>>(
-                                StoragePolicy::SparseOnly,
-                            )
-                            .unwrap();
+                        w.0.register_component::<$container<ContainerPurpose>>(
+                            StoragePolicy::SparseOnly,
+                        )
+                        .unwrap();
                     let entity =
                         w.0.entities
                             .borrow_mut()
                             .allocate(
-                                crate::entity::AllocationDomain(0),
-                                crate::entity::EntityLocation::from_parts(
+                                pi_ecs_types::entity::AllocationDomain(0),
+                                pi_ecs_types::entity::EntityLocation::from_parts(
                                     0,
                                     0,
                                     0,
-                                    crate::entity::TableId(0),
-                                    crate::entity::VariantId(0),
+                                    pi_ecs_types::entity::TableId(0),
+                                    pi_ecs_types::entity::VariantId(0),
                                 ),
                             )
                             .unwrap();
                     let owned = crate::owned_entity::OwnedEntity {
-                        world_identity: w.0.identity,
                         entity,
                         entities: &w.0.entities,
                         pending_destruction: &w.0.pending_destruction,
@@ -429,10 +474,10 @@ mod component_release_batch {
                     let mut other = Box::new(ManuallyDrop::new($empty));
                     let mut empty = Box::new(ManuallyDrop::new($empty));
                     let original = crate::change_detection::ChangeTick::new(
-                        std::num::NonZeroU64::new(2).unwrap(),
+                        std::num::NonZeroU32::new(2).unwrap(),
                     );
                     let changed = crate::change_detection::ChangeTick::new(
-                        std::num::NonZeroU64::new(7).unwrap(),
+                        std::num::NonZeroU32::new(7).unwrap(),
                     );
                     let mut ticks = crate::resource::ResourceTicks {
                         added: original,
@@ -517,7 +562,16 @@ mod component_release_batch {
                         usize::from(mode == ReleaseMode::Normal)
                     );
                     assert!(w.0.pending_destruction.reclamation.is_empty());
-                    assert_eq!(($pool_len)(&*w.0.entity_nodes.$pool.borrow()), 0);
+                    assert_eq!(
+                        ($pool_len)(
+                            &*w.0
+                                .entity_nodes
+                                .get::<$container<ContainerPurpose>>()
+                                .$pool
+                                .borrow()
+                        ),
+                        0
+                    );
                     assert_eq!(ticks.added, original);
                     assert_eq!(ticks.changed, changed);
                     // ManuallyDrop 避免二次值析构，Box 自身释放三个来源分配。
@@ -607,7 +661,14 @@ mod component_release_batch {
 
     struct Custom {
         drops: DropCount,
-        calls: std::sync::Arc<std::sync::Mutex<Vec<(u64, crate::component_policy::ReleaseMode)>>>,
+        calls: std::sync::Arc<
+            std::sync::Mutex<
+                Vec<(
+                    crate::world::WorldBinding,
+                    crate::component_policy::ReleaseMode,
+                )>,
+            >,
+        >,
     }
     struct CustomAccess;
     impl crate::component::Component for Custom {
@@ -634,7 +695,11 @@ mod component_release_batch {
             world: UnsafeWorldCell<'_>,
             mode: crate::component_policy::ReleaseMode,
         ) {
-            value.calls.lock().unwrap().push((world.id(), mode));
+            value
+                .calls
+                .lock()
+                .unwrap()
+                .push((world.world_binding(), mode));
             unsafe { ManuallyDrop::drop(value) };
         }
     }
@@ -645,8 +710,8 @@ mod component_release_batch {
             component::StoragePolicy,
             component_policy::ReleaseMode,
             destruction::{release_value, ReleaseContext},
-            ptr::OwningPtr,
         };
+        use pi_ecs_storage::ptr::OwningPtr;
         use std::{
             ptr::NonNull,
             sync::{
@@ -655,7 +720,7 @@ mod component_release_batch {
             },
         };
         let mut world = EmptyWorld::new();
-        let identity = world.0.identity;
+        let identity = world.0.binding;
         let id = world
             .0
             .registry
@@ -702,8 +767,8 @@ mod component_release_batch {
         let mut world = EmptyWorld::new();
         let mut value = Plain(73);
         let address = std::ptr::from_mut(&mut value);
-        let original = ChangeTick::new(std::num::NonZeroU64::new(3).unwrap());
-        let write_tick = ChangeTick::new(std::num::NonZeroU64::new(9).unwrap());
+        let original = ChangeTick::new(std::num::NonZeroU32::new(3).unwrap());
+        let write_tick = ChangeTick::new(std::num::NonZeroU32::new(9).unwrap());
         let mut added = Some(original);
         let mut changed = Some(original);
         let demand = TrackingDemand {
@@ -772,22 +837,25 @@ mod component_release_batch {
     fn component_release_batch_real_world_handles_preserve_source() {
         let mut first = EmptyWorld::new();
         let second = EmptyWorld::new();
-        let identity = first.0.identity;
-        assert_ne!(identity, 0);
-        assert_ne!(identity, second.0.identity);
+        let identity = first.0.binding;
+        #[cfg(debug_assertions)]
+        assert_ne!(identity.debug_id(), 0);
+        assert_ne!(identity, second.0.binding);
         first.0.layout_epoch = 7;
         let cell = UnsafeWorldCell::from_mut(&mut first.0);
         assert!(cell.mutable);
-        assert_eq!(cell.id(), identity);
+        assert_eq!(cell.world_binding(), identity);
         assert_eq!(cell.archetype_revision(), (7, 0));
         let short = cell.reborrow();
         assert_eq!(short.pointer, cell.pointer);
         assert!(short.mutable);
-        assert_eq!(short.id(), identity);
+        assert_eq!(short.world_binding(), identity);
         let shared = UnsafeWorldCell::from_ref(&first.0);
         assert!(!shared.mutable);
         assert!(!shared.reborrow().mutable);
-        assert_eq!(shared.id(), identity);
+        assert_eq!(shared.world_binding(), identity);
+        #[cfg(debug_assertions)]
+        assert_eq!(shared.id(), identity.debug_id());
         assert_eq!(shared.archetype_revision(), (7, 0));
     }
 }
@@ -838,8 +906,8 @@ impl ListAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityListRef {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityList<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -857,8 +925,8 @@ impl ListAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityListMut {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityList<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -885,7 +953,7 @@ impl ListAccess {
         };
         // SAFETY: 单槽唯一释放责任保持真实 T；只交接值，不移交来源分配。
         let pointer = unsafe {
-            crate::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
+            pi_ecs_storage::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
         };
         unsafe { crate::entity_container::release_list::<T>(&context, pointer) };
     }
@@ -902,8 +970,8 @@ impl QueueAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityQueueRef {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityQueue<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -921,8 +989,8 @@ impl QueueAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityQueueMut {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityQueue<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -950,7 +1018,7 @@ impl QueueAccess {
         };
         // SAFETY: 单槽唯一释放责任保持真实 T；只交接值，不移交来源分配。
         let pointer = unsafe {
-            crate::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
+            pi_ecs_storage::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
         };
         unsafe { crate::entity_container::release_queue::<T>(&context, pointer) };
     }
@@ -967,8 +1035,8 @@ impl DequeAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityDequeRef {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityDeque<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -986,8 +1054,8 @@ impl DequeAccess {
             let world = _world.pointer.as_ptr();
             crate::entity_container::EntityDequeMut {
                 value: _value,
-                nodes: &*std::ptr::addr_of!((*world).entity_nodes),
-                world_identity: _world.id(),
+                nodes: (&*std::ptr::addr_of!((*world).entity_nodes))
+                    .get::<crate::entity_container::EntityDeque<T>>(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -1015,16 +1083,10 @@ impl DequeAccess {
         };
         // SAFETY: 单槽唯一释放责任保持真实 T；只交接值，不移交来源分配。
         let pointer = unsafe {
-            crate::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
+            pi_ecs_storage::ptr::OwningPtr::from_raw(std::ptr::NonNull::from(&mut **_value).cast())
         };
         unsafe { crate::entity_container::release_deque::<T>(&context, pointer) };
     }
-}
-
-#[cfg(feature = "rc")]
-fn array_release_failure(access: &crate::world::AccessState) -> ! {
-    access.mode.set(crate::world::AccessMode::Stopped);
-    std::process::abort()
 }
 
 impl StrongAccess {
@@ -1038,7 +1100,6 @@ impl StrongAccess {
             let world = _world.pointer.as_ptr();
             crate::owned_entity::StrongEntitiesRef {
                 value: _value,
-                world_identity: _world.id(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -1056,7 +1117,6 @@ impl StrongAccess {
             let world = _world.pointer.as_ptr();
             crate::owned_entity::StrongEntitiesMut {
                 value: _value,
-                world_identity: _world.id(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -1077,7 +1137,6 @@ impl StrongAccess {
         _world: UnsafeWorldCell<'_>,
         _mode: ReleaseMode,
     ) {
-        #[cfg(feature = "rc")]
         unsafe {
             let context = crate::destruction::ReleaseContext {
                 world: _world,
@@ -1087,13 +1146,8 @@ impl StrongAccess {
             let pointer = std::ptr::NonNull::from(_value).cast();
             crate::builtin_init::release_strong::<N, T>(
                 &context,
-                crate::ptr::OwningPtr::from_raw(pointer),
+                pi_ecs_storage::ptr::OwningPtr::from_raw(pointer),
             );
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (_value, _world, _mode);
-            todo!("编号：T8，尚未实现， 非 RC 强数组策略释放延期")
         }
     }
 }
@@ -1109,7 +1163,6 @@ impl WeakAccess {
             let world = _world.pointer.as_ptr();
             crate::owned_entity::WeakEntitiesRef {
                 value: _value,
-                world_identity: _world.id(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -1127,7 +1180,6 @@ impl WeakAccess {
             let world = _world.pointer.as_ptr();
             crate::owned_entity::WeakEntitiesMut {
                 value: _value,
-                world_identity: _world.id(),
                 entities: &*std::ptr::addr_of!((*world).entities),
                 pending_destruction: &*std::ptr::addr_of!((*world).pending_destruction),
                 access: &*std::ptr::addr_of!((*world).access),
@@ -1148,7 +1200,6 @@ impl WeakAccess {
         _world: UnsafeWorldCell<'_>,
         _mode: ReleaseMode,
     ) {
-        #[cfg(feature = "rc")]
         unsafe {
             let context = crate::destruction::ReleaseContext {
                 world: _world,
@@ -1158,13 +1209,8 @@ impl WeakAccess {
             let pointer = std::ptr::NonNull::from(_value).cast();
             crate::builtin_init::release_weak::<N, T>(
                 &context,
-                crate::ptr::OwningPtr::from_raw(pointer),
+                pi_ecs_storage::ptr::OwningPtr::from_raw(pointer),
             );
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (_value, _world, _mode);
-            todo!("编号：T9，尚未实现， 非 RC 弱数组策略释放延期")
         }
     }
 }

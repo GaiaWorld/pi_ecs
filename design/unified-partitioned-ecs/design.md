@@ -1,10 +1,10 @@
 # 统一分区 ECS：实现设计
 
-本文描述仓库当前的 RC 实现及跨模块约束。[概念](concepts.md)是使用入口和术语索引。精确的类型签名与安全前提以链接的源码为准。
+本文描述仓库当前实现及跨模块约束。[概念](concepts.md)是使用入口和术语索引。精确的类型签名与安全前提以链接的源码为准。
 
 ## 支持范围与包边界
 
-启用根 crate 的 `rc` feature 运行单线程 ECS。RC 的 `Executor::new(ExecutionMode::Parallel)` 返回 `Unsupported`，不自动降级。默认配置可用于编译检查，不代表非 RC 后端已具备运行支持。快照捕获与恢复、自动判区插件、并行执行、运行中动态系统请求和外层执行图不属于当前运行契约。宿主显式迁区可用。
+宿主持独占 World 借用驱动串行执行。`Executor::new(ExecutionMode::Parallel)` 返回 `Unsupported`，不自动降级。快照捕获与恢复、自动判区插件、并行执行、运行中动态系统请求和外层执行图不属于当前运行契约。宿主显式迁区可用。
 
 | crate | 职责 |
 | --- | --- |
@@ -26,15 +26,15 @@
 - `EntityLocation` 包含当前分区与原型成员行、Table 物理行、Table/variant 编号三个字。只有三个字全为最大值才是 `NULL`。`TableId` 与 `VariantId` 各封装一个 `u16`，实现 crates.io 的 `pi_null::Null`；`u16::MAX` 各自保留为空，不能用于发行编号或构造活位置。原型成员与 Table 物理行是不同索引；整理各自更新相应索引和实体位置。裸实体键不证明所属 World，跨 World 同号键不能靠定位识别。
 - 基础 Table 和组件类型先登记，再冻结。`ArchetypeId { table, variant }` 以 variant 0 表示基础原型。运行中的创建与结构变更从完整组件集合选表：表组件是该集合的子集，优先覆盖最多的表，同覆盖数按登记顺序；显式原型登记可指定基础表。相同的组合复用，不隐式登记类型。
 - `SparseOnly` 总走稀疏；`TableEligible` 仅在选中的基础 Table 覆盖它时进入列，否则走稀疏。值是 World 全局存储中的唯一实例，不按当前分区复制。
-- RC 稀疏以出生域和本地槽定位，使用完整 owner 键验证代际。稀疏预留不等于发布；发布前槽不能作为活值读取。删除修复紧凑 owner/索引，不移动其他活组件槽。表删除和成员移出保留洞；`settle` 是宿主显式的物理整理，不是每阶段固定动作，不析构已移出的值，不制造业务变化。
-- 取值计划可缓存稳定容器根，不缓存跨结构修改的值和 tick 缓冲。RC 增长可搬移缓冲；维护须等冲突借用结束。实际引用只在取值时对单个槽构造，不能用整列或整 World 的可变引用覆盖已交出的结果。
+- 稀疏以出生域和本地槽定位，使用完整 owner 键验证代际。稀疏预留不等于发布；发布前槽不能作为活值读取。删除修复紧凑 owner/索引，不移动其他活组件槽。表删除和成员移出保留洞；`settle` 是宿主显式的物理整理，不是每阶段固定动作，不析构已移出的值，不制造业务变化。
+- 取值计划可缓存稳定容器根，不缓存跨结构修改的值和 tick 缓冲。结构维护可修改缓冲布局；维护须等冲突借用结束。实际引用只在取值时对单个槽构造，不能用整列或整 World 的可变引用覆盖已交出的结果。
 
 源码：[实体编码](../../crates/pi_ecs_types/src/entity.rs)、[注册表](../../crates/pi_ecs_core/src/registry.rs)、[物理存储](../../crates/pi_ecs_storage/src/storage.rs)、[列](../../crates/pi_ecs_storage/src/column.rs)、[稀疏映射](../../crates/pi_ecs_storage/src/sparse_set.rs)。
 
 ## 门禁、拥有责任与组件策略
 
-- RC 门禁记录宿主读授权、写授权、维护、运行和不可恢复停止等状态。`WorldPin` 与 `WorldWrite` 从宿主独占借用取得受限访问；冲突拒绝，不等待。Drop 释放授权，不刷新通知或隐式整理；泄漏授权不会提前解锁。生命周期保护和组件访问声明各有职责，复制受限描述不会获得新权限。
-- `EntityScope` 要求已冻结且可维护的 World，在会话内提供 `try_acquire/get/get_mut/spawn/change_archetype`。操作只投影所需字段。组件结果短借当前操作，`OwnedEntity` 绑定整个作用域，可在组件短借结束后用于下一次操作，不得逃逸。组件缺失为 `Ok(None)`；停止或会话失效返回错误。空作用域不额外取 tick。普通错误保留先前成功的操作；局部不可恢复失败先标停，外层即使捕获 panic 也不能恢复为 Idle。
+- 运行门禁记录宿主读授权、写授权、维护、运行和不可恢复停止等状态。`WorldPin` 与 `WorldWrite` 从宿主独占借用取得受限访问；冲突拒绝，不等待。Drop 释放授权，不刷新通知或隐式整理；泄漏授权不会提前解锁。生命周期保护和组件访问声明各有职责，复制受限描述不会获得新权限。
+- `EntityScope` 要求已冻结且可维护的 World，在会话内提供 `try_acquire/get/get_mut/insert/change_archetype`。操作只投影所需字段。组件结果短借当前操作，`OwnedEntity` 绑定整个作用域，可在组件短借结束后用于下一次操作，不得逃逸。组件缺失为 `Ok(None)`；停止或会话失效返回错误。空作用域不额外取 tick。普通错误保留先前成功的操作；局部不可恢复失败先标停，外层即使捕获 panic 也不能恢复为 Idle。
 - `WorldWrite` 成功取得授权时分配一次写 tick。单组件点查、组合点查和资源写复用该 tick。`query_one_mut` 先校验访问组合，只准备当前目标原型；令牌持有验证后的声明，返回值短借令牌，允许开放 fetch 保留原授权。该入口无变化观察窗口，拒绝实际活 tick 观察。
 - `OwnedEntity` 表示一份 strong 责任，`try_clone` 新增一份；`forget` 移交释放责任给调用方。Drop 归还已有责任，strong 归零只登记销毁候选，不递归销毁。Pending 实体在位置隐藏前仍可被正常查询，但不能重新增持。裸键、临时借用与拥有责任不互相替代。
 - `Component::Access` 指定 `ComponentPolicy`。`PlainAccess` 给出普通读引用和 `Mut`；关系容器及强弱数组给出各自的访问对象。两种结果寿命区分组件短借与拥有结果有效期。容器头留在组件槽内、节点由 World 池管理；不同头通过节点池短借操作，不构造整个池的独占借用。裸读取不增持，owned 读取增持，pop 移交原责任。
@@ -58,30 +58,30 @@
 
 | 入口 | 目标与输入 | 时钟 |
 | --- | --- | --- |
-| `World::spawn` / `EntityScope::spawn` | 从 Bundle 完整集合推原型；显式出生域也是初始分区 | 成功安装使用宿主操作 tick |
+| `World::insert` / `EntityScope::insert` | 从 Bundle 完整集合推原型；显式出生域也是初始分区 | 成功安装使用宿主操作 tick |
 | `World::change_archetype` / `EntityScope::change_archetype` | 严格增删；新增缺席，移除存在；拒绝重复或交集 | 非空成功修改使用宿主操作 tick |
 | `AlterState::scope` | 宿主预定编号增删集，在会话内执行 | 复用写作用域 tick |
-| `Spawn<B>` | 独立系统参数；完整目标由 B 声明，固定配置分区默认 0；越界在登记时拒绝 | 系统 `this_run` |
+| `Insert<B>` | 独立系统参数；完整目标由 B 声明，固定配置分区默认 0；越界在登记时拒绝 | 系统 `this_run` |
 | `QueryAlter<Q, F, Add, Remove>` | Q/F 选候选，增删类型确定固定行为；Remove 只描述类型，`()` 表示空集合 | 系统 `this_run` |
 
 系统入口依据实际 RunAccess 叶验证 World、布局与访问范围。`SystemBundle::Shape` 只约束调用签名，允许同形短借输入；运行还需比对实际有序类型清单和输入来源。Bundle 直写已准备的目标槽，writer 独立检查实际写入类型、布局、顺序和完成度。可信 `ComponentInput::install` 不能展开；无法确定半槽责任时终止进程。一般的前置错误不修改目标，已安装前缀与未写值各有唯一清偿责任，不为 panic 恢复运行。
 
 成功创建和转换在调用返回前发布位置及成员。首次需要的变体在结构操作中发行；保留值和 tick 随来源迁移，同一物理列或同一稀疏槽不用重写。系统空 Bundle 仍可创建成员；空增删的固定 Alter 仍运行零槽 writer，不搬行、不发通知、不另取 tick。查询式转换游标借用本次匹配配置，目标优先遍历，源留洞、目标尾部追加；不积攒批处理，不在 Drop 提交。ParamSet 再取成员时可重绑已发布的新变体。
 
-Spawn 在发布实体后追加通知时仍有独立停止保护：失败展开先标停，再由局部拥有引用归还 strong；已发布存储由关闭流程唯一清理。
+Insert 在发布实体后追加通知时仍有独立停止保护：失败展开先标停，再由局部拥有引用归还 strong；已发布存储由关闭流程唯一清理。
 
-源码：[Bundle](../../crates/pi_ecs_core/src/bundle.rs)、[类型化输入](../../crates/pi_ecs_core/src/bundle_input.rs)、[Spawn](../../crates/pi_ecs_core/src/spawn.rs)、[Alter](../../crates/pi_ecs_core/src/alter.rs)、[宿主结构入口](../../crates/pi_ecs_core/src/world_inner.rs)。
+源码：[Bundle](../../crates/pi_ecs_core/src/bundle.rs)、[类型化输入](../../crates/pi_ecs_core/src/bundle_input.rs)、[Insert](../../crates/pi_ecs_core/src/insert.rs)、[Alter](../../crates/pi_ecs_core/src/alter.rs)、[宿主结构入口](../../crates/pi_ecs_core/src/world_inner.rs)。
 
 ## 系统、阶段与 App
 
-1. App 唯一拥有 RC World；插件按具体类型安装，`build` 即时执行，可嵌套安装；依赖显式检查。`finish` 完成插件回调、组合验证和注册冻结，不提前初始化系统参数，不消费 Local/多例初值，不分配系统 tick。Ready 的 App 按标签显式运行 Schedule，可在两次运行之间管理系统。Stage 拥有系统实例；Schedule 拥有 Stage 和 Executor。
+1. App 唯一拥有 World；插件按具体类型安装，`build` 即时执行，可嵌套安装；依赖显式检查。`finish` 完成插件回调、组合验证和注册冻结，不提前初始化系统参数，不消费 Local/多例初值，不分配系统 tick。Ready 的 App 按标签显式运行 Schedule，可在两次运行之间管理系统。Stage 拥有系统实例；Schedule 拥有 Stage 和 Executor。
 2. Schedule 建立 World 根运行会话，顺序运行 Stage。Stage 先初始化活动系统、登记参数责任，再应用追踪需求和准备系统。初次初始化失败的实例留在失败状态，需注销替换；不会反复消耗配置。系统绑定同一 World，已成功初始化不重复登记。
-3. 阶段入口根据访问声明建图。潜在原型闭包以已发布原型和 Spawn 目标为种子，再把 Alter 目标作为潜在源反复推导；逻辑序号不是 `ArchetypeId`，也不提前注册实体或目标。排序缓存按 World 身份、布局代次和原型总量复用；系统增删会撤销缓存。同一 Stage 内刷新后续系统的真实匹配，不重排已经选定的顺序。
+3. 阶段入口根据访问声明建图。潜在原型闭包以已发布原型和 Insert 目标为种子，再把 Alter 目标作为潜在源反复推导；逻辑序号不是 `ArchetypeId`，也不提前注册实体或目标。排序缓存按 World 身份、布局代次和原型总量复用；系统增删会撤销缓存。同一 Stage 内刷新后续系统的真实匹配，不重排已经选定的顺序。
 4. 读写实际重叠的值、活 tick 和资源按写先读推导；对组件来说，双方共享的逻辑原型还必须实际含有该组件。结构成员变化与通知发布分别按成员范围和流判断；纯实体查询也有成员访问。两个结构写系统按登记顺序，双向要求按登记顺序，多系统成环时整个 Stage 按登记顺序执行，不重跑系统。冲突图及拓扑处理复用 `pi_graph`。
 5. `AccessTree` 区分叶、同时组合与独占分时组合。同时组合拒绝结构写与独立成员/定位、值、活 tick、相关通知读取或另一结构写的冲突；`ParamSet` 用独占短借依次取成员，逐次重绑，对外声明全部潜在访问。系统在真实绑定上使用 `last_run/this_run`，成功才推进运行观察点；跳过或准备失败不推进。
 6. Stage 成功退出后统一回收通知和销毁候选；失败不补正常维护，不继续后续 Stage。普通错误结束健康的根会话，原先完成的修改保留；不可恢复失败保持 Stopped，App 进入失败态。宿主重试是新一轮调用，不从失败处续跑。
 
-唯一资源的插入、替换、移出是 RC 宿主维护操作，读取和修改经过 `WorldPin/WorldWrite` 或系统授权。Local 由系统参数拥有，不记录变化 tick。多例生产槽按系统身份和参数叶序登记，由稳定槽身份重绑；物理偏移随结构版本验证，不能靠当前数量判断。系统注销清偿生产者、Local、跟踪需求和订阅。
+唯一资源的插入、替换、移出是 宿主维护操作，读取和修改经过 `WorldPin/WorldWrite` 或系统授权。Local 由系统参数拥有，不记录变化 tick。多例生产槽按系统身份和参数叶序登记，由稳定槽身份重绑；物理偏移随结构版本验证，不能靠当前数量判断。系统注销清偿生产者、Local、跟踪需求和订阅。
 
 源码：[App](../../crates/pi_ecs_app/src/app.rs)、[Schedule](../../crates/pi_ecs_schedule/src/schedule.rs)、[Stage](../../crates/pi_ecs_schedule/src/stage.rs)、[排序](../../crates/pi_ecs_schedule/src/stage_plan_inner.rs)、[系统参数](../../crates/pi_ecs_schedule/src/system_param.rs)、[访问声明](../../crates/pi_ecs_core/src/access.rs)、[资源](../../crates/pi_ecs_core/src/resource.rs)。
 
@@ -97,6 +97,6 @@ Spawn 在发布实体后追加通知时仍有独立停止保护：失败展开�
 
 ## 类型化命令
 
-`CommandHub` 管理类型队列、容量、服务代次和模拟时间。`send` 接受后进入就绪队列；`schedule_at` 的期限已到则直接就绪，否则由单调递增的 `advance` 推进可见性。`cancel` 只取消仍待定时交付且与队列匹配的项，不能取消已就绪项；失败发送把原 payload 交回。接收资格唯一；`read` 固定当前已就绪尾界，批次只消费该尾界前的项，取出的 payload 归调用方，未取出的项留待下次读取。Sender/Receiver 持独立队列和控制状态，不保活 World；Hub 关闭撤销旧句柄并清偿剩余已接收 payload。RC 句柄不跨线程；模拟时间跟组件变化 tick 是不同的时钟。
+`CommandHub` 管理类型队列、容量、服务代次和模拟时间。`send` 接受后进入就绪队列；`schedule_at` 的期限已到则直接就绪，否则由单调递增的 `advance` 推进可见性。`cancel` 只取消仍待定时交付且与队列匹配的项，不能取消已就绪项；失败发送把原 payload 交回。接收资格唯一；`read` 固定当前已就绪尾界，批次只消费该尾界前的项，取出的 payload 归调用方，未取出的项留待下次读取。Sender/Receiver 持独立队列和控制状态，不保活 World；Hub 关闭撤销旧句柄并清偿剩余已接收 payload。发送端可以跨线程提交；模拟时间跟组件变化 tick 是不同的时钟。
 
 源码：[命令队列](../../crates/pi_ecs_command/src/command.rs)、[World 命令入口](../../crates/pi_ecs_core/src/command.rs)。

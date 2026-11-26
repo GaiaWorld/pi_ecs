@@ -13,6 +13,8 @@ pub(crate) struct SettlePlan {
     pub(crate) moves: Vec<RowMove>,
     /// 填洞后存活前缀长度，截去区域不得仍有业务值。
     pub(crate) len: usize,
+    /// 整理前的已发布行范围上界。
+    pub(crate) old_len: usize,
 }
 // 少量洞可排序洞位置，大量洞可扫描行；参照 pi_world::Table::removes_action。
 // 两种算法必须遵守相同的源尾行→前洞规则，不能由 HashMap 迭代顺序决定结果。

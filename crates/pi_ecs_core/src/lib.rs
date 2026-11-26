@@ -1,29 +1,28 @@
 //! 数据内核：拥有世界数据、固定身份存储和直接访问能力。
 //! 不依赖系统、调度、应用或自动分区扩展。
+pub use pi_ecs_types::error::EcsError;
 pub mod access;
 pub mod alter;
 pub mod archetype;
 mod archetype_scan;
-pub mod builtin_init;
+mod builtin_init;
 pub mod bundle;
 pub mod bundle_input;
 pub mod change_detection;
-pub mod command;
+mod command;
 pub mod component;
 pub mod component_policy;
 pub mod destruction;
-pub mod entity;
 pub mod entity_container;
 pub mod entity_scope;
 pub mod entity_store;
-pub mod error;
+pub mod insert;
 pub mod lookup;
 pub mod notification;
 pub mod owned_entity;
 pub mod parameter_registration;
 pub mod partition;
 mod plan_map;
-mod ptr;
 pub mod query;
 pub mod query_batch;
 pub mod query_data;
@@ -36,11 +35,7 @@ pub mod resource;
 pub mod shutdown;
 pub mod snapshot;
 pub mod snapshot_rules;
-pub mod spawn;
-mod storage;
 mod structural_change;
-pub mod table;
 pub mod tracking;
 pub mod unsafe_world_cell;
 pub mod world;
-// RC 主链契约以各模块真实声明为准，配对芯失败桩不代表运行能力；快照恢复及非 RC 后端延期。

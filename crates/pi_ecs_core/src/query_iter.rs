@@ -20,10 +20,11 @@ pub struct QueryIter<'w, Q: QueryData, F: QueryFilter = crate::query::NoFilter> 
     pub(crate) member_cursor: usize,
     /// 当前区/原型 fetch；切换时替换，不重新解析组件类型。
     pub(crate) current: Option<PreparedFetch<'w, Q, F>>,
+    pub(crate) row_segment: Option<pi_ecs_storage::table::PublishedRowSegment<'w>>,
 }
 impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> {
     type Item = Q::Item<'w, 'w>;
-    /// 返回下一个通过过滤的已发布成员（RC 含 strong=0、非 Null 的待收束实体）；耗尽返回 None，之后不能再产出实体。
+    /// 返回下一个通过过滤的已发布成员（含 strong=0、非 Null 的待收束实体）；耗尽返回 None，之后不能再产出实体。
     /// 不保证数量精确或稳定顺序；内部失配/panic 不能伪装成普通过滤或耗尽。
     fn next(&mut self) -> Option<Self::Item> {
         /* 设计已确认：
@@ -50,5 +51,4 @@ impl<'w, Q: QueryData, F: QueryFilter> Iterator for QueryIter<'w, Q, F> {
 // 切换原型时允许同组件跨原型存在未释放结果，不能重新独占绑定它们共享的 Table 列/稀疏值缓冲。
 // 丢弃迭代器或替换 current 不得使已交出结果失效；存储地址稳定由原查询授权保护到全部结果结束。
 // 共享索引/owner 元数据可读，但不得连带共享引用整个存放活写结果的值缓冲。
-// RC 已落壳 ComponentView/ColumnView/SparseView：各 fetch 保存共享后端描述，值/tick 只在单槽形成引用。
-// 芯仍未实现，不能以容器地址或声明可编译代替实际别名证明；非 RC 后端核查第二轮进行。
+// 已落壳 ComponentView/ColumnView/SparseView：各 fetch 保存共享后端描述，值/tick 只在单槽形成引用。

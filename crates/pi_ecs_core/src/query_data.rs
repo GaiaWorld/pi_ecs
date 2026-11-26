@@ -145,7 +145,7 @@ impl crate::world::World {
     pub fn set_query_default<T: Component<Access = PlainAccess>>(
         &mut self,
         value: T,
-    ) -> Result<Option<T>, crate::error::EcsError> {
+    ) -> Result<Option<T>, pi_ecs_types::error::EcsError> {
         Self::set_default_inner(self, value)
     }
 }
@@ -187,10 +187,5 @@ impl<'w, Q, C: Component> ComponentFetch<'w, Q, C> {
     }
 }
 
-// RC 冻结共享视图与单槽读写边界已声明，仍须实现验证，不凭接口签名认定安全链通过。
-// @to_design 第二轮非 RC：分段/桶后端发布、长期根与共享视图的并发安全证明。
-// RC 当前无增长授权内连续数组不搬移；非 RC 分段主区/桶须保持发布与内部可变性，不能构造覆盖活写结果的切片。
-// 非 RC 的 Column/SparseSetStorage 容器长期根地址导出尚未落壳证明：目录增长、对象移动与独占维护均须不使缓存失效。
-// 非 RC 并发 Added/Changed 观察经 AccessDeclaration/ResolvedAccess.tick_reads 与值 Write 声明排斥；
+// 冻结共享视图与单槽读写边界已声明，仍须实现验证，不凭接口签名认定安全链通过。
 // 普通 Option<ChangeTick> 不是原子，容器 Sync 不提供同步；冲突及排序芯尚未兑现，不能宣称已安全并行。
-// 本轮冻结视图契约统一排除受影响存储结构修改；若后续非 RC 允许共享增长，须另证目录与元数据并发读取，不从地址稳定直接放行。

@@ -1,5 +1,5 @@
 //! 统一句柄与运行守卫配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_system_session_tests {
     use crate::{access::AccessTree, unsafe_world_cell::UnsafeWorldCell, world::World};
 
@@ -101,7 +101,7 @@ mod rc_system_session_tests {
                         id,
                         Default::default(),
                         world.read_change_tick(),
-                        crate::ptr::OwningPtr::from_raw(
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(
                             std::ptr::NonNull::from(&mut *value).cast(),
                         ),
                     )
@@ -171,9 +171,9 @@ mod rc_system_session_tests {
                 }
                 .is_err());
                 // 只注入无法通过正常次数到达的时钟上界，授权仍由真实根入口取得。
-                world.change_tick = u64::MAX;
+                world.change_tick = u32::MAX;
                 assert!(unsafe { world.next_system_tick() }.is_err());
-                assert_eq!(world.read_change_tick().get(), u64::MAX);
+                assert_eq!(world.read_change_tick().get(), u32::MAX);
                 Ok(())
             })
             .unwrap();
@@ -194,11 +194,11 @@ mod rc_system_session_tests {
             .schedule_scope(|world| {
                 let tick = unsafe { world.next_system_tick()? };
                 assert_eq!(tick.get(), before.get() + 1);
-                let identity = UnsafeWorldCell::from_ref(world).id();
+                let identity = UnsafeWorldCell::from_ref(world).world_binding();
                 let version = UnsafeWorldCell::from_ref(world).archetype_revision().0;
                 unsafe {
                     world.system_scope(&declaration, version, |access| {
-                        assert_eq!(access.world_cell().id(), identity);
+                        assert_eq!(access.world_cell().world_binding(), identity);
                     })?;
                 }
                 assert_eq!(unsafe { world.next_system_tick()? }.get(), tick.get() + 1);
@@ -218,22 +218,30 @@ mod rc_system_session_tests {
     }
 }
 
-#[cfg(feature = "rc")]
 impl crate::world::World {
     pub(super) fn schedule_scope_inner<R>(
         &mut self,
-        run: impl for<'run> FnOnce(&'run mut crate::world::World) -> Result<R, crate::error::EcsError>,
-    ) -> Result<R, crate::error::EcsError> {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+        run: impl for<'run> FnOnce(
+            &'run mut crate::world::World,
+        ) -> Result<R, pi_ecs_types::error::EcsError>,
+    ) -> Result<R, pi_ecs_types::error::EcsError> {
+        let mode = self.access.mode.get();
         let idle = matches!(mode, crate::world::AccessMode::Idle);
-        self.access.mode.set(mode);
         if !idle || !self.registry.frozen || self.shutdown != crate::shutdown::ShutdownState::Open {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
                 "调度要求冻结且开放的 Idle World",
             ));
         }
-        self.access.mode.set(crate::world::AccessMode::Running);
+        if !self.access.mode.transition(
+            crate::world::AccessMode::Idle,
+            crate::world::AccessMode::Running,
+        ) {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "World 无法认领根运行权",
+            ));
+        }
         let mut session = super::ScheduleSession {
             world: self,
             completed: false,
@@ -246,20 +254,18 @@ impl crate::world::World {
         }
     }
     pub(super) fn is_stopped_inner(&self) -> bool {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
-        let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-        self.access.mode.set(mode);
-        stopped
+        self.access.is_stopped()
     }
-    pub(super) fn stop_in_run_inner(&mut self) -> Result<(), crate::error::EcsError> {
+    pub(super) fn stop_in_run_inner(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         if self.is_stopped() {
             return Ok(());
         }
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
-        if matches!(mode, crate::world::AccessMode::Running) {
+        if self.access.mode.transition(
+            crate::world::AccessMode::Running,
+            crate::world::AccessMode::Stopped,
+        ) {
             return Ok(());
         }
-        self.access.mode.set(mode);
         Err(pi_ecs_types::error::classified_error(
             pi_ecs_types::error::ErrorKind::InvalidState,
             "停止执行要求根 Running",
@@ -267,10 +273,9 @@ impl crate::world::World {
     }
     pub(super) fn next_system_tick_inner(
         &mut self,
-    ) -> Result<crate::change_detection::ChangeTick, crate::error::EcsError> {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+    ) -> Result<crate::change_detection::ChangeTick, pi_ecs_types::error::EcsError> {
+        let mode = self.access.mode.get();
         let running = matches!(mode, crate::world::AccessMode::Running);
-        self.access.mode.set(mode);
         if !running || self.shutdown != crate::shutdown::ShutdownState::Open {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
@@ -285,7 +290,7 @@ impl crate::world::World {
         })?;
         self.change_tick = next;
         Ok(crate::change_detection::ChangeTick::new(
-            std::num::NonZeroU64::new(next).expect("非零系统 tick"),
+            std::num::NonZeroU32::new(next).expect("非零系统 tick"),
         ))
     }
     pub(super) fn system_scope_inner<R>(
@@ -293,10 +298,9 @@ impl crate::world::World {
         _declaration: &crate::access::AccessTree,
         _version: u64,
         _run: impl for<'run> FnOnce(crate::access::RunAccess<'run>) -> R,
-    ) -> Result<R, crate::error::EcsError> {
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+    ) -> Result<R, pi_ecs_types::error::EcsError> {
+        let mode = self.access.mode.get();
         let running = matches!(mode, crate::world::AccessMode::Running);
-        self.access.mode.set(mode);
         if !running
             || self.shutdown != crate::shutdown::ShutdownState::Open
             || !self.registry.frozen
@@ -328,7 +332,39 @@ impl crate::world::World {
     }
 }
 use super::{SystemSession, UnsafeWorldCell};
-use crate::{error::EcsError, world::World};
+use crate::world::World;
+use pi_ecs_types::error::EcsError;
+
+#[cfg(test)]
+#[test]
+fn root_session_and_maintenance_share_the_same_gate() {
+    let mut world = World::new().unwrap();
+    assert!(world.schedule_scope(|_| Ok(())).is_err());
+    world.finish_registration().unwrap();
+    let before = world.read_change_tick();
+    world
+        .schedule_scope(|world| {
+            assert!(world.schedule_scope(|_| Ok(())).is_err());
+            assert!(world.flush_destruction().is_err());
+            // SAFETY: the root holds exclusive access and has no live parameters.
+            unsafe {
+                world.flush_destruction_in_run()?;
+            }
+            assert_eq!(world.read_change_tick(), before);
+            Ok(())
+        })
+        .unwrap();
+    world.flush_destruction().unwrap();
+    assert!(world
+        .schedule_scope(|world| {
+            world.stop_in_run()?;
+            Ok(())
+        })
+        .is_err());
+    assert!(world.is_stopped());
+    assert!(world.flush_destruction().is_err());
+    world.close().unwrap();
+}
 impl UnsafeWorldCell<'_> {
     pub(super) fn from_mut_inner(world: &mut World) -> UnsafeWorldCell<'_> {
         UnsafeWorldCell {
@@ -358,9 +394,9 @@ impl<'w> UnsafeWorldCell<'w> {
             )
         }
     }
-    pub(super) fn id_inner(&self) -> u64 {
+    pub(super) fn world_binding_inner(&self) -> crate::world::WorldBinding {
         // SAFETY: 身份在来源借用期间固定且 World 保活。
-        unsafe { std::ptr::addr_of!((*self.pointer.as_ptr()).identity).read() }
+        unsafe { std::ptr::addr_of!((*self.pointer.as_ptr()).binding).read() }
     }
     pub(super) fn reborrow_inner(&self) -> UnsafeWorldCell<'_> {
         UnsafeWorldCell {
@@ -377,31 +413,19 @@ impl<'w> UnsafeWorldCell<'w> {
 }
 impl SystemSession<'_> {
     pub(super) fn complete_inner(&mut self) -> Result<(), EcsError> {
-        #[cfg(feature = "rc")]
-        {
-            let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
-            if matches!(mode, crate::world::AccessMode::Running) {
-                self.access.mode.set(mode);
-                self.completed = true;
-                Ok(())
-            } else {
-                Err(pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::InvalidState,
-                    "系统会话已停止",
-                ))
-            }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            todo!("编号：T76，尚未实现， 非 RC 系统完成检查延期")
+        if self.access.mode.get() == crate::world::AccessMode::Running {
+            self.completed = true;
+            Ok(())
+        } else {
+            Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "系统会话已停止",
+            ))
         }
     }
     pub(super) fn drop_inner(&mut self) {
         if !self.completed {
-            #[cfg(feature = "rc")]
-            self.access.mode.set(crate::world::AccessMode::Stopped);
-            #[cfg(not(feature = "rc"))]
-            todo!("编号：T77，尚未实现， 非 RC 失败标停守卫延期");
+            self.access.stop();
         }
     }
 }
@@ -411,73 +435,59 @@ impl UnsafeWorldCell<'_> {
         &'a self,
         _reader: &'a mut crate::notification::NoticeSubscription,
     ) -> Result<crate::notification::RemovedBatch<'a, T>, EcsError> {
-        #[cfg(feature = "rc")]
-        {
-            let invalid = |message| {
-                pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::InvalidState,
-                    message,
-                )
-            };
-            let notifications = self.notifications_inner();
-            let state = notifications
-                .subscriptions
-                .get(_reader.id)
-                .ok_or_else(|| invalid("通知订阅已失效"))?;
-            let index = state.stream.0 .0 as usize;
-            if state.stream.1 != crate::notification::NoticeKind::Removed
-                || notifications.type_ids.get(index).copied().flatten()
-                    != Some(std::any::TypeId::of::<T>())
-            {
-                return Err(pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::InvalidInput,
-                    "Removed 订阅类型不匹配",
-                ));
-            }
-            let stream = notifications
-                .components
-                .get(index)
-                .and_then(|streams| streams.removed.as_ref())
-                .ok_or_else(|| invalid("Removed 订阅流缺失"))?
-                .try_borrow()
-                .map_err(|_| invalid("通知流借用冲突"))?;
-            Ok(crate::notification::RemovedBatch {
-                notifications,
-                reader: _reader,
-                state,
-                end: stream.notices.range.end,
-                stream,
-                world: self.reborrow(),
-                marker: std::marker::PhantomData,
-            })
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            // 非 RC 后端延期；该入口不伪造流守卫或还原 World。
-            Err(pi_ecs_types::error::classified_error(
+        let invalid = |message| {
+            pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
-                "非 RC Removed 后端尚未实现",
-            ))
+                message,
+            )
+        };
+        let notifications = self.notifications_inner();
+        let state = notifications
+            .subscriptions
+            .get(_reader.id)
+            .ok_or_else(|| invalid("通知订阅已失效"))?;
+        let index = state.stream.0 .0 as usize;
+        if state.stream.1 != crate::notification::NoticeKind::Removed
+            || notifications.type_ids.get(index).copied().flatten()
+                != Some(std::any::TypeId::of::<T>())
+        {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "Removed 订阅类型不匹配",
+            ));
         }
+        let stream = notifications
+            .components
+            .get(index)
+            .and_then(|streams| streams.removed.as_ref())
+            .ok_or_else(|| invalid("Removed 订阅流缺失"))?
+            .try_borrow()
+            .map_err(|_| invalid("通知流借用冲突"))?;
+        Ok(crate::notification::RemovedBatch {
+            notifications,
+            reader: _reader,
+            state,
+            end: stream.end(),
+            stream,
+            world: self.reborrow(),
+            marker: std::marker::PhantomData,
+        })
     }
 }
 
-#[cfg(feature = "rc")]
 impl crate::unsafe_world_cell::ScheduleSession<'_> {
     pub(super) fn world_inner(&mut self) -> &mut crate::world::World {
         &mut *self.world
     }
-    pub(super) fn complete_inner(&mut self) -> Result<(), crate::error::EcsError> {
-        let mode = self
-            .world
-            .access
-            .mode
-            .replace(crate::world::AccessMode::Stopped);
+    pub(super) fn complete_inner(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         self.completed = true;
-        if matches!(mode, crate::world::AccessMode::Running) {
-            self.world.access.mode.set(crate::world::AccessMode::Idle);
+        if self.world.access.mode.transition(
+            crate::world::AccessMode::Running,
+            crate::world::AccessMode::Idle,
+        ) {
             Ok(())
         } else {
+            self.world.access.stop();
             Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
                 "根调度已停止或运行状态异常",

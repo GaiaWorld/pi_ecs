@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 
 use pi_ecs_core::world::World;
 use pi_ecs_schedule::{

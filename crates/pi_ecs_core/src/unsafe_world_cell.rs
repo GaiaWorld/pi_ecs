@@ -1,13 +1,14 @@
 //! 统一底层 World 访问句柄；参数权限由 RunAccess 和 unsafe 参数协议证明。
 #[path = "unsafe_world_cell_inner.rs"]
 mod unsafe_world_cell_inner;
-use crate::{error::EcsError, world::World};
+use crate::world::World;
+use pi_ecs_types::error::EcsError;
 use std::{cell::UnsafeCell, marker::PhantomData, ptr::NonNull};
 
 /// # 用途
 /// 从真实 World 借用派生的底层访问句柄，复制句柄不新增权限，也不证明访问互斥。
 /// 普通参数不得通过本句柄还原整份 &World 或 &mut World；不提供这类逃逸接口。
-/// RC 不要求 Send/Sync，不手写线程能力；内部仅在访问时定位获准字段/槽，不构造覆盖其他活借用的引用。
+/// 不要求 Send/Sync，不手写线程能力；内部仅在访问时定位获准字段/槽，不构造覆盖其他活借用的引用。
 /// 经共享引用修改值时必须由对应 UnsafeCell/既有内部可变后端支持，裸指针不替代内部可变性。
 #[derive(Clone, Copy)]
 pub struct UnsafeWorldCell<'w> {
@@ -37,10 +38,15 @@ impl<'w> UnsafeWorldCell<'w> {
     pub fn from_ref(world: &'w World) -> Self {
         Self::from_ref_inner(world)
     }
-    /// # 用途
-    /// 读取非复用 World 身份，不读取业务组件、不授予权限。
+    /// 读取诊断用 World ID；仅在调试断言启用时提供。
+    #[cfg(debug_assertions)]
     pub fn id(&self) -> u64 {
-        self.id_inner()
+        self.world_binding().debug_id()
+    }
+
+    /// 为生命周期独立的缓存读取来源凭证。
+    pub fn world_binding(&self) -> crate::world::WorldBinding {
+        self.world_binding_inner()
     }
     /// # 用途
     /// 按短借用重新绑定同一来源；不升级可变能力或保留额外授权。
@@ -72,7 +78,7 @@ impl<'w> UnsafeWorldCell<'w> {
 /// 外层串行运行入口的状态守卫，只操作 access；句柄和用户参数不能提前完成本守卫。
 /// 由运行入口先建立守卫再建立派生参数，确保展开时参数先清理；不在 Drop 提交或回滚。
 pub(crate) struct SystemSession<'a> {
-    /// RC Cell 状态，独立于业务存储；运行入口认领 Running，守卫不持整份 World 引用。
+    /// Cell 状态，独立于业务存储；运行入口认领 Running，守卫不持整份 World 引用。
     pub(crate) access: &'a crate::world::AccessState,
     /// 仅用户调用、参数释放与 finish 均成功后置位；未完成退出保守标停。
     pub(crate) completed: bool,
@@ -93,7 +99,6 @@ impl Drop for SystemSession<'_> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl World {
     /// # 用途
     /// 唯一 Schedule 根边界；self 须登记冻结且 Idle，拒绝 Pinning/Running/Maintaining/Stopped/关闭态。
@@ -115,14 +120,13 @@ impl World {
         self.is_stopped_inner()
     }
     /// # 用途
-    /// RC 根执行器在无活参数的 Running 边界因时钟耗尽或运行协议故障单向标停。
+    /// 根执行器在无活参数的 Running 边界因时钟耗尽或运行协议故障单向标停。
     /// 已停止时幂等；不改变 Idle、维护或关闭状态，不执行清理。
-    #[cfg(feature = "rc")]
-    pub fn stop_in_run(&mut self) -> Result<(), crate::error::EcsError> {
+    pub fn stop_in_run(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         self.stop_in_run_inner()
     }
     /// # 用途
-    /// RC 运行入口在系统准备/权限校验成功后、构造参数前分配一次非零 tick。
+    /// 运行入口在系统准备/权限校验成功后、构造参数前分配一次非零 tick。
     /// 必须持根 Running 授权；耗尽返回 Err，不回绕、不修改组件，不推进系统 last_run。
     /// # Safety
     /// 调用者是唯一串行运行驱动，无活参数引用，不得由用户参数自行分配。
@@ -132,7 +136,7 @@ impl World {
         self.next_system_tick_inner()
     }
     /// # 用途
-    /// RC 串行系统运行边界；declaration/version 已按系统启动前的 World 校验，run 消费本次受限授权。
+    /// 串行系统运行边界；declaration/version 已按系统启动前的 World 校验，run 消费本次受限授权。
     /// 调用时根 Schedule 已认领 Running；本入口不初始化参数、不刷新计划，也不退出根运行态。
     /// 栈上先建立 SystemSession，再创建统一句柄与 RunAccess；run 必须涵盖 begin/fetch/用户调用/finish。
     /// 返回值不得携带本次引用；正常完成检查停止态，成功返回 R；前置拒绝不调用 run。
@@ -150,15 +154,13 @@ impl World {
     }
 }
 /// # 用途
-/// RC 根 Schedule 独占会话；持普通可变借用，通过短重借驱动阶段，不保存自引用或共享转可变指针。
-#[cfg(feature = "rc")]
+/// 根 Schedule 独占会话；持普通可变借用，通过短重借驱动阶段，不保存自引用或共享转可变指针。
 pub(crate) struct ScheduleSession<'a> {
     /// 唯一来源，进入时已认领 Running；派生阶段/参数借用结束后方可完整退出。
     pub(crate) world: &'a mut World,
     /// 正常完成含普通 Err 后置位，未完成 Drop 标停，绝不把 Stopped 改回 Idle。
     pub(crate) completed: bool,
 }
-#[cfg(feature = "rc")]
 impl ScheduleSession<'_> {
     /// # 用途
     /// 返回根会话内的短独占来源，期间不得完成/释放会话；不新增运行权或恢复停止态。
@@ -172,7 +174,6 @@ impl ScheduleSession<'_> {
         self.complete_inner()
     }
 }
-#[cfg(feature = "rc")]
 impl Drop for ScheduleSession<'_> {
     /// # 用途
     /// 未正常完成时只标停，不调用用户析构/业务操作或再次 panic；已完成无动作。

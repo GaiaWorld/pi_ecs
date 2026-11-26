@@ -1,10 +1,8 @@
 //! 设计：unified-partitioned-ecs · 芯；仅有显式未实现入口。
-use crate::{
-    error::EcsError,
-    snapshot_rules::{
-        DerivedInitial, SnapshotCapture, SnapshotCopy, SnapshotRegistry, SnapshotRestore,
-    },
+use crate::snapshot_rules::{
+    DerivedInitial, SnapshotCapture, SnapshotCopy, SnapshotRegistry, SnapshotRestore,
 };
+use pi_ecs_types::error::EcsError;
 impl SnapshotRegistry {
     pub(crate) fn save_component_copy_inner<T: Copy + 'static>(
         _registry: &mut SnapshotRegistry,

@@ -4,9 +4,9 @@ use pi_ecs_core::{
     change_detection::ChangeMarker,
     component::Component,
     component_policy::{ComponentPolicy, ReleaseMode},
-    error::EcsError,
     unsafe_world_cell::UnsafeWorldCell,
 };
+use pi_ecs_types::error::EcsError;
 use std::mem::{ManuallyDrop, MaybeUninit};
 
 struct ExternalValue(u32);

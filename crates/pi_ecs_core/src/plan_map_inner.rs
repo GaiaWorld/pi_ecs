@@ -1,5 +1,6 @@
 //! Alter 单数组映射配对芯；头部偏移相对于固定头部末尾。
-use crate::{error::EcsError, plan_map::ArchetypePlanMap};
+use crate::plan_map::ArchetypePlanMap;
+use pi_ecs_types::error::EcsError;
 impl ArchetypePlanMap {
     pub(crate) fn new_inner(table_count: usize) -> Self {
         Self {
@@ -9,8 +10,8 @@ impl ArchetypePlanMap {
     }
     pub(crate) fn get_inner(
         _map: &Self,
-        _table: crate::entity::TableId,
-        _variant: crate::entity::VariantId,
+        _table: pi_ecs_types::entity::TableId,
+        _variant: pi_ecs_types::entity::VariantId,
     ) -> Option<u16> {
         let table = usize::from(_table);
         if table >= _map.table_count {
@@ -28,8 +29,8 @@ impl ArchetypePlanMap {
     }
     pub(crate) fn set_inner(
         _map: &mut Self,
-        _table: crate::entity::TableId,
-        _variant: crate::entity::VariantId,
+        _table: pi_ecs_types::entity::TableId,
+        _variant: pi_ecs_types::entity::VariantId,
         _plan: Option<u16>,
     ) -> Result<(), EcsError> {
         let invalid = || {
@@ -97,52 +98,70 @@ mod tests {
     fn set_get_and_rebuild() {
         let mut map = ArchetypePlanMap::new(2);
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             None
         );
         map.set(
-            crate::entity::TableId(0),
-            crate::entity::VariantId(0),
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(0),
             Some(0),
         )
         .unwrap();
         map.set(
-            crate::entity::TableId(0),
-            crate::entity::VariantId(1),
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(1),
             Some(1),
         )
         .unwrap();
         map.set(
-            crate::entity::TableId(1),
-            crate::entity::VariantId(0),
+            pi_ecs_types::entity::TableId(1),
+            pi_ecs_types::entity::VariantId(0),
             Some(2),
         )
         .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             Some(0)
         );
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(1)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(1)
+            ),
             Some(1)
         );
         assert_eq!(
-            map.get(crate::entity::TableId(1), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(1),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             Some(2)
         );
         map.set(
-            crate::entity::TableId(0),
-            crate::entity::VariantId(0),
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(0),
             Some(3),
         )
         .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             Some(3)
         );
         map.clear();
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             None
         );
     }
@@ -151,22 +170,22 @@ mod tests {
         let mut map = ArchetypePlanMap::new(1);
         assert!(map
             .set(
-                crate::entity::TableId(0),
-                crate::entity::VariantId(0),
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0),
                 Some(u16::MAX)
             )
             .is_err());
         assert!(map
             .set(
-                crate::entity::TableId(0),
-                crate::entity::VariantId(1),
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(1),
                 Some(0)
             )
             .is_err());
         assert!(map
             .set(
-                crate::entity::TableId(1),
-                crate::entity::VariantId(0),
+                pi_ecs_types::entity::TableId(1),
+                pi_ecs_types::entity::VariantId(0),
                 Some(0)
             )
             .is_err());
@@ -176,85 +195,117 @@ mod tests {
         let mut map = ArchetypePlanMap::new(3);
         for variant in 0..40000 {
             map.set(
-                crate::entity::TableId(0),
-                crate::entity::VariantId(variant),
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(variant),
                 Some(7),
             )
             .unwrap();
         }
         for variant in 0..30000 {
             map.set(
-                crate::entity::TableId(1),
-                crate::entity::VariantId(variant),
+                pi_ecs_types::entity::TableId(1),
+                pi_ecs_types::entity::VariantId(variant),
                 Some(11),
             )
             .unwrap();
         }
         assert!(map
             .set(
-                crate::entity::TableId(2),
-                crate::entity::VariantId(0),
+                pi_ecs_types::entity::TableId(2),
+                pi_ecs_types::entity::VariantId(0),
                 Some(19)
             )
             .is_err());
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(39999)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(39999)
+            ),
             Some(7)
         );
         assert_eq!(
-            map.get(crate::entity::TableId(1), crate::entity::VariantId(29999)),
+            map.get(
+                pi_ecs_types::entity::TableId(1),
+                pi_ecs_types::entity::VariantId(29999)
+            ),
             Some(11)
         );
         assert_eq!(
-            map.get(crate::entity::TableId(2), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(2),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             None
         );
         // 覆盖不受尾部总长影响；失败追加未占据变体序号。
         map.set(
-            crate::entity::TableId(1),
-            crate::entity::VariantId(29999),
+            pi_ecs_types::entity::TableId(1),
+            pi_ecs_types::entity::VariantId(29999),
             None,
         )
         .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(1), crate::entity::VariantId(29999)),
+            map.get(
+                pi_ecs_types::entity::TableId(1),
+                pi_ecs_types::entity::VariantId(29999)
+            ),
             None
         );
         map.clear();
         map.set(
-            crate::entity::TableId(2),
-            crate::entity::VariantId(0),
+            pi_ecs_types::entity::TableId(2),
+            pi_ecs_types::entity::VariantId(0),
             Some(19),
         )
         .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(2), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(2),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             Some(19)
         );
     }
     #[test]
     fn invalid_source_before_valid_source() {
         let mut map = ArchetypePlanMap::new(1);
-        map.set(crate::entity::TableId(0), crate::entity::VariantId(0), None)
-            .unwrap();
         map.set(
-            crate::entity::TableId(0),
-            crate::entity::VariantId(1),
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(0),
+            None,
+        )
+        .unwrap();
+        map.set(
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(1),
             Some(0),
         )
         .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(0)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0)
+            ),
             None
         );
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(1)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(1)
+            ),
             Some(0)
         );
-        map.set(crate::entity::TableId(0), crate::entity::VariantId(1), None)
-            .unwrap();
+        map.set(
+            pi_ecs_types::entity::TableId(0),
+            pi_ecs_types::entity::VariantId(1),
+            None,
+        )
+        .unwrap();
         assert_eq!(
-            map.get(crate::entity::TableId(0), crate::entity::VariantId(1)),
+            map.get(
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(1)
+            ),
             None
         );
     }

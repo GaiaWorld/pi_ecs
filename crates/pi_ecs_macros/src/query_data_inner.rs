@@ -74,7 +74,7 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
     let fetch = quote!(#root::query_fetch::QueryFetch);
     let scope_ty = quote!(#root::query_fetch::FetchScope);
     let result = quote!(::core::result::Result);
-    let error = quote!(#root::error::EcsError);
+    let error = quote!(#root::EcsError);
     let name = &input.ident;
     let visibility = &input.vis;
     let item = format_ident!("{name}Item");

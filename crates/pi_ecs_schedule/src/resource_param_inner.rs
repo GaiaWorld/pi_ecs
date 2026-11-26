@@ -1,5 +1,5 @@
 //! 资源参数值访问配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_resource_value_tests {
     use crate::resource_param::{MultiRes, MultiResMut, Res, ResMut};
     use pi_ecs_core::{

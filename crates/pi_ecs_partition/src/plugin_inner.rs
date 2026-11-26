@@ -1,7 +1,7 @@
 //! 自动分区配对芯；纯搬移必须调用 core 的 World 壳。
 use crate::plugin::PartitionPlugin;
 use pi_ecs_app::app::App;
-use pi_ecs_core::error::EcsError;
+use pi_ecs_types::error::EcsError;
 impl PartitionPlugin {
     pub(super) fn new_inner() -> PartitionPlugin {
         todo!("尚未实现判区配置")

@@ -1,10 +1,8 @@
 //! World 命令适配芯；仅调用命令包的服务壳，不引用其他芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_host_command_tests {
-    use crate::{
-        command::{CommandCapacity, SimulationTick},
-        world::World,
-    };
+    use crate::world::World;
+    use pi_ecs_command::command::{CommandCapacity, SimulationTick};
     // Seam: World 命令登记、阶段前消费资格和定时可见性。
     #[test]
     fn rc_host_command_gates_capacity_and_simulation_time() {
@@ -56,17 +54,15 @@ mod rc_host_command_tests {
         assert_eq!(sender.send(11).unwrap_err().command, 11);
     }
 }
-use crate::{command::*, error::EcsError, world::World};
+use crate::world::World;
+use pi_ecs_command::command::*;
+use pi_ecs_types::error::EcsError;
 fn host_idle(world: &World) -> Result<(), EcsError> {
-    #[cfg(feature = "rc")]
     let allowed = {
-        let mode = world.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = world.access.mode.get();
         let idle = matches!(mode, crate::world::AccessMode::Idle);
-        world.access.mode.set(mode);
         idle && world.shutdown == crate::shutdown::ShutdownState::Open
     };
-    #[cfg(not(feature = "rc"))]
-    let allowed = world.access.0.load(std::sync::atomic::Ordering::Acquire) == 0;
     if !allowed {
         return Err(pi_ecs_types::error::classified_error(
             pi_ecs_types::error::ErrorKind::InvalidState,
@@ -88,7 +84,7 @@ impl World {
     pub(crate) fn command_sender_inner<C: Send + 'static>(
         world: &World,
     ) -> Result<CommandSender<C>, EcsError> {
-        world.commands.sender::<C>(world.epoch)
+        world.commands.sender::<C>()
     }
 }
 impl World {
@@ -96,7 +92,7 @@ impl World {
         _world: &mut World,
     ) -> Result<CommandReceiver<C>, EcsError> {
         host_idle(_world)?;
-        _world.commands.receiver::<C>(_world.epoch)
+        _world.commands.receiver::<C>()
     }
 }
 impl World {
@@ -115,23 +111,16 @@ impl World {
                 Ok(())
             }
             Err(payload) => {
-                #[cfg(feature = "rc")]
-                _world.access.mode.set(crate::world::AccessMode::Stopped);
-                #[cfg(not(feature = "rc"))]
-                _world
-                    .access
-                    .0
-                    .store(4, std::sync::atomic::Ordering::Release);
+                _world.access.stop();
                 std::panic::resume_unwind(payload)
             }
         }
     }
 }
-#[cfg(feature = "rc")]
 impl crate::world::World {
     pub(super) fn command_queue_status_inner<C: Send + 'static>(
         &self,
-    ) -> Result<super::CommandQueueStatus, crate::error::EcsError> {
+    ) -> Result<super::CommandQueueStatus, pi_ecs_types::error::EcsError> {
         self.commands.queue_status::<C>()
     }
 }

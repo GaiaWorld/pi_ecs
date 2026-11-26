@@ -1,4 +1,4 @@
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_tracking_tests {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
@@ -30,10 +30,10 @@ mod rc_tracking_tests {
             }]
             .into_boxed_slice(),
         );
-        world.change_tick = u64::MAX;
+        world.change_tick = u32::MAX;
         let result = world.schedule_scope(World::apply_tracking);
         assert!(world.is_stopped());
-        assert_eq!(world.read_change_tick().get(), u64::MAX);
+        assert_eq!(world.read_change_tick().get(), u32::MAX);
         assert!(
             !world
                 .registry
@@ -63,9 +63,9 @@ mod rc_tracking_tests {
             }]
             .into_boxed_slice(),
         );
-        world.change_tick = u64::MAX;
+        world.change_tick = u32::MAX;
         assert!(world.apply_tracking().is_err());
-        assert_eq!(world.change_tick, u64::MAX);
+        assert_eq!(world.change_tick, u32::MAX);
         assert!(
             !world
                 .registry
@@ -77,7 +77,7 @@ mod rc_tracking_tests {
         world.change_tick = 1;
         let storage = world.storage.take().unwrap();
         world.storage =
-            Some(crate::storage::WorldStorage::new(Box::new([]), Box::new([])).unwrap());
+            Some(pi_ecs_storage::storage::WorldStorage::new(Box::new([]), Box::new([])).unwrap());
         assert!(world.apply_tracking().is_err());
         assert_eq!(world.change_tick, 1);
         assert!(
@@ -91,11 +91,11 @@ mod rc_tracking_tests {
         world.storage = Some(storage);
         world.apply_tracking().unwrap();
         let enabled = world.read_change_tick();
-        world.change_tick = u64::MAX;
+        world.change_tick = u32::MAX;
         world.apply_tracking().unwrap();
         world.tracking.queries.remove(registration).unwrap();
         world.apply_tracking().unwrap();
-        assert_eq!(world.change_tick, u64::MAX);
+        assert_eq!(world.change_tick, u32::MAX);
         assert!(
             !world
                 .registry
@@ -107,9 +107,10 @@ mod rc_tracking_tests {
         world.access.mode.set(crate::world::AccessMode::Maintaining);
         assert!(world.apply_tracking().is_err());
         assert!(matches!(
-            world.access.mode.replace(crate::world::AccessMode::Stopped),
+            world.access.mode.get(),
             crate::world::AccessMode::Maintaining
         ));
+        world.access.stop();
         assert!(world.apply_tracking().is_err());
         assert!(world.pin().is_err());
         world.close().unwrap();
@@ -202,9 +203,8 @@ mod rc_tracking_tests {
     }
 }
 
-#[cfg(feature = "rc")]
 impl crate::world::World {
-    pub(super) fn apply_tracking_inner(&mut self) -> Result<(), crate::error::EcsError> {
+    pub(super) fn apply_tracking_inner(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         use crate::{change_detection::TrackingDemand, world::AccessMode};
         let invalid = || {
             pi_ecs_types::error::classified_error(
@@ -212,15 +212,15 @@ impl crate::world::World {
                 "追踪维护要求冻结、未关闭的静止点",
             )
         };
-        let previous = self.access.mode.replace(AccessMode::Maintaining);
+        let previous = self.access.mode.get();
         if !matches!(previous, AccessMode::Idle | AccessMode::Running)
             || self.shutdown != crate::shutdown::ShutdownState::Open
             || !self.registry.frozen
             || self.storage.is_none()
         {
-            self.access.mode.set(previous);
             return Err(invalid());
         }
+        if !self.access.mode.transition(previous, AccessMode::Maintaining) { return Err(invalid()); }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut demands = vec![TrackingDemand::default(); self.registry.components.len()];
             for (_, query) in self.tracking.queries.iter() {
@@ -249,7 +249,7 @@ impl crate::world::World {
                 enabling |= (!old.added_tick && demand.added_tick)
                     || (!old.changed_tick && demand.changed_tick);
                 if old.added_tick != demand.added_tick || old.changed_tick != demand.changed_tick {
-                    targets.push(crate::storage::TrackingTarget {
+                    targets.push(pi_ecs_storage::storage::TrackingTarget {
                         component: info.id,
                         added: demand.added_tick,
                         changed: demand.changed_tick,
@@ -270,7 +270,7 @@ impl crate::world::World {
                 self.change_tick
             };
             let tick = crate::change_detection::ChangeTick::new(
-                std::num::NonZeroU64::new(next).expect("World 时钟非零"),
+                std::num::NonZeroU32::new(next).expect("World 时钟非零"),
             );
             if !targets.is_empty() {
                 self.storage

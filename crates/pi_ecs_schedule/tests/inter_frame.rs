@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 
 use pi_ecs_core::world::World;
 use pi_ecs_schedule::{
@@ -158,7 +157,7 @@ fn dispatch_barrier_routes_removed_then_propagates_output_and_added() {
         notification::NoticeKind,
     };
     use pi_ecs_schedule::{
-        inter_frame::NoticeRoute, notification_reader::RemovedReader, spawn::Spawn,
+        insert::Insert, inter_frame::NoticeRoute, notification_reader::RemovedReader,
     };
     struct First;
     impl Component for First {
@@ -179,8 +178,8 @@ fn dispatch_barrier_routes_removed_then_propagates_output_and_added() {
     let mut flow = SystemFlow::new();
     let start = flow
         .register(SystemBuilder::new(
-            |mut spawn: Spawn<'_, ComponentValue<First>>| {
-                drop(spawn.spawn(ComponentValue(First)).unwrap());
+            |mut insert: Insert<'_, ComponentValue<First>>| {
+                drop(insert.insert(ComponentValue(First)).unwrap());
             },
         ))
         .unwrap();
@@ -200,11 +199,11 @@ fn dispatch_barrier_routes_removed_then_propagates_output_and_added() {
         .unwrap();
     flow.register_shared(SystemBuilder::<
         _,
-        PortSignature<Spawn<'static, ComponentValue<Second>>>,
+        PortSignature<Insert<'static, ComponentValue<Second>>>,
     >::new(PortFunction::<_, SharedInput<Batch>, ()>::new(
-        |batch: &Batch, mut spawn: Spawn<'_, ComponentValue<Second>>| {
+        |batch: &Batch, mut insert: Insert<'_, ComponentValue<Second>>| {
             assert_eq!(batch.0, [42]);
-            drop(spawn.spawn(ComponentValue(Second)).unwrap());
+            drop(insert.insert(ComponentValue(Second)).unwrap());
             None
         },
     )))

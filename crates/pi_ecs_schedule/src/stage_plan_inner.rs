@@ -1,15 +1,14 @@
 //! 阶段计划配对芯；冲突图与排序复用 pi_graph，不自行实现邻接或 Kahn。
 impl StagePlan {
-    #[cfg(feature = "rc")]
     pub(super) fn strict_relation_inner(
         _logical: &pi_ecs_core::access::OrderingArchetypes,
         _earlier: &[pi_ecs_core::access::OrderingAccess],
         _later: &[pi_ecs_core::access::OrderingAccess],
-    ) -> Result<super::OrderingRelation, pi_ecs_core::error::EcsError> {
+    ) -> Result<super::OrderingRelation, pi_ecs_types::error::EcsError> {
         let (forward, backward, excludes, _) = Self::relation_flags(_logical, _earlier, _later);
         match (forward, backward, excludes) {
-            (true, true, _) => Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::InvalidState,
+            (true, true, _) => Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "帧间系统存在双向访问依赖",
             )),
             (true, false, _) | (false, false, true) => Ok(super::OrderingRelation::EarlierFirst),
@@ -103,8 +102,8 @@ impl StagePlan {
             if notice {
                 return true;
             }
-            if matches!(w.structure, StructuralAccess::Spawn { .. }) {
-                return StagePlan::spawn_target_precedes_inner(writer, reader);
+            if matches!(w.structure, StructuralAccess::Insert { .. }) {
+                return StagePlan::insert_target_precedes_inner(writer, reader);
             }
             if let StructuralAccess::Alter { added, removed } = &w.structure {
                 let affected = |range: &[usize]| {
@@ -204,7 +203,9 @@ impl StagePlan {
             .any(|b| _earlier.iter().any(|a| precedes(b, a)));
         let excludes = _earlier.iter().any(writes_structure)
             || _later.iter().any(writes_structure)
-            || _earlier.iter().any(|a| _later.iter().any(|b| excludes(a, b)));
+            || _earlier
+                .iter()
+                .any(|a| _later.iter().any(|b| excludes(a, b)));
         (forward, backward, excludes, both_structural)
     }
 }
@@ -217,7 +218,7 @@ mod relation_tests {
 
     #[test]
     fn resolved_plan_orders_tick_writes_only_in_overlapping_ranges() {
-        use pi_ecs_core::entity::ArchetypeId;
+        use pi_ecs_types::entity::ArchetypeId;
         let make = || ResolvedAccess {
             resources: Box::new([]),
             multi_resources: Box::new([]),
@@ -228,12 +229,12 @@ mod relation_tests {
             structure: None,
         };
         let a = ArchetypeId {
-            table: pi_ecs_core::entity::TableId(0),
-            variant: pi_ecs_core::entity::VariantId(0),
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
         };
         let b = ArchetypeId {
-            table: pi_ecs_core::entity::TableId(0),
-            variant: pi_ecs_core::entity::VariantId(1),
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(1),
         };
         let mut reader = make();
         reader.tick_reads = vec![ResolvedValueAccess {
@@ -295,10 +296,7 @@ mod relation_tests {
         };
         let add_b = add(Box::new([a]), b);
         let add_a = add(Box::new([]), a);
-        #[cfg(feature = "rc")]
         let logical = StagePlan::ordering_archetypes(&mut world, &[&add_b, &add_a]).unwrap();
-        #[cfg(not(feature = "rc"))]
-        let logical = StagePlan::ordering_archetypes(&world, &[&add_b, &add_a]).unwrap();
         assert_eq!(
             logical
                 .components
@@ -340,6 +338,54 @@ mod relation_tests {
             targets: Box::new([]),
         }
     }
+
+    #[test]
+    fn container_types_follow_normal_value_and_removed_dependencies() {
+        use pi_ecs_core::{
+            component::StoragePolicy,
+            entity_container::{EntityList, EntityQueue},
+            world::World,
+        };
+        let mut world = World::new().unwrap();
+        let list = world
+            .register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        let other_list = world
+            .register_component::<EntityList<u32>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        let queue = world
+            .register_component::<EntityQueue<()>>(StoragePolicy::SparseOnly)
+            .unwrap();
+        world.finish_registration().unwrap();
+        let logical = OrderingArchetypes {
+            components: Box::new([Box::new([list, other_list, queue])]),
+        };
+        let mut writer = access();
+        writer.declaration.components = Box::new([(list, AccessMode::Write)]);
+        let relation = |other: &OrderingAccess| {
+            StagePlan::relation(
+                &logical,
+                std::slice::from_ref(&writer),
+                std::slice::from_ref(other),
+            )
+        };
+        for component in [other_list, queue] {
+            let mut other = access();
+            other.declaration.components = Box::new([(component, AccessMode::Write)]);
+            assert!(matches!(relation(&other), OrderingRelation::Independent));
+            other.declaration.components = Box::new([]);
+            other.declaration.observations = Box::new([(component, NoticeKind::Removed)]);
+            assert!(matches!(relation(&other), OrderingRelation::Independent));
+        }
+        let mut same = access();
+        same.declaration.components = Box::new([(list, AccessMode::Read)]);
+        assert!(matches!(relation(&same), OrderingRelation::EarlierFirst));
+        same.declaration.components = Box::new([]);
+        same.declaration.observations = Box::new([(list, NoticeKind::Removed)]);
+        assert!(matches!(relation(&same), OrderingRelation::EarlierFirst));
+        world.close().unwrap();
+    }
+
     // Seam: 阶段逻辑排序输出永久槽号，孤立系统保留，写者先于读者。
     #[test]
     fn ordering_plan_maps_slots_and_preserves_independent_systems() {
@@ -637,18 +683,18 @@ impl StagePlan {
     pub(super) fn ordering_archetypes_inner(
         world: pi_ecs_core::world::WorldRef<'_>,
         trees: &[&pi_ecs_core::access::AccessTree],
-    ) -> Result<pi_ecs_core::access::OrderingArchetypes, pi_ecs_core::error::EcsError> {
+    ) -> Result<pi_ecs_core::access::OrderingArchetypes, pi_ecs_types::error::EcsError> {
         use pi_ecs_core::{
             access::{AccessDeclaration, AccessTree, OrderingArchetypes, StructuralAccess},
             component::ComponentId,
-            error::{classified_error, ErrorKind},
         };
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         use std::collections::BTreeSet;
 
         fn collect<'a>(
             tree: &'a AccessTree,
             alters: &mut Vec<&'a AccessDeclaration>,
-            spawns: &mut Vec<&'a [ComponentId]>,
+            inserts: &mut Vec<&'a [ComponentId]>,
         ) {
             match tree {
                 AccessTree::Leaf(declaration)
@@ -657,13 +703,13 @@ impl StagePlan {
                     alters.push(declaration)
                 }
                 AccessTree::Leaf(declaration) => {
-                    if let StructuralAccess::Spawn { components, .. } = &declaration.structure {
-                        spawns.push(components);
+                    if let StructuralAccess::Insert { components, .. } = &declaration.structure {
+                        inserts.push(components);
                     }
                 }
                 AccessTree::Together(children) | AccessTree::Exclusive(children) => {
                     for child in children {
-                        collect(child, alters, spawns);
+                        collect(child, alters, inserts);
                     }
                 }
             }
@@ -683,14 +729,14 @@ impl StagePlan {
             combinations.push(components);
         }
         let mut alters = Vec::new();
-        let mut spawns = Vec::new();
+        let mut inserts = Vec::new();
         for tree in trees {
-            collect(tree, &mut alters, &mut spawns);
+            collect(tree, &mut alters, &mut inserts);
         }
-        if !spawns.is_empty() {
-            Self::seed_spawn_targets_inner(
+        if !inserts.is_empty() {
+            Self::seed_insert_targets_inner(
                 tables,
-                &spawns,
+                &inserts,
                 &mut counts,
                 &mut known,
                 &mut combinations,
@@ -748,12 +794,12 @@ impl StagePlan {
     }
 }
 impl StagePlan {
-    pub(super) fn spawn_target_precedes_inner(
+    pub(super) fn insert_target_precedes_inner(
         _writer: &pi_ecs_core::access::OrderingAccess,
         _reader: &pi_ecs_core::access::OrderingAccess,
     ) -> bool {
         use pi_ecs_core::access::{AccessMode, StructuralAccess};
-        let StructuralAccess::Spawn { components, .. } = &_writer.declaration.structure else {
+        let StructuralAccess::Insert { components, .. } = &_writer.declaration.structure else {
             return false;
         };
         let overlaps = |range: &[usize]| _writer.targets.iter().any(|id| range.contains(id));
@@ -768,27 +814,27 @@ impl StagePlan {
                     .any(|id| components.binary_search(id).is_ok())))
     }
 
-    pub(super) fn seed_spawn_targets_inner(
-        _tables: &[pi_ecs_core::table::TableLayout],
-        _spawns: &[&[pi_ecs_core::component::ComponentId]],
+    pub(super) fn seed_insert_targets_inner(
+        _tables: &[pi_ecs_storage::table::TableLayout],
+        _inserts: &[&[pi_ecs_core::component::ComponentId]],
         _counts: &mut [usize],
         _known: &mut std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>,
         _combinations: &mut Vec<Box<[pi_ecs_core::component::ComponentId]>>,
-    ) -> Result<(), pi_ecs_core::error::EcsError> {
-        for target in _spawns {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
+        for target in _inserts {
             Self::insert_ordering_target(_tables, target, _counts, _known, _combinations)?;
         }
         Ok(())
     }
 
     fn insert_ordering_target(
-        tables: &[pi_ecs_core::table::TableLayout],
+        tables: &[pi_ecs_storage::table::TableLayout],
         target: &[pi_ecs_core::component::ComponentId],
         counts: &mut [usize],
         known: &mut std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>,
         combinations: &mut Vec<Box<[pi_ecs_core::component::ComponentId]>>,
-    ) -> Result<(), pi_ecs_core::error::EcsError> {
-        use pi_ecs_core::error::{classified_error, ErrorKind};
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
+        use pi_ecs_types::error::{classified_error, ErrorKind};
         if known.contains(target) {
             return Ok(());
         }

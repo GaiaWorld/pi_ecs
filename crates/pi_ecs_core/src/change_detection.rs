@@ -1,8 +1,9 @@
 //! 按订阅启用的变化时钟及可变访问；不是模拟帧号。
 #[path = "change_detection_inner.rs"]
 mod change_detection_inner;
-use crate::{component::ComponentId, entity::Entity};
+use crate::component::ComponentId;
 pub use pi_ecs_types::change_detection::{ChangeTick, ChangeWindow, TrackingDemand};
+use pi_ecs_types::entity::Entity;
 use std::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
@@ -31,7 +32,7 @@ impl ChangeMarker<'_> {
     /// marked 为当前写对象独占保存的去重位，首次为 false；不得跨对象共享或在标记后复位。
     /// 首次按原需求更新 changed 并追加通知，成功后置 true；已为 true 无动作，不改 added 或分配 tick。
     /// 自定义策略在暴露普通可写引用前调用，受控修改在成功后返回前调用；拒绝/空操作不调用。
-    /// RC 的 Changed 追加失败在展开中局部标停，不回滚已发生修改；不能标记其他组件。
+    /// 的 Changed 追加失败在展开中局部标停，不回滚已发生修改；不能标记其他组件。
     pub fn set_changed(&mut self, marked: &mut bool) {
         self.marker_set_changed_inner(marked)
     }
@@ -59,8 +60,7 @@ pub(crate) enum ChangeTarget<'a> {
 pub(crate) struct NoticeWrite<'a> {
     /// 共享冻结目录；追加只短借本组件 Changed 流，不恢复整份 &mut Notifications。
     pub(crate) notifications: &'a crate::notification::Notifications,
-    /// 与通知目录同源；RC 追加展开时局部标停，不等待外层会话退出。
-    #[cfg(feature = "rc")]
+    /// 与通知目录同源；追加展开时局部标停，不等待外层会话退出。
     pub(crate) access: &'a crate::world::AccessState,
     /// 目标组件；必须是本次写声明覆盖的组件。
     pub(crate) component: ComponentId,
@@ -105,7 +105,7 @@ impl<T> DerefMut for Mut<'_, T> {
         Self::deref_mut_inner(self)
     }
 }
-// 新增组件按需求同时设置 added/changed 并登记相应通知；despawn 对实际组件记录 Removed。
+// 新增组件按需求同时设置 added/changed 并登记相应通知；delete 对实际组件记录 Removed。
 // 同一 Mut 的可写解引用和显式标记共用一次登记；重新取得 Mut 可产生新记录。
 // 动态启用/重新启用某项 tick：现存值对应槽初始化为维护时刻，保守视为变化。
 // 不补发历史通知，新 Reader 仍从流尾开始。

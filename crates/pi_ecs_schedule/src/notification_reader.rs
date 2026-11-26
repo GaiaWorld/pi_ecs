@@ -1,10 +1,8 @@
 //! 独立通知参数，不是 QueryFilter；每参数实例有独立订阅进度。
 #[path = "notification_reader_inner.rs"]
 pub(crate) mod notification_reader_inner;
-use pi_ecs_core::{
-    error::EcsError,
-    notification::{NoticeBatch, NoticeSubscription, Notifications},
-};
+use pi_ecs_core::notification::{NoticeBatch, NoticeSubscription, Notifications};
+use pi_ecs_types::error::EcsError;
 use std::marker::PhantomData;
 /// Added 通知读取参数；只启用对应通知，不强制开启活组件 tick。
 /// 只提供发生通知的完整 Entity/时间，点查得到当前值而非历史快照。
@@ -70,7 +68,6 @@ pub struct RemovedReader<'a, T: pi_ecs_core::component::Component> {
     /// 参数长期状态中的独立订阅游标，短借用阻止重复并发消费。
     pub(crate) subscription: &'a mut NoticeSubscription,
     /// 内置旧值读取需要所属 World；普通组件也通过同一入口校验。
-    #[cfg(feature = "rc")]
     pub(crate) world: pi_ecs_core::unsafe_world_cell::UnsafeWorldCell<'a>,
     /// 类型与订阅组件必须一致，由 SystemParam 初始化校验。
     pub(crate) marker: PhantomData<fn() -> T>,
@@ -89,17 +86,16 @@ impl<T: pi_ecs_core::component::Component> RemovedReader<'_, T> {
 
     /// 全 World，从订阅尾起的未读记录；固定批次上界，next 返回即消费，早停保留剩余。
     /// 类型校验失败不推进；旧值只读引用存活期间不得回收。
-    #[cfg(feature = "rc")]
     pub fn read(&mut self) -> Result<pi_ecs_core::notification::RemovedBatch<'_, T>, EcsError> {
         Self::removed_read_inner(self)
     }
 }
 // 配置为 ()，初始化从流尾订阅，恢复历史游标；无 ack/peek/自动重试或去重。
 // 全部 Reader 监听全 World；阶段前可注销，最后订阅注销后该流不再推送。
-// 三种 Reader 的 RC SystemParam 初始化/准备/fetch/注销声明均见 system_param_impls.rs。
+// 三种 Reader 的 SystemParam 初始化/准备/fetch/注销声明均见 system_param_impls.rs。
 // 配置与运行上下文沿统一参数协议传递，配对芯尚未实现，不提供伪造业务参数的构造器。
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -114,7 +110,7 @@ mod tests {
         component::{Component, PlainAccess, StoragePolicy},
         world::World,
     };
-    use std::{cell::Cell, num::NonZeroU64, rc::Rc};
+    use std::{cell::Cell, num::NonZeroU32, rc::Rc};
 
     struct Tag;
 
@@ -140,17 +136,17 @@ mod tests {
             })
             .unwrap();
 
-        let mut spawn = |world: &mut World| {
+        let mut insert = |world: &mut World| {
             let values = ComponentValue(Tag);
             let owned = world
-                .spawn(pi_ecs_core::entity::AllocationDomain(0), values)
+                .insert(pi_ecs_types::entity::AllocationDomain(0), values)
                 .unwrap();
             let entity = owned.entity();
             let _ = owned.forget();
             entity
         };
 
-        let first = spawn(&mut world);
+        let first = insert(&mut world);
         {
             let mut reader = AddedReader::<Tag> {
                 notifications: world.notifications(),
@@ -160,7 +156,7 @@ mod tests {
             let mut batch = reader.read().unwrap();
             assert_eq!(batch.next().unwrap().entity, first);
         }
-        let _second = spawn(&mut world);
+        let _second = insert(&mut world);
         {
             let mut reader = AddedReader::<Tag> {
                 notifications: world.notifications(),
@@ -216,7 +212,7 @@ mod tests {
 
         let values = ComponentValue(Tag);
         let owned = world
-            .spawn(pi_ecs_core::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let _ = owned.forget();
 
@@ -260,7 +256,7 @@ mod tests {
 
         let values = ComponentValue(Tag);
         let owned = world
-            .spawn(pi_ecs_core::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let _ = owned.forget();
 
@@ -283,7 +279,7 @@ mod tests {
             access,
             ChangeWindow {
                 last_run: None,
-                this_run: ChangeTick::new(NonZeroU64::new(2).unwrap()),
+                this_run: ChangeTick::new(NonZeroU32::new(2).unwrap()),
             },
         )
         .unwrap();
@@ -320,7 +316,7 @@ mod tests {
 
         let values = ComponentValue(Tag);
         let owned = world
-            .spawn(pi_ecs_core::entity::AllocationDomain(0), values)
+            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
             .unwrap();
         let entity = owned.entity();
         let _ = owned.forget();
@@ -335,7 +331,7 @@ mod tests {
             assert!(reader.is_empty().unwrap());
         }
 
-        assert!(unsafe { world.despawn(entity) }.unwrap());
+        assert!(unsafe { world.delete(entity) }.unwrap());
         world.flush_destruction().unwrap();
 
         {

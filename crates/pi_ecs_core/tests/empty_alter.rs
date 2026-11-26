@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 
 use std::{
     any::TypeId,
@@ -10,11 +9,10 @@ use pi_ecs_core::{
     alter::AlterState,
     bundle::{Bundle, BundleContext, BundleWriter, ComponentValue, SystemBundle},
     component::{Component, PlainAccess, StoragePolicy},
-    entity::AllocationDomain,
-    error::EcsError,
     notification::NoticeKind,
     world::World,
 };
+use pi_ecs_types::{entity::AllocationDomain, error::EcsError};
 
 struct Seed;
 impl Component for Seed {
@@ -46,7 +44,7 @@ fn empty_alter_rejects_a_bundle_that_writes_a_component() {
         .register_component::<Seed>(StoragePolicy::SparseOnly)
         .unwrap();
     world.finish_registration().unwrap();
-    let entity = world.spawn(AllocationDomain(0), ()).unwrap().forget();
+    let entity = world.insert(AllocationDomain(0), ()).unwrap().forget();
     let mut state = AlterState::new(&world, &[], &[]).unwrap();
 
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -54,7 +52,7 @@ fn empty_alter_rejects_a_bundle_that_writes_a_component() {
     }));
     let stopped = world.is_stopped();
     // SAFETY: The test owns the initial strong transferred by forget.
-    unsafe { world.despawn(entity).unwrap() };
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 
     assert!(
@@ -87,7 +85,7 @@ fn valid_empty_alter_consumes_bundle_without_republishing_or_advancing_tick() {
         .unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(AllocationDomain(0), ComponentValue(Seed))
+        .insert(AllocationDomain(0), ComponentValue(Seed))
         .unwrap()
         .forget();
     let mut added = world.subscribe_notice(seed, NoticeKind::Added).unwrap();
@@ -128,6 +126,6 @@ fn valid_empty_alter_consumes_bundle_without_republishing_or_advancing_tick() {
     world.unsubscribe_notice(changed).unwrap();
     world.unsubscribe_notice(removed).unwrap();
     // SAFETY: The test owns the initial strong transferred by forget.
-    unsafe { world.despawn(entity).unwrap() };
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 }

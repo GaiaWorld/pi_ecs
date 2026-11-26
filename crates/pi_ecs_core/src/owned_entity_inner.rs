@@ -2,9 +2,12 @@
 fn array_get<const N: usize>(
     values: &[Entity; N],
     index: usize,
-) -> Result<Entity, crate::error::EcsError> {
+) -> Result<Entity, pi_ecs_types::error::EcsError> {
     values.get(index).copied().ok_or_else(|| {
-        crate::error::classified_error(crate::error::ErrorKind::InvalidInput, "数组位置越界")
+        pi_ecs_types::error::classified_error(
+            pi_ecs_types::error::ErrorKind::InvalidInput,
+            "数组位置越界",
+        )
     })
 }
 impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
@@ -12,19 +15,18 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
         _value: &mut crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T>,
         _index: usize,
         _target: &OwnedEntity<'w>,
-    ) -> Result<(), crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         {
             if array_stopped(_value.access) {
-                return Err(crate::error::classified_error(
-                    crate::error::ErrorKind::InvalidState,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidState,
                     "World 已停止",
                 ));
             }
             array_get(&_value.value.entities, _index)?;
-            if _value.world_identity != _target.world_identity {
-                return Err(crate::error::classified_error(
-                    crate::error::ErrorKind::InvalidInput,
+            if !std::ptr::eq(_value.entities, _target.entities) {
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidInput,
                     "来源 World 不符",
                 ));
             }
@@ -39,7 +41,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
                 store.acquire_weak(_target.entity)
             };
             if let Err(error) = acquired {
-                if *error.current_context() == crate::error::ErrorKind::ResourceExhausted {
+                if *error.current_context() == pi_ecs_types::error::ErrorKind::ResourceExhausted {
                     return Err(error);
                 }
                 invariant_failure(_value.access);
@@ -62,11 +64,6 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
             array_mark(&mut _value.marker, &mut _value.marked, _value.access);
             Ok(())
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (_value, _index, _target);
-            todo!("编号：T53，尚未实现， 非 RC 弱数组替换延期")
-        }
     }
 }
 
@@ -74,7 +71,7 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesRef<'_, 'w, N, T>
     pub(crate) fn strong_ref_get(
         _v: &crate::owned_entity::StrongEntitiesRef<'_, '_, N, T>,
         _index: usize,
-    ) -> Result<Entity, crate::error::EcsError> {
+    ) -> Result<Entity, pi_ecs_types::error::EcsError> {
         array_get(&_v.value.entities, _index)
     }
 }
@@ -82,11 +79,10 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesRef<'_, 'w, N, T>
     pub(crate) fn strong_ref_get_owned(
         _v: &crate::owned_entity::StrongEntitiesRef<'_, 'w, N, T>,
         _index: usize,
-    ) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
+    ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         let entity = array_get(&_v.value.entities, _index)?;
         // 临时借用并不拥有槽责任；ManuallyDrop 防止错误地交还原位置责任。
         let source = std::mem::ManuallyDrop::new(OwnedEntity {
-            world_identity: _v.world_identity,
             entity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
@@ -99,7 +95,7 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>
     pub(crate) fn strong_mut_get(
         _v: &crate::owned_entity::StrongEntitiesMut<'_, '_, N, T>,
         _index: usize,
-    ) -> Result<Entity, crate::error::EcsError> {
+    ) -> Result<Entity, pi_ecs_types::error::EcsError> {
         array_get(&_v.value.entities, _index)
     }
 }
@@ -107,10 +103,9 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>
     pub(crate) fn strong_mut_get_owned(
         _v: &crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>,
         _index: usize,
-    ) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
+    ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         crate::owned_entity::StrongEntitiesRef {
             value: _v.value,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -122,7 +117,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T> {
     pub(crate) fn weak_ref_get(
         _v: &crate::owned_entity::WeakEntitiesRef<'_, '_, N, T>,
         _index: usize,
-    ) -> Result<Entity, crate::error::EcsError> {
+    ) -> Result<Entity, pi_ecs_types::error::EcsError> {
         array_get(&_v.value.entities, _index)
     }
 }
@@ -130,13 +125,12 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T> {
     pub(crate) fn weak_ref_upgrade(
         _v: &crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T>,
         _index: usize,
-    ) -> Result<Option<OwnedEntity<'w>>, crate::error::EcsError> {
+    ) -> Result<Option<OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         let entity = array_get(&_v.value.entities, _index)?;
-        #[cfg(feature = "rc")]
         {
             if array_stopped(_v.access) {
-                return Err(crate::error::classified_error(
-                    crate::error::ErrorKind::InvalidState,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidState,
                     "World 已停止",
                 ));
             }
@@ -155,23 +149,17 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T> {
                 }
             };
             if let Err(error) = acquired {
-                if *error.current_context() == crate::error::ErrorKind::ResourceExhausted {
+                if *error.current_context() == pi_ecs_types::error::ErrorKind::ResourceExhausted {
                     return Err(error);
                 }
                 invariant_failure(_v.access);
             }
             Ok(Some(OwnedEntity {
-                world_identity: _v.world_identity,
                 entity,
                 entities: _v.entities,
                 pending_destruction: _v.pending_destruction,
                 access: _v.access,
             }))
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = entity;
-            todo!("编号：T54，尚未实现， 非 RC 弱数组升级延期")
         }
     }
 }
@@ -179,7 +167,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
     pub(crate) fn weak_mut_get(
         _v: &crate::owned_entity::WeakEntitiesMut<'_, '_, N, T>,
         _index: usize,
-    ) -> Result<Entity, crate::error::EcsError> {
+    ) -> Result<Entity, pi_ecs_types::error::EcsError> {
         array_get(&_v.value.entities, _index)
     }
 }
@@ -187,10 +175,9 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
     pub(crate) fn weak_mut_upgrade(
         _v: &crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T>,
         _index: usize,
-    ) -> Result<Option<OwnedEntity<'w>>, crate::error::EcsError> {
+    ) -> Result<Option<OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         crate::owned_entity::WeakEntitiesRef {
             value: _v.value,
-            world_identity: _v.world_identity,
             entities: _v.entities,
             pending_destruction: _v.pending_destruction,
             access: _v.access,
@@ -199,10 +186,10 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
     }
 }
 use crate::{
-    entity::Entity,
     entity_container::EntityInsertError,
     owned_entity::{OwnedEntity, StrongEntitiesMut},
 };
+use pi_ecs_types::entity::Entity;
 impl<'w> OwnedEntity<'w> {
     pub(crate) fn entity_inner(value: &OwnedEntity<'w>) -> Entity {
         value.entity
@@ -217,7 +204,6 @@ impl<'w> OwnedEntity<'w> {
 }
 impl<'w> OwnedEntity<'w> {
     pub(crate) fn drop_inner(value: &mut OwnedEntity<'w>) {
-        #[cfg(feature = "rc")]
         {
             let released = match value.entities.try_borrow_mut() {
                 Ok(mut entities) => entities.release_strong(value.entity),
@@ -230,25 +216,15 @@ impl<'w> OwnedEntity<'w> {
                 Err(_) => invariant_failure(value.access),
             }
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = value;
-            todo!("编号：T55，尚未实现， 非 RC OwnedEntity 释放后端延期")
-        }
     }
 }
 impl<'w> OwnedEntity<'w> {
     pub(crate) fn try_clone_inner(
         value: &OwnedEntity<'w>,
-    ) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         {
-            use crate::error::{classified_error, ErrorKind};
-            // Cell::replace 只瞬时替换，不调用业务代码或借用身份表。
-            let mode = value.access.mode.replace(crate::world::AccessMode::Idle);
-            let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-            value.access.mode.set(mode);
-            if stopped {
+            use pi_ecs_types::error::{classified_error, ErrorKind};
+            if value.access.is_stopped() {
                 return Err(classified_error(ErrorKind::InvalidState, "World 已停止"));
             }
             let acquired = match value.entities.try_borrow_mut() {
@@ -262,28 +238,17 @@ impl<'w> OwnedEntity<'w> {
                 invariant_failure(value.access);
             }
             Ok(OwnedEntity {
-                world_identity: value.world_identity,
                 entity: value.entity,
                 entities: value.entities,
                 pending_destruction: value.pending_destruction,
                 access: value.access,
             })
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = value;
-            todo!("编号：T56，尚未实现， 非 RC OwnedEntity 增持后端延期")
-        }
     }
 }
-#[cfg(feature = "rc")]
 fn array_stopped(access: &crate::world::AccessState) -> bool {
-    let mode = access.mode.replace(crate::world::AccessMode::Idle);
-    let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-    access.mode.set(mode);
-    stopped
+    access.is_stopped()
 }
-#[cfg(feature = "rc")]
 fn array_mark(
     marker: &mut crate::change_detection::ChangeMarker<'_>,
     marked: &mut bool,
@@ -293,16 +258,15 @@ fn array_mark(
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                self.0.mode.set(crate::world::AccessMode::Stopped);
+                self.0.stop();
             }
         }
     }
     let _guard = Stop(access);
     marker.set_changed(marked);
 }
-#[cfg(feature = "rc")]
 fn invariant_failure(access: &crate::world::AccessState) -> ! {
-    access.mode.set(crate::world::AccessMode::Stopped);
+    access.stop();
     #[cfg(test)]
     if std::env::var_os("PI_ECS_ARRAY_ABORT_CASE").is_some() && array_stopped(access) {
         eprintln!("owned-array-stopped-before-abort");
@@ -310,16 +274,16 @@ fn invariant_failure(access: &crate::world::AccessState) -> ! {
     std::process::abort()
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod owned_entity_batch {
     use super::*;
     use crate::{
         destruction::PendingDestruction,
-        entity::{AllocationDomain, EntityLocation},
         entity_store::{EntityIdentityStore, EntityStore},
         world::{AccessMode, AccessState},
     };
-    use std::cell::{Cell, RefCell};
+    use pi_ecs_types::entity::{AllocationDomain, EntityLocation};
+    use std::cell::Cell;
 
     // 字段级合法夹具：分配产生初始 strong=1，该责任直接交给 OwnedEntity。
     // 无组件/节点/业务值；所有字段正常析构，不进入尚未实现的 World::Drop。
@@ -331,14 +295,12 @@ mod owned_entity_batch {
     impl Fields {
         fn new() -> Self {
             Self {
-                entities: RefCell::new(EntityStore::new(1).unwrap()),
+                entities: EntityStore::new(1).unwrap().into(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
                 },
-                access: AccessState {
-                    mode: Cell::new(AccessMode::Idle),
-                },
+                access: AccessState::new(),
             }
         }
         fn allocate(&self) -> OwnedEntity<'_> {
@@ -351,13 +313,12 @@ mod owned_entity_batch {
                         0,
                         0,
                         0,
-                        crate::entity::TableId(0),
-                        crate::entity::VariantId(0),
+                        pi_ecs_types::entity::TableId(0),
+                        pi_ecs_types::entity::VariantId(0),
                     ),
                 )
                 .unwrap();
             OwnedEntity {
-                world_identity: 17,
                 entity,
                 entities: &self.entities,
                 pending_destruction: &self.pending,
@@ -377,14 +338,14 @@ mod owned_entity_batch {
         let mut subscriptions = pi_slotmap::SlotMap::with_key();
         subscriptions.insert(SubscriptionState {
             stream: (component, NoticeKind::Changed),
-            next: Cell::new(0),
+            next: crate::notification::NoticeCursor::new(0),
         });
         let notices = Notifications {
             subscriptions,
             components: vec![ComponentNoticeStreams {
                 added: None,
                 removed: None,
-                changed: Some(RefCell::new(NoticeStream {
+                changed: Some(crate::notification::NoticeLock::new(NoticeStream {
                     headers: Default::default(),
                     range: NoticeStreamRange {
                         first: NoticeSequence(0),
@@ -401,8 +362,8 @@ mod owned_entity_batch {
             changed_notice: true,
             ..Default::default()
         };
-        let original = ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
-        let tick = ChangeTick::new(std::num::NonZeroU64::new(8).unwrap());
+        let original = ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
+        let tick = ChangeTick::new(std::num::NonZeroU32::new(8).unwrap());
         let mut added = Some(original);
         let mut changed = Some(original);
         let mut strong = StrongEntities::<1> {
@@ -428,7 +389,6 @@ mod owned_entity_batch {
         };
         let mut view = StrongEntitiesMut {
             value: &mut strong,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -477,7 +437,6 @@ mod owned_entity_batch {
         };
         let mut view = WeakEntitiesMut {
             value: &mut weak,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -501,7 +460,6 @@ mod owned_entity_batch {
             .release_weak(weak.entities[0])
             .unwrap());
         drop(OwnedEntity {
-            world_identity: 17,
             entity: strong.entities[0],
             entities: &fields.entities,
             pending_destruction: &fields.pending,
@@ -527,20 +485,19 @@ mod owned_entity_batch {
             fields.entities.borrow_mut().release_strong(entity).unwrap();
         }
         if case.ends_with("invalid") {
-            use crate::entity::{Key, KeyData};
+            use pi_ecs_types::entity::{Key, KeyData};
             head.entities[0] = Entity::from(KeyData::new(
                 entity.data().index(),
                 entity.data().version() + 2,
             ));
         }
-        let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
+        let tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
         let mut ticks = crate::resource::ResourceTicks {
             added: tick,
             changed: tick,
         };
         let mut view = StrongEntitiesMut {
             value: &mut head,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -567,7 +524,6 @@ mod owned_entity_batch {
             };
             let read = crate::owned_entity::WeakEntitiesRef {
                 value: &weak,
-                world_identity: 17,
                 entities: &fields.entities,
                 pending_destruction: &fields.pending,
                 access: &fields.access,
@@ -621,21 +577,19 @@ mod owned_entity_batch {
         let owner = fields.allocate();
         let entity = owner.entity();
         let foreign_fields = Fields::new();
-        let mut foreign = foreign_fields.allocate();
-        foreign.world_identity = 99;
+        let foreign = foreign_fields.allocate();
         let mut head = WeakEntities::<1> {
             entities: [Entity::default()],
             marker: std::marker::PhantomData,
         };
-        let tick = ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
-        let later = ChangeTick::new(std::num::NonZeroU64::new(8).unwrap());
+        let tick = ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
+        let later = ChangeTick::new(std::num::NonZeroU32::new(8).unwrap());
         let mut ticks = crate::resource::ResourceTicks {
             added: tick,
             changed: tick,
         };
         let mut view = WeakEntitiesMut {
             value: &mut head,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -653,7 +607,7 @@ mod owned_entity_batch {
         let error = view.replace_from(0, &owner).unwrap_err();
         assert_eq!(
             *error.current_context(),
-            crate::error::ErrorKind::ResourceExhausted
+            pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         assert_eq!(view.get(0).unwrap(), Entity::default());
         assert_eq!(fields.entities.borrow().counts(entity), Some((1, u32::MAX)));
@@ -671,14 +625,13 @@ mod owned_entity_batch {
         drop(view);
         assert_eq!(ticks.changed, tick);
         assert_eq!(ticks.added, tick);
-        fields.access.mode.set(AccessMode::Idle);
+        fields.access.mode.set_for_test(AccessMode::Idle);
         let mut strong = StrongEntities::<1> {
             entities: [owner.forget()],
             marker: std::marker::PhantomData,
         };
         let mut view = StrongEntitiesMut {
             value: &mut strong,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -689,7 +642,6 @@ mod owned_entity_batch {
             marked: false,
         };
         let rejected = view.replace(0, foreign).err().unwrap();
-        assert_eq!(rejected.value.world_identity, 99);
         assert!(!view.marked);
         drop(rejected);
         fields.entities.borrow_mut().slots[0]
@@ -699,7 +651,7 @@ mod owned_entity_batch {
         let error = view.get_owned(0).err().unwrap();
         assert_eq!(
             *error.current_context(),
-            crate::error::ErrorKind::ResourceExhausted
+            pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         assert_eq!(fields.entities.borrow().counts(entity), Some((u32::MAX, 0)));
         fields.entities.borrow_mut().slots[0]
@@ -717,7 +669,6 @@ mod owned_entity_batch {
         drop(view);
         assert_eq!(ticks.changed, tick);
         drop(OwnedEntity {
-            world_identity: 17,
             entity,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
@@ -728,8 +679,8 @@ mod owned_entity_batch {
 
     #[test]
     fn owned_array_batch_weak_replace_prepares_first_and_dead_last_weak_is_deferred() {
-        use crate::entity::Key;
         use crate::{change_detection::*, owned_entity::*};
+        use pi_ecs_types::entity::Key;
         let fields = Fields::new();
         let first = fields.allocate();
         let entity = first.entity();
@@ -737,14 +688,13 @@ mod owned_entity_batch {
             entities: [Entity::default(); 2],
             marker: std::marker::PhantomData,
         };
-        let tick = ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
+        let tick = ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
         let mut ticks = crate::resource::ResourceTicks {
             added: tick,
             changed: tick,
         };
         let mut view = WeakEntitiesMut {
             value: &mut head,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -777,7 +727,6 @@ mod owned_entity_batch {
         drop(view);
         let shared = WeakEntitiesRef {
             value: &head,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -801,15 +750,14 @@ mod owned_entity_batch {
             entities: [owner.forget()],
             marker: std::marker::PhantomData,
         };
-        let original = ChangeTick::new(std::num::NonZeroU64::new(2).unwrap());
-        let changed = ChangeTick::new(std::num::NonZeroU64::new(7).unwrap());
+        let original = ChangeTick::new(std::num::NonZeroU32::new(2).unwrap());
+        let changed = ChangeTick::new(std::num::NonZeroU32::new(7).unwrap());
         let mut ticks = crate::resource::ResourceTicks {
             added: original,
             changed: original,
         };
         let mut view = StrongEntitiesMut {
             value: &mut head,
-            world_identity: 17,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
             access: &fields.access,
@@ -835,7 +783,6 @@ mod owned_entity_batch {
         drop((returned, extra));
         assert_eq!(fields.entities.borrow().counts(entity), Some((1, 0)));
         drop(OwnedEntity {
-            world_identity: 17,
             entity: head.entities[0],
             entities: &fields.entities,
             pending_destruction: &fields.pending,
@@ -858,7 +805,6 @@ mod owned_entity_batch {
         let acquired = {
             let view = StrongEntitiesRef {
                 value: &head,
-                world_identity: 17,
                 entities: &fields.entities,
                 pending_destruction: &fields.pending,
                 access: &fields.access,
@@ -871,7 +817,6 @@ mod owned_entity_batch {
         assert_eq!(fields.entities.borrow().counts(entity), Some((2, 0)));
         for entity in head.entities {
             drop(OwnedEntity {
-                world_identity: 17,
                 entity,
                 entities: &fields.entities,
                 pending_destruction: &fields.pending,
@@ -894,7 +839,7 @@ mod owned_entity_batch {
         let error = owned.try_clone().err().expect("停止态须拒绝");
         assert_eq!(
             *error.current_context(),
-            crate::error::ErrorKind::InvalidState
+            pi_ecs_types::error::ErrorKind::InvalidState
         );
         assert_eq!(borrow.counts(entity), Some((1, 0)));
         drop(borrow);
@@ -915,12 +860,12 @@ mod owned_entity_batch {
         let error = owned.try_clone().err().expect("满额须拒绝");
         assert_eq!(
             *error.current_context(),
-            crate::error::ErrorKind::ResourceExhausted
+            pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         assert_eq!(fields.entities.borrow().counts(entity), Some((u32::MAX, 0)));
         assert!(fields.pending.pending.is_empty());
         assert!(matches!(
-            fields.access.mode.replace(AccessMode::Idle),
+            fields.access.mode.get(),
             AccessMode::Idle
         ));
         fields.entities.borrow_mut().slots[0]
@@ -941,7 +886,6 @@ mod owned_entity_batch {
         assert!(fields.pending.pending.is_empty());
         // 接收 forget 交出的唯一责任，构造同域拥有值清偿；不是新增责任。
         let transferred = OwnedEntity {
-            world_identity: 17,
             entity,
             entities: &fields.entities,
             pending_destruction: &fields.pending,
@@ -987,7 +931,7 @@ mod owned_entity_batch {
                 .release_strong(owned.entity())
                 .unwrap());
         } else if case.ends_with("invalid") {
-            use crate::entity::{Key, KeyData};
+            use pi_ecs_types::entity::{Key, KeyData};
             let data = owned.entity.data();
             owned.entity = Entity::from(KeyData::new(data.index(), data.version() + 2));
         }
@@ -1101,7 +1045,6 @@ mod owned_entity_batch {
         let entity = owned.entity();
         let cloned = owned.try_clone().unwrap();
         assert_eq!(cloned.entity(), entity);
-        assert_eq!(cloned.world_identity, owned.world_identity);
         assert!(std::ptr::eq(cloned.entities, owned.entities));
         assert!(std::ptr::eq(
             cloned.pending_destruction,
@@ -1139,15 +1082,14 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>
         _index: usize,
         _value: OwnedEntity<'w>,
     ) -> Result<OwnedEntity<'w>, EntityInsertError<'w>> {
-        #[cfg(feature = "rc")]
         {
             if array_stopped(_target.access)
                 || _index >= N
-                || _value.world_identity != _target.world_identity
+                || !std::ptr::eq(_value.entities, _target.entities)
             {
                 return Err(EntityInsertError {
-                    error: crate::error::classified_error(
-                        crate::error::ErrorKind::InvalidInput,
+                    error: pi_ecs_types::error::classified_error(
+                        pi_ecs_types::error::ErrorKind::InvalidInput,
                         "数组替换拒绝：停止、越界或来源不符",
                     ),
                     value: _value,
@@ -1172,11 +1114,6 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>
             let old = std::mem::ManuallyDrop::into_inner(old);
             array_mark(&mut _target.marker, &mut _target.marked, _target.access);
             Ok(old)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (_target, _index, _value);
-            todo!("编号：T57，尚未实现， 非 RC 数组替换延期")
         }
     }
 }

@@ -1,12 +1,10 @@
 //! 内置输入同源校验、安装和未移交责任清偿。
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        entity::{AllocationDomain, EntityLocation},
-        world::World,
-    };
+    use crate::world::World;
+    use pi_ecs_types::entity::{AllocationDomain, EntityLocation};
 
     #[test]
     fn array_input_cross_world_and_repeated_weak_responsibility() {
@@ -16,20 +14,20 @@ mod tests {
             world.finish_registration().unwrap();
             let storage = world.storage.as_mut().unwrap();
             let row = storage
-                .table_mut(crate::entity::TableId(0))
+                .table_mut(pi_ecs_types::entity::TableId(0))
                 .unwrap()
                 .claim_row()
                 .unwrap();
-            let id = crate::entity::ArchetypeId {
-                table: crate::entity::TableId(0),
-                variant: crate::entity::VariantId(0),
+            let id = pi_ecs_types::entity::ArchetypeId {
+                table: pi_ecs_types::entity::TableId(0),
+                variant: pi_ecs_types::entity::VariantId(0),
             };
             let location = EntityLocation::from_parts(
                 0,
                 0,
                 row.index(),
-                crate::entity::TableId(0),
-                crate::entity::VariantId(0),
+                pi_ecs_types::entity::TableId(0),
+                pi_ecs_types::entity::VariantId(0),
             );
             let entity = world
                 .entities
@@ -38,7 +36,7 @@ mod tests {
                 .unwrap();
             storage.append_member(id, entity, row).unwrap();
             storage
-                .table_mut(crate::entity::TableId(0))
+                .table_mut(pi_ecs_types::entity::TableId(0))
                 .unwrap()
                 .publish_row(row, entity)
                 .unwrap();
@@ -47,7 +45,6 @@ mod tests {
         let entity = publish(&mut world);
         let foreign = publish(&mut other);
         let original = OwnedEntity {
-            world_identity: world.identity,
             entity,
             entities: &world.entities,
             pending_destruction: &world.pending_destruction,
@@ -56,7 +53,6 @@ mod tests {
         let first = original.try_clone().unwrap();
         // Keep the original externally owned responsibility until the assertions finish.
         let second = OwnedEntity {
-            world_identity: other.identity,
             entity: foreign,
             entities: &other.entities,
             pending_destruction: &other.pending_destruction,
@@ -83,17 +79,18 @@ mod tests {
 }
 use super::*;
 use crate::{
-    entity::Entity,
     entity_container::{EntityDeque, EntityList, EntityQueue},
-    error::{classified_error, ErrorKind},
     owned_entity::{StrongEntities, WeakEntities},
     unsafe_world_cell::UnsafeWorldCell,
+};
+use pi_ecs_types::{
+    entity::Entity,
+    error::{classified_error, ErrorKind},
 };
 
 impl<'s> WeakInputBinding<'s> {
     fn from_owned(value: &OwnedEntity<'s>) -> Self {
         Self {
-            identity: value.world_identity,
             entities: value.entities,
             pending: value.pending_destruction,
             access: value.access,
@@ -101,24 +98,19 @@ impl<'s> WeakInputBinding<'s> {
     }
 
     fn matches(&self, context: &BundleContext<'_>) -> bool {
-        self.identity == context.world_identity
-            && std::ptr::eq(self.entities, context.entities)
+        std::ptr::eq(self.entities, context.entities)
             && std::ptr::eq(self.pending, context.pending)
             && std::ptr::eq(self.access, context.access)
     }
 }
 
 fn check_active(access: &crate::world::AccessState) -> Result<(), EcsError> {
-    #[cfg(feature = "rc")]
     let stopped = {
         use crate::world::AccessMode;
-        let mode = access.mode.replace(AccessMode::Stopped);
+        let mode = access.mode.get();
         let stopped = matches!(mode, AccessMode::Stopped);
-        access.mode.set(mode);
         stopped
     };
-    #[cfg(not(feature = "rc"))]
-    let stopped = access.0.load(std::sync::atomic::Ordering::Acquire) & 0xff == 4;
     if stopped {
         return Err(classified_error(ErrorKind::InvalidState, "World 已停止"));
     }
@@ -130,22 +122,16 @@ fn incompatible() -> EcsError {
 }
 
 fn invariant_failure(access: &crate::world::AccessState) -> ! {
-    #[cfg(feature = "rc")]
     access.mode.set(crate::world::AccessMode::Stopped);
-    #[cfg(not(feature = "rc"))]
-    access.0.store(4, std::sync::atomic::Ordering::Release);
     std::process::abort()
 }
 
 fn check_strong(value: &OwnedEntity<'_>) {
-    #[cfg(feature = "rc")]
     let counts = value
         .entities
         .try_borrow()
         .unwrap_or_else(|_| invariant_failure(value.access))
         .counts(value.entity);
-    #[cfg(not(feature = "rc"))]
-    let counts = value.entities.counts(value.entity);
     if !matches!(counts, Some((strong, _)) if strong > 0) {
         invariant_failure(value.access);
     }
@@ -155,7 +141,6 @@ fn validate_sources(values: &[&OwnedEntity<'_>]) -> Result<(), EcsError> {
     if let Some(first) = values.first() {
         let source = WeakInputBinding::from_owned(first);
         let context = BundleContext {
-            world_identity: source.identity,
             entities: source.entities,
             pending: source.pending,
             access: source.access,
@@ -176,7 +161,6 @@ unsafe fn input_context(world: UnsafeWorldCell<'_>) -> BundleContext<'_> {
     let root = world.pointer.as_ptr();
     unsafe {
         BundleContext {
-            world_identity: world.id(),
             entities: &*std::ptr::addr_of!((*root).entities),
             pending: &*std::ptr::addr_of!((*root).pending_destruction),
             access: &*std::ptr::addr_of!((*root).access),
@@ -212,14 +196,11 @@ impl<'s, const N: usize, T: 'static> WeakArrayInput<'s, N, T> {
             marker: PhantomData,
         };
         for (slot, value) in input.values.iter_mut().zip(_values) {
-            #[cfg(feature = "rc")]
             let acquired = value
                 .entities
                 .try_borrow_mut()
                 .unwrap_or_else(|_| invariant_failure(value.access))
                 .acquire_weak(value.entity);
-            #[cfg(not(feature = "rc"))]
-            let acquired = value.entities.acquire_weak(value.entity);
             acquired?;
             *slot = Some(value.entity);
         }
@@ -231,14 +212,11 @@ impl<const N: usize, T: 'static> WeakArrayInput<'_, N, T> {
         let Some(binding) = &self.binding else { return };
         for slot in &mut self.values {
             let Some(entity) = slot.take() else { continue };
-            #[cfg(feature = "rc")]
             let released = binding
                 .entities
                 .try_borrow_mut()
                 .unwrap_or_else(|_| invariant_failure(binding.access))
                 .release_weak(entity);
-            #[cfg(not(feature = "rc"))]
-            let released = binding.entities.release_weak(entity);
             match released {
                 Ok(true) => {
                     binding.pending.reclamation.push(entity);
@@ -352,15 +330,11 @@ impl<C: crate::component::Component<Access = crate::component::PlainAccess>>
     ) -> Result<(), EcsError> {
         // 字段级读取停止态，不恢复整个 World 引用。
         let access = unsafe { &*std::ptr::addr_of!((*_world.pointer.as_ptr()).access) };
-        #[cfg(feature = "rc")]
         let stopped = {
-            let mode = access.mode.replace(crate::world::AccessMode::Idle);
+            let mode = access.mode.get();
             let stopped = matches!(mode, crate::world::AccessMode::Stopped);
-            access.mode.set(mode);
             stopped
         };
-        #[cfg(not(feature = "rc"))]
-        let stopped = access.0.load(std::sync::atomic::Ordering::Acquire) & 0xff == 4;
         if stopped {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,

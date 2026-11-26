@@ -1,10 +1,10 @@
 //! 类型化过滤状态与组合分派。
 use super::*;
 use crate::{
-    error::{classified_error, ErrorKind},
     query_data::{ComponentStorageBinding, ComponentView},
     tracking::ComponentTickDemand,
 };
+use pi_ecs_types::error::{classified_error, ErrorKind};
 
 pub(crate) trait FilterParts: QueryFilter {
     fn init(world: &World) -> Result<Self::State, EcsError>;
@@ -22,7 +22,7 @@ pub(crate) trait FilterParts: QueryFilter {
     ) -> Result<Self::Fetch<'a>, EcsError>;
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 #[test]
 fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
     use crate::{
@@ -40,7 +40,6 @@ fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
     world.finish_registration().unwrap();
     let binding = crate::query_fetch::FetchBinding {
         storage: world.storage.as_ref().unwrap(),
-        world_identity: world.identity,
         archetypes: &world.registry.archetypes,
     };
     let state = With::<Tagged>::init_state(&world).unwrap();
@@ -48,7 +47,7 @@ fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
         <With<Tagged> as FilterParts>::bind(
             &state,
             FetchScope::Table {
-                table: crate::entity::TableId(0)
+                table: pi_ecs_types::entity::TableId(0)
             },
             &binding
         )
@@ -141,9 +140,9 @@ fn bind_leaf(
     };
     let (archetype_id, uniform) = match scope {
         FetchScope::Table { table } => (
-            crate::entity::ArchetypeId {
+            pi_ecs_types::entity::ArchetypeId {
                 table,
-                variant: crate::entity::VariantId(0),
+                variant: pi_ecs_types::entity::VariantId(0),
             },
             true,
         ),

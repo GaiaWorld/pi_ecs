@@ -1,6 +1,6 @@
-use super::{PartitionId, SpawnConfig};
+use super::{InsertConfig, PartitionId};
 
-impl SpawnConfig {
+impl InsertConfig {
     pub(super) fn default_inner() -> Self {
         Self {
             partition: PartitionId(0),

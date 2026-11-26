@@ -117,7 +117,7 @@ fn expand_with_roots(
     let param = quote!(#schedule::system_param::SystemParam);
     let reg = quote!(#schedule::system_param::ParamRegistration);
     let ctx = quote!(#schedule::system::SystemRunContext);
-    let error = quote!(#core::error::EcsError);
+    let error = quote!(#core::EcsError);
     let mut descriptions = Vec::new();
     let mut names = Vec::new();
     for field in &fields.named {

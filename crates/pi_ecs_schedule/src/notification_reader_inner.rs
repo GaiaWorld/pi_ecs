@@ -1,14 +1,14 @@
-//! 通知参数配对芯；rc 读取复用通知管理器，clear 仍待独立游标提交入口。
+//! 通知参数配对芯；读取复用通知管理器，clear 仍待独立游标提交入口。
 use crate::{
     param_composition::ParamAccess, param_state::ReaderParamState, system::SystemRunContext,
     system_param::ParamRegistration,
 };
 use pi_ecs_core::{
     access::ResolvedAccess,
-    error::EcsError,
     notification::{NoticeBatch, NoticeKind, RemovedBatch},
     world::WorldRef,
 };
+use pi_ecs_types::error::EcsError;
 impl<T: 'static> crate::notification_reader::AddedReader<'_, T> {
     pub(crate) fn added_empty_inner(
         reader: &crate::notification_reader::AddedReader<'_, T>,
@@ -48,7 +48,6 @@ impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedRe
         reader.notifications.is_empty(reader.subscription)
     }
 }
-#[cfg(feature = "rc")]
 impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedReader<'_, T> {
     pub(crate) fn removed_clear_inner(
         reader: &mut crate::notification_reader::RemovedReader<'_, T>,
@@ -58,14 +57,6 @@ impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedRe
             unsafe { reader.world.read_removed(reader.subscription)? };
         while batch.next().is_some() {}
         Ok(())
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedReader<'_, T> {
-    pub(crate) fn removed_clear_inner(
-        _reader: &mut crate::notification_reader::RemovedReader<'_, T>,
-    ) -> Result<(), EcsError> {
-        todo!("编号：T97，尚未实现， 非 rc RemovedReader clear 尚未实现")
     }
 }
 
@@ -83,21 +74,12 @@ impl<T: 'static> crate::notification_reader::ChangedReader<'_, T> {
         reader.notifications.read(reader.subscription)
     }
 }
-#[cfg(feature = "rc")]
 impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedReader<'_, T> {
     pub(crate) fn removed_read_inner<'a>(
         reader: &'a mut crate::notification_reader::RemovedReader<'_, T>,
     ) -> Result<RemovedBatch<'a, T>, EcsError> {
         // SAFETY: 参数观察权限覆盖通知与旧值读取，返回借用绑定 reader。
         unsafe { reader.world.read_removed(reader.subscription) }
-    }
-}
-#[cfg(not(feature = "rc"))]
-impl<T: pi_ecs_core::component::Component> crate::notification_reader::RemovedReader<'_, T> {
-    pub(crate) fn removed_read_inner<'a>(
-        _reader: &'a mut crate::notification_reader::RemovedReader<'_, T>,
-    ) -> Result<RemovedBatch<'a, T>, EcsError> {
-        todo!("编号：T98，尚未实现， 非 rc RemovedReader 读取尚未实现")
     }
 }
 
@@ -114,15 +96,14 @@ fn reader_prepare(state: &ReaderParamState) -> ParamAccess {
     }])
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn added_param_initialize<T: pi_ecs_core::component::Component>(
         registration: &mut ParamRegistration<'_>,
     ) -> Result<ReaderParamState, EcsError> {
         let world = registration.access();
         let component = world.component_id::<T>().ok_or_else(|| {
-            pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::NotFound,
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
                 "AddedReader 组件类型未登记",
             )
         })?;
@@ -147,7 +128,6 @@ impl ReaderParamState {
     pub(crate) fn added_param_begin(_state: &mut ReaderParamState) {}
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) unsafe fn added_param_fetch<'run, T: pi_ecs_core::component::Component>(
         state: &'run mut ReaderParamState,
@@ -171,7 +151,6 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn added_param_unregister<T: pi_ecs_core::component::Component>(
         state: ReaderParamState,
@@ -181,15 +160,14 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn changed_param_initialize<T: pi_ecs_core::component::Component>(
         registration: &mut ParamRegistration<'_>,
     ) -> Result<ReaderParamState, EcsError> {
         let world = registration.access();
         let component = world.component_id::<T>().ok_or_else(|| {
-            pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::NotFound,
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
                 "ChangedReader 组件类型未登记",
             )
         })?;
@@ -214,7 +192,6 @@ impl ReaderParamState {
     pub(crate) fn changed_param_begin(_state: &mut ReaderParamState) {}
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) unsafe fn changed_param_fetch<'run, T: pi_ecs_core::component::Component>(
         state: &'run mut ReaderParamState,
@@ -238,7 +215,6 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn changed_param_unregister<T: pi_ecs_core::component::Component>(
         state: ReaderParamState,
@@ -248,15 +224,14 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn removed_param_initialize<T: pi_ecs_core::component::Component>(
         registration: &mut ParamRegistration<'_>,
     ) -> Result<ReaderParamState, EcsError> {
         let world = registration.access();
         let component = world.component_id::<T>().ok_or_else(|| {
-            pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::NotFound,
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
                 "RemovedReader 组件类型未登记",
             )
         })?;
@@ -294,7 +269,6 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) unsafe fn removed_param_fetch<'run, T: pi_ecs_core::component::Component>(
         state: &'run mut ReaderParamState,
@@ -320,7 +294,6 @@ impl ReaderParamState {
     }
 }
 
-#[cfg(feature = "rc")]
 impl ReaderParamState {
     pub(crate) fn removed_param_unregister<T: pi_ecs_core::component::Component>(
         state: ReaderParamState,

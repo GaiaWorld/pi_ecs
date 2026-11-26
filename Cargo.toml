@@ -26,7 +26,6 @@ pi_slot = "2.2"
 pi_slot_deque = "0.5"
 pi_arr = "0.33"
 pi_buckets = "0.5"
-pi_share = "2.1"
 pi_append_vec = "0.7"
 pi_graph_core = "0.6"
 pi_graph_storage = "0.6"
@@ -34,19 +33,20 @@ pi_graph_algo = "0.6"
 
 [package]
 name = "pi_ecs"
+autoexamples = false
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-rc = ["pi_ecs_core/rc", "pi_ecs_schedule/rc", "pi_ecs_app/rc", "pi_ecs_partition/rc"]
-
 [[example]]
 name = "motion"
-required-features = ["rc"]
+
+[[example]]
+name = "hello_people"
 
 [dependencies]
+pi_ecs_types.workspace = true
+pi_ecs_storage.workspace = true
 pi_ecs_core.workspace = true
 pi_ecs_schedule.workspace = true
 pi_ecs_macros.workspace = true

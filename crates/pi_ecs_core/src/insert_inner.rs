@@ -1,7 +1,7 @@
 //! 系统创建的配对芯；真实安装复用宿主的直接写与发布协议。
 use super::*;
 
-impl<B: SystemBundle<Shape = B> + 'static> SpawnState<B> {
+impl<B: SystemBundle<Shape = B> + 'static> InsertState<B> {
     pub(super) fn declaration_inner(&self) -> AccessDeclaration {
         let mut components = self.ordered_components.clone();
         components.sort_unstable();
@@ -15,7 +15,7 @@ impl<B: SystemBundle<Shape = B> + 'static> SpawnState<B> {
                 with: Box::new([]),
                 without: Box::new([]),
             },
-            structure: crate::access::StructuralAccess::Spawn {
+            structure: crate::access::StructuralAccess::Insert {
                 components,
                 partition: self.partition,
             },
@@ -24,16 +24,15 @@ impl<B: SystemBundle<Shape = B> + 'static> SpawnState<B> {
     }
 }
 
-impl<'run, B: SystemBundle<Shape = B> + 'static> Spawn<'run, B> {
-    pub(super) fn spawn_inner<I: SystemBundle<Shape = B>>(
+impl<'run, B: SystemBundle<Shape = B> + 'static> Insert<'run, B> {
+    pub(super) fn insert_inner<I: SystemBundle<Shape = B>>(
         &mut self,
         values: I,
     ) -> Result<OwnedEntity<'run>, EcsError> {
-        #[cfg(feature = "rc")]
         {
-            // SAFETY: bind_spawn authorizes the entire fixed target and excludes conflicting live views.
+            // SAFETY: bind_insert authorizes the entire fixed target and excludes conflicting live views.
             unsafe {
-                crate::world::World::spawn_from_system(
+                crate::world::World::insert_from_system(
                     &self.access,
                     self.state.partition,
                     &self.state.ordered_components,
@@ -41,14 +40,6 @@ impl<'run, B: SystemBundle<Shape = B> + 'static> Spawn<'run, B> {
                     values,
                 )
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = values;
-            Err(crate::error::classified_error(
-                crate::error::ErrorKind::Unsupported,
-                "非 RC Spawn 延期",
-            ))
         }
     }
 }

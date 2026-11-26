@@ -3,9 +3,9 @@
 //! 内置引用记录与临时 OwnedEntity 分离；存储记录不持 World 指针或控制块。
 #[path = "owned_entity_inner.rs"]
 mod owned_entity_inner;
-use crate::entity::Entity;
+use pi_ecs_types::entity::Entity;
 use std::marker::PhantomData;
-/// 内置强引用组件，每个位置拥有一份责任；仅框架 spawn/Alter 创建和特殊释放。
+/// 内置强引用组件，每个位置拥有一份责任；仅框架 insert/Alter 创建和特殊释放。
 /// 无公开构造/Clone/Drop，不作为普通组件字段使用，不允许裸可变引用逃逸。
 pub struct StrongEntities<const N: usize, T = ()> {
     /// 完整身份，重复目标按位置分别计数，不使用节点池。
@@ -25,10 +25,9 @@ pub struct WeakEntities<const N: usize, T = ()> {
 #[must_use = "丢弃会交还强引用"]
 pub struct OwnedEntity<'w> {
     /// 来源 World 的唯一身份，转交时拒绝跨 World/恢复分支不兼容输入。
-    pub(crate) world_identity: u64,
     /// 完整实体身份，每个对象拥有一份 strong 责任。
     pub(crate) entity: Entity,
-    /// 寿命绑定身份表；rc 为 RefCell，非 rc 为原子后端，不提供组件权限。
+    /// 寿命绑定同步身份表，不提供组件访问权限。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// strong 归零只登记；此引用必须活到拥有对象最后释放。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
@@ -39,9 +38,8 @@ impl<'w> OwnedEntity<'w> {
     /// # 用途
     /// 新增独立一份 strong，返回寿命绑定原 World/授权而非本次 self；不实现不可失败的 Clone。
     /// 先读共享停止状态，Stopped 返回错误且不借身份表；溢出/增持拒绝不改原责任，不标 Changed。
-    /// rc 短借身份表，非 rc 使用原子增持；成功结果原样携带同一身份表、登记和停止状态。
     /// 有效拥有责任却身份失效/计数为零或身份表重入属于不变量破坏：尽可能标停后 abort，不伪装普通失败。
-    pub fn try_clone(&self) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
+    pub fn try_clone(&self) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         /* 设计已确认：
         先拒绝 Stopped；有效对象的完整身份/计数必须成立，rc 仅短借身份表。
         满额返回 Err 不变；增持成功后结束表借用，再构造同寿命同字段引用的拥有对象。
@@ -54,7 +52,7 @@ impl<'w> OwnedEntity<'w> {
     pub fn entity(&self) -> Entity {
         Self::entity_inner(self)
     }
-    /// 消费引用但不减计数，移交一次 unsafe despawn 责任；不得跨 World/分支误释放。
+    /// 消费引用但不减计数，移交一次 unsafe delete 责任；不得跨 World/分支误释放。
     pub fn forget(self) -> Entity {
         Self::forget_inner(self)
     }
@@ -74,7 +72,6 @@ pub struct StrongEntitiesMut<'a, 'w, const N: usize, T = ()> {
     /// 当前实体的组件头写借用，不是整列可变引用。
     pub(crate) value: &'a mut StrongEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -107,7 +104,6 @@ pub struct WeakEntitiesMut<'a, 'w, const N: usize, T = ()> {
     /// 本实体弱数组的独占借用。
     pub(crate) value: &'a mut WeakEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -124,7 +120,6 @@ pub struct StrongEntitiesRef<'a, 'w, const N: usize, T = ()> {
     /// 当前数组共享借用，不允许移出存储记录。
     pub(crate) value: &'a StrongEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -134,25 +129,31 @@ pub struct StrongEntitiesRef<'a, 'w, const N: usize, T = ()> {
 }
 impl<'w, const N: usize, T> StrongEntitiesRef<'_, 'w, N, T> {
     /// index 越界报错；返回裸身份，不增持、不标 Changed，复制出的身份不单独保活目标。
-    pub fn get(&self, index: usize) -> Result<Entity, crate::error::EcsError> {
+    pub fn get(&self, index: usize) -> Result<Entity, pi_ecs_types::error::EcsError> {
         Self::strong_ref_get(self, index)
     }
     /// index 越界/计数溢出报错且不改计数；只新增 strong，不修改数组、不标 Changed。
     /// 有效强位置保持目标 strong>0（Removed 旧数组同样如此）；返回独立责任，不借住本次 self。
     /// 先拒绝 Stopped，满额普通 Err；合法强位置却零计数/身份失效按 OwnedEntity 不变量故障规则，不返回 None。
-    pub fn get_owned(&self, index: usize) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
+    pub fn get_owned(
+        &self,
+        index: usize,
+    ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         Self::strong_ref_get_owned(self, index)
     }
 }
 impl<'w, const N: usize, T> StrongEntitiesMut<'_, 'w, N, T> {
     /// index 越界报错；返回裸身份，不增持、不标 Changed，复制出的身份不单独保活目标。
-    pub fn get(&self, index: usize) -> Result<Entity, crate::error::EcsError> {
+    pub fn get(&self, index: usize) -> Result<Entity, pi_ecs_types::error::EcsError> {
         Self::strong_mut_get(self, index)
     }
     /// index 越界/计数溢出报错且不改计数；只新增 strong，不修改数组、不标 Changed。
     /// 有效强位置保持目标 strong>0（Removed 旧数组同样如此）；返回独立责任，不借住本次 self。
     /// 先拒绝 Stopped，满额普通 Err；合法强位置却零计数/身份失效按 OwnedEntity 不变量故障规则，不返回 None。
-    pub fn get_owned(&self, index: usize) -> Result<OwnedEntity<'w>, crate::error::EcsError> {
+    pub fn get_owned(
+        &self,
+        index: usize,
+    ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         Self::strong_mut_get_owned(self, index)
     }
 }
@@ -161,7 +162,6 @@ pub struct WeakEntitiesRef<'a, 'w, const N: usize, T = ()> {
     /// 当前数组共享借用，不允许移出存储记录。
     pub(crate) value: &'a WeakEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
-    pub(crate) world_identity: u64,
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
     pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
@@ -171,25 +171,29 @@ pub struct WeakEntitiesRef<'a, 'w, const N: usize, T = ()> {
 }
 impl<'w, const N: usize, T> WeakEntitiesRef<'_, 'w, N, T> {
     /// index 越界报错；返回裸身份，不增持、不标 Changed，复制出的身份不单独保活目标。
-    pub fn get(&self, index: usize) -> Result<Entity, crate::error::EcsError> {
+    pub fn get(&self, index: usize) -> Result<Entity, pi_ecs_types::error::EcsError> {
         Self::weak_ref_get(self, index)
     }
     /// index 越界/计数溢出报错且不改计数；只新增 strong，不修改数组、不标 Changed。
     /// 目标 strong=0 或位置 Null 返回 None，不因组件查询仍可见而升级；不改变原 weak 责任。
-    /// RC 短借身份表，非 RC 原子仲裁；weak 有效而身份槽失效属于责任损坏，不能当正常到期。
-    pub fn upgrade(&self, index: usize) -> Result<Option<OwnedEntity<'w>>, crate::error::EcsError> {
+    pub fn upgrade(
+        &self,
+        index: usize,
+    ) -> Result<Option<OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         Self::weak_ref_upgrade(self, index)
     }
 }
 impl<'w, const N: usize, T> WeakEntitiesMut<'_, 'w, N, T> {
     /// index 越界报错；返回裸身份，不增持、不标 Changed，复制出的身份不单独保活目标。
-    pub fn get(&self, index: usize) -> Result<Entity, crate::error::EcsError> {
+    pub fn get(&self, index: usize) -> Result<Entity, pi_ecs_types::error::EcsError> {
         Self::weak_mut_get(self, index)
     }
     /// index 越界/计数溢出报错且不改计数；只新增 strong，不修改数组、不标 Changed。
     /// 目标 strong=0 或位置 Null 返回 None，不因组件查询仍可见而升级；不改变原 weak 责任。
-    /// RC 短借身份表，非 RC 原子仲裁；weak 有效而身份槽失效属于责任损坏，不能当正常到期。
-    pub fn upgrade(&self, index: usize) -> Result<Option<OwnedEntity<'w>>, crate::error::EcsError> {
+    pub fn upgrade(
+        &self,
+        index: usize,
+    ) -> Result<Option<OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
         Self::weak_mut_upgrade(self, index)
     }
 }
@@ -203,7 +207,7 @@ impl<'w, const N: usize, T> WeakEntitiesMut<'_, 'w, N, T> {
         &mut self,
         index: usize,
         target: &OwnedEntity<'w>,
-    ) -> Result<(), crate::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         Self::weak_replace_from_inner(self, index, target)
     }
 }

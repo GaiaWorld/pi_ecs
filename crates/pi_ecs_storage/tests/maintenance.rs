@@ -1,4 +1,3 @@
-#![cfg(feature = "rc")]
 use pi_ecs_storage::{
     storage::WorldStorage,
     table::{Table, TableLayout, TableRow},
@@ -202,8 +201,8 @@ fn tracking_initializes_live_values_preserves_old_ticks_and_rolls_back_invalid_t
         column::Column, sparse_set::SparseSetStorage, storage::TrackingTarget, table::ColumnId,
     };
     use pi_ecs_types::{change_detection::ChangeTick, component::ComponentId};
-    use std::{alloc::Layout, num::NonZeroU64};
-    let tick = |n| ChangeTick::new(NonZeroU64::new(n).unwrap());
+    use std::{alloc::Layout, num::NonZeroU32};
+    let tick = |n| ChangeTick::new(NonZeroU32::new(n).unwrap());
     let layout = TableLayout::new(id(), vec![ComponentId(0)].into_boxed_slice()).unwrap();
     let table = Table::new(
         &layout,
@@ -317,7 +316,7 @@ fn tracking_initializes_live_values_preserves_old_ticks_and_rolls_back_invalid_t
 fn settle_moves_values_ticks_and_members_once_and_is_idempotent() {
     use pi_ecs_storage::{column::Column, storage::TrackingTarget, table::ColumnId};
     use pi_ecs_types::{change_detection::ChangeTick, component::ComponentId};
-    use std::{alloc::Layout, cell::Cell, mem::ManuallyDrop, num::NonZeroU64, rc::Rc};
+    use std::{alloc::Layout, cell::Cell, mem::ManuallyDrop, num::NonZeroU32, rc::Rc};
     struct Value(u32, Rc<Cell<usize>>);
     impl Drop for Value {
         fn drop(&mut self) {
@@ -346,7 +345,7 @@ fn settle_moves_values_ticks_and_members_once_and_is_idempotent() {
         variant: pi_ecs_types::entity::VariantId(1),
     };
     world.prepare_archetype(variant).unwrap();
-    let tick = |n| ChangeTick::new(NonZeroU64::new(n).unwrap());
+    let tick = |n| ChangeTick::new(NonZeroU32::new(n).unwrap());
     world
         .apply_tracking(
             &[TrackingTarget {
@@ -376,8 +375,8 @@ fn settle_moves_values_ticks_and_members_once_and_is_idempotent() {
         }
         table.column_mut(ColumnId(0)).unwrap().set_ticks(
             index as usize,
-            Some(tick(2 + index as u64)),
-            Some(tick(8 + index as u64)),
+            Some(tick(2 + index)),
+            Some(tick(8 + index)),
         );
         unsafe {
             table.column_mut(ColumnId(1)).unwrap().insert_raw(

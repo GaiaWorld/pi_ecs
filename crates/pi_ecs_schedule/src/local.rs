@@ -13,7 +13,7 @@ pub struct LocalState<T: Send + 'static> {
     pub(crate) value: T,
     /// 游戏系统必须配置；None 时拒绝捕获，不能把隐含模拟状态漏出快照。
     pub(crate) recovery: Option<StateRecovery>,
-    // RC 初值由 LocalConfig.initial 移入，运行只借 value；Save/Rebuild 历史能力表示延期。
+    // 初值由 LocalConfig.initial 移入，运行只借 value；Save/Rebuild 历史能力表示延期。
 }
 
 /// 按系统参数位置拥有初值与恢复能力；仅首次 initialize 移入初值，不按次重置。
@@ -35,7 +35,7 @@ impl<T: Send + 'static> LocalConfig<T> {
     }
     /// 选择 Clone 保存当前值而非初值；调用方保证副本独立，不适用于运行引用计数句柄。
     /// 消费 self；已选择策略则错误，不静默覆盖、不修改 World。错误时配置按普通拥有值释放。
-    pub fn save_clone(self) -> Result<Self, pi_ecs_core::error::EcsError>
+    pub fn save_clone(self) -> Result<Self, pi_ecs_types::error::EcsError>
     where
         T: Clone,
     {
@@ -47,7 +47,7 @@ impl<T: Send + 'static> LocalConfig<T> {
         self,
         capture: pi_ecs_core::snapshot_rules::SnapshotCapture<T, S>,
         restore: pi_ecs_core::snapshot_rules::SnapshotRestore<T, S>,
-    ) -> Result<Self, pi_ecs_core::error::EcsError> {
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::localconfig_with(self, capture, restore)
     }
     /// reset 为恢复准备时的合法值工厂，不访问未安装 World；首次仍使用 initial。
@@ -55,12 +55,12 @@ impl<T: Send + 'static> LocalConfig<T> {
     pub fn rebuild(
         self,
         reset: pi_ecs_core::snapshot_rules::DerivedInitial<T>,
-    ) -> Result<Self, pi_ecs_core::error::EcsError> {
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::localconfig_rebuild(self, reset)
     }
     /// 选择保留目标当前值，仅用于不影响确定性模拟的状态；空目标需先完成初始化。
     /// 消费 self；重复选择错误，失败配置正常释放。
-    pub fn preserve(self) -> Result<Self, pi_ecs_core::error::EcsError> {
+    pub fn preserve(self) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::localconfig_preserve(self)
     }
 }

@@ -1,13 +1,9 @@
 //! 显式组件登记所需的独立定义；不隐式要求 Clone 或 Default。
-//! 组件值统一要求 Send + Sync（rc 也生效），供并行共享读取与跨线程写借用；
-//! 仅系统独占的 Local/State 不受此约束，非 RC 的系统对象要求其 Send，RC 不要求 Send。
 use std::{alloc::Layout, any::TypeId, ptr::NonNull};
 #[path = "component_inner.rs"]
 mod component_inner;
 /// 用户组件显式选择框架访问策略；无所有 static 类型的 blanket 实现，宏后置。
 /// 普通组件手写 type Access = PlainAccess；内置类型由框架实现，不得重选普通策略。
-/// 组件值统一要求 Send + Sync（rc 也生效）：并行共享 &World 读取与移动写借用都需要；
-/// 仅由系统独占持有的 Local/State 不在此列，非 RC 的系统对象要求其 Send，RC 不要求 Send。
 pub trait Component: Sized + 'static + Send + Sync {
     /// 同时决定共享/写入结果及完整释放，注册元数据不能与此策略分离生成。
     type Access: ComponentPolicy<Self>;
@@ -31,6 +27,8 @@ pub enum ReleaseMode {
 /// Read 派生行为不得修改组件值；Write 不得开放破坏托管责任的任意替换/移出能力。
 /// 对无已验证责任的任意 C，不得通过安全构造器伪造可释放状态；安装输入须满足 ComponentInput 协议。
 pub unsafe trait ComponentPolicy<C: Component> {
+    /// Physical node pool used by this policy's live and Removed views, if any.
+    const USES_NODE_POOL: bool = false;
     /// 单槽只读结果；'a 为值借用，'w 为来源身份等能力寿命，不借临时策略对象。
     type Read<'a, 'w>;
     /// 单槽写结果，寿命含义同 Read；原变化通道必须随实际修改使用。
@@ -92,6 +90,8 @@ pub enum StoragePolicy {
 /// 组件类型元数据；由 register_component 从 Rust 类型安全生成，不接受外部拼装描述。
 /// 与保存/派生规则分离，登记本身不承诺值能够复制。
 pub struct ComponentInfo {
+    /// Physical pool used by the registered access policy.
+    pub(crate) uses_node_pool: bool,
     /// 本 World 的组件编号。
     pub(crate) id: ComponentId,
     /// Rust 类型身份，仅在本进程类型系统内使用。
@@ -110,15 +110,16 @@ pub struct ComponentInfo {
 
 /// # 用途
 /// 注册表按具体 C 及其策略生成的擦除入口；只由框架存入 ComponentInfo。
-pub(crate) type ComponentRelease =
-    for<'a, 'w> unsafe fn(&crate::destruction::ReleaseContext<'w>, crate::ptr::OwningPtr<'a>);
+pub(crate) type ComponentRelease = for<'a, 'w> unsafe fn(
+    &crate::destruction::ReleaseContext<'w>,
+    pi_ecs_storage::ptr::OwningPtr<'a>,
+);
 // 普通与关系组件统一交错登记，访问与释放均由 ComponentPolicy<C> 决定，不保留分类常量。
 // 字段嵌套不能靠 Rust 自动反射检查；只封构造器也不等价于完整 QueryData 安全证明。
 
 // 每组件在初始化冻结时选择 SparseSetStorage；当前唯一后端为两级 SparseArray（SPARSE_PAGE）。
 // papaya 哈希后端已移除；默认后备与显式稀疏共用全 World 单组件后端，工厂校验一致性后构造。
-// RC 访问与完整释放由 ComponentPolicy 声明，变化标记沿 ChangeMarker；不另提供任意生命周期回调。
-// 非 RC 的线程安全证明延期，Component 的 Send+Sync 约束不能替代存储/授权证明。
+// 访问与完整释放由 ComponentPolicy 声明，变化标记沿 ChangeMarker；不另提供任意生命周期回调。
 
 /// # 用途
 /// 已定位活值的统一共享包装入口；value 为单槽，不重做 Table/Sparse 定位，不取得额外授权。
@@ -194,6 +195,7 @@ impl<T: 'static> Component for crate::entity_container::EntityList<T> {
 
 // SAFETY: 具体类型、单槽寿命和唯一清偿由本策略共同保持。
 unsafe impl<T: 'static> ComponentPolicy<crate::entity_container::EntityList<T>> for ListAccess {
+    const USES_NODE_POOL: bool = true;
     /// 单槽共享结果，不暴露托管头替换能力。
     type Read<'a, 'w> = crate::entity_container::EntityListRef<'a, 'w, T>;
     /// 单槽写结果，沿原变化标记操作。
@@ -249,6 +251,7 @@ impl<T: 'static> Component for crate::entity_container::EntityQueue<T> {
 
 // SAFETY: 具体类型、单槽寿命和唯一清偿由本策略共同保持。
 unsafe impl<T: 'static> ComponentPolicy<crate::entity_container::EntityQueue<T>> for QueueAccess {
+    const USES_NODE_POOL: bool = true;
     /// 单槽共享结果，不暴露托管头替换能力。
     type Read<'a, 'w> = crate::entity_container::EntityQueueRef<'a, 'w, T>;
     /// 单槽写结果，沿原变化标记操作。
@@ -304,6 +307,7 @@ impl<T: 'static> Component for crate::entity_container::EntityDeque<T> {
 
 // SAFETY: 具体类型、单槽寿命和唯一清偿由本策略共同保持。
 unsafe impl<T: 'static> ComponentPolicy<crate::entity_container::EntityDeque<T>> for DequeAccess {
+    const USES_NODE_POOL: bool = true;
     /// 单槽共享结果，不暴露托管头替换能力。
     type Read<'a, 'w> = crate::entity_container::EntityDequeRef<'a, 'w, T>;
     /// 单槽写结果，沿原变化标记操作。

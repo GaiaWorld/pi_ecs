@@ -1,7 +1,8 @@
 //! World 全局活值 tick 需求；通知开关单源来自 Notifications 的真实订阅表。
 #[path = "tracking_inner.rs"]
 mod tracking_inner;
-use crate::{component::ComponentId, error::EcsError, world::World};
+use crate::{component::ComponentId, world::World};
+use pi_ecs_types::error::EcsError;
 /// # 用途
 /// 一个组件的活值 tick 需求，不含通知需求；同组件按位并集，不能扩散到其他组件。
 pub struct ComponentTickDemand {
@@ -26,13 +27,13 @@ pub(crate) struct TrackingRegistry {
 /// 查询持有的不可复制登记责任，普通 Drop 不操作 World；漏显式解除只保守保留需求至关闭。
 pub(crate) struct TickDemandRegistration {
     /// 所属 World 非复用身份。
-    pub(crate) world_identity: u64,
+    pub(crate) world_binding: crate::world::WorldBinding,
     /// 唯一登记键，不能从另一个查询复制。
     pub(crate) id: TickDemandId,
 }
 impl World {
     /// # 用途
-    /// RC 静止点应用全部查询 tick 并集与真实通知订阅并集；Stage 在全部初始化完成后调用。
+    /// 静止点应用全部查询 tick 并集与真实通知订阅并集；Stage 在全部初始化完成后调用。
     /// Idle 或根 Running 的阶段准备点、无参数/批次借用；Stopped/关闭/业务执行中拒绝。
     /// 仅首次启用/重启活值 tick 时分配本轮维护 tick，并初始化对应现存值槽；耗尽在修改前拒绝。
     /// 根 Running 的维护时钟耗尽单向停止并返回原始诊断；独立 Idle 维护拒绝仍保留 Idle。
@@ -40,7 +41,6 @@ impl World {
     /// Reader 不强制启用活值 tick；通知流及旧值回收沿 Notifications 原协议，不在此执行析构。
     /// 物理转换统一调用 WorldStorage::apply_tracking，传当前需求差异及同一维护 tick；
     /// 物理提交成功后才更新有效追踪状态，普通 Err 保留旧有效状态，panic 沿根门禁标停。
-    #[cfg(feature = "rc")]
     pub fn apply_tracking(&mut self) -> Result<(), EcsError> {
         self.apply_tracking_inner()
     }

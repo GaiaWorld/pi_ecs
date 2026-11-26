@@ -1,16 +1,14 @@
-//! 双模式：rc 单线程用 WorldRef=&mut World，pin/write/结构修改直接持有独占借用；
-//! 非 rc 多线程用 WorldRef=&World，修改依靠授权、原子/锁与并发存储，不做 shared→&mut 强转。
-//! 参数层仍凭运行授权受控 unsafe 取值；宿主 WorldPin/WorldWrite 在 rc 下是普通安全借用。
-//! RC 自动原型创建/变更通过 Bundle 直接写入；非 RC 结构修改延期。
+//! World ownership, host access and runtime authorization.
+//! 参数层仍凭运行授权受控 unsafe 取值；宿主 WorldPin/WorldWrite 在 下是普通安全借用。
 #[path = "world_inner.rs"]
 mod world_inner;
 
 #[cfg(test)]
 mod shared_maintenance_compile_checks {
     use crate::{
-        alter::AlterState, component::ComponentId, entity::Entity,
-        entity_container::EntityQueueMut, error::EcsError, world::World,
+        alter::AlterState, component::ComponentId, entity_container::EntityQueueMut, world::World,
     };
+    use pi_ecs_types::{entity::Entity, error::EcsError};
     // 仅编译函数体，不作为运行测试调用失败桩；验证签名组合，不证明内部授权安全。
     fn host_resources<T: Send + Sync + 'static>(world: &mut World) -> Result<(), EcsError> {
         {
@@ -46,41 +44,6 @@ mod shared_maintenance_compile_checks {
         })?;
         world.flush_destruction()
     }
-    #[cfg(not(feature = "rc"))]
-    fn host_pop_then_change(
-        world: &World,
-        owner: Entity,
-        entity: Entity,
-        removed: &[ComponentId],
-    ) -> Result<(), EcsError> {
-        let owned = {
-            let mut access = world.write()?;
-            let Some(mut queue) = access.get_mut::<crate::entity_container::EntityQueue<()>>(owner)
-            else {
-                return Ok(());
-            };
-            queue.pop_front()?
-        };
-        if let Some(owned) = owned {
-            let values = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
-                .map_err(|rejected| rejected.error)?;
-            world.change_archetype(entity, values, removed)?;
-        }
-        Ok(())
-    }
-    #[cfg(not(feature = "rc"))]
-    fn scope_pop<'w>(
-        world: &'w mut World,
-        owner: Entity,
-    ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, EcsError> {
-        world.write_scope(|access| {
-            let Some(mut queue) = access.get_mut::<crate::entity_container::EntityQueue<()>>(owner)
-            else {
-                return Ok(None);
-            };
-            queue.pop_front()
-        })?
-    }
     fn pin_owned<'w>(
         world: &'w mut World,
         owner: Entity,
@@ -92,69 +55,25 @@ mod shared_maintenance_compile_checks {
             queue.front_owned()
         })?
     }
-    #[cfg(not(feature = "rc"))]
-    fn acquire_then_change(
-        world: &World,
-        entity: Entity,
-        target: Entity,
-        removed: &[ComponentId],
-    ) -> Result<(), EcsError> {
-        let owned = world.try_acquire(target)?;
-        let values = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
-            .map_err(|rejected| rejected.error)?;
-        world.change_archetype(entity, values, removed)?;
-        world.flush_destruction()
-    }
-    #[cfg(not(feature = "rc"))]
-    fn acquire_then_scope(
-        world: &World,
-        state: &mut AlterState,
-        entity: Entity,
-        target: Entity,
-    ) -> Result<(), EcsError> {
-        let owned = world.try_acquire(target)?;
-        let values = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
-            .map_err(|rejected| rejected.error)?;
-        state.scope(world, |alter| alter.alter(entity, values))??;
-        Ok(())
-    }
-    #[cfg(not(feature = "rc"))]
-    fn pop_then_change<T: 'static>(
-        world: &World,
-        mut source: EntityQueueMut<'_, '_, T>,
-        entity: Entity,
-        removed: &[ComponentId],
-    ) -> Result<(), EcsError> {
-        let Some(owned) = source.pop_front()? else {
-            return Ok(());
-        };
-        drop(source);
-        let values = crate::bundle_input::StrongArrayInput::<1, ()>::new([owned])
-            .map_err(|rejected| rejected.error)?;
-        world.change_archetype(entity, values, removed)
-    }
 }
 
-#[cfg(not(feature = "rc"))]
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
     archetype::Archetype,
     component::{ComponentId, ComponentInfo, StoragePolicy},
+    partition::PartitionMove,
+    registry::TypeRegistry,
+};
+use pi_ecs_storage::table::TableLayout;
+use pi_ecs_types::{
     entity::ArchetypeId,
     entity::{Entity, EntityLocation},
     error::EcsError,
-    partition::PartitionMove,
-    registry::TypeRegistry,
-    table::TableLayout,
 };
-/// 宿主/调度入口的世界借用：rc 单线程用独占可变借用，非 rc 多线程用共享只读借用。
+/// Host and scheduler hold an exclusive World borrow.
 /// 函数体内需要共享读时写 &*world，两种模式都成立；参数层仍可凭运行授权受控 unsafe 取值。
-#[cfg(feature = "rc")]
 pub type WorldRef<'a> = &'a mut World;
-/// 非 rc 共享 World；并发结构与原子负责同步，不把共享引用强转可变。
-#[cfg(not(feature = "rc"))]
-pub type WorldRef<'a> = &'a World;
 pub use world_inner::reborrow_world;
 /// 宿主访问门禁模式；转换由 Stage 和宿主入口驱动，World 只保存当前值。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,39 +90,117 @@ pub(crate) enum AccessMode {
     /// 仅允许不读取实体组件内容的只读诊断元数据；引用释放/关闭清理可继续，不能复活。
     Stopped,
 }
-/// rc 的借用负责独占；状态负责记录运行/维护及不可恢复停止，不能以借用替代失败状态。
-#[cfg(feature = "rc")]
+/// Shared runtime gate. The root host loan remains exclusive.
 pub(crate) struct AccessState {
-    /// 初始 Idle；实体会话进入 Maintaining，普通退出回 Idle，不可恢复失败保持 Stopped。
-    pub(crate) mode: std::cell::Cell<AccessMode>,
+    pub(crate) mode: AtomicAccessMode,
 }
-/// 非 rc 门禁单元：原子字打包模式与 pin 计数，不使用 UnsafeCell 或手写 Sync。
-/// 转换点只有宿主入口与 Stage 维护点；状态读写通过原子，工作线程只读已发布模式。
-#[cfg(not(feature = "rc"))]
-pub(crate) struct AccessState(
-    /// 低 8 位模式码，其余位为 pin 计数；具体编解码在门禁芯实现。
-    pub(crate) AtomicU32,
-);
+
+pub(crate) struct AtomicAccessMode(AtomicUsize);
+impl AtomicAccessMode {
+    pub(crate) const fn new(mode: AccessMode) -> Self {
+        Self(AtomicUsize::new(Self::encode(mode)))
+    }
+    const fn encode(mode: AccessMode) -> usize {
+        match mode {
+            AccessMode::Idle => 0,
+            AccessMode::Running => 1,
+            AccessMode::Maintaining => 2,
+            AccessMode::Stopped => 3,
+            AccessMode::Pinning(count) => {
+                assert!(count <= usize::MAX - 4);
+                count + 4
+            }
+        }
+    }
+    fn decode(bits: usize) -> AccessMode {
+        match bits {
+            0 => AccessMode::Idle,
+            1 => AccessMode::Running,
+            2 => AccessMode::Maintaining,
+            3 => AccessMode::Stopped,
+            n => AccessMode::Pinning(n - 4),
+        }
+    }
+    pub(crate) fn get(&self) -> AccessMode {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+    pub(crate) fn set(&self, next: AccessMode) {
+        if next == AccessMode::Stopped {
+            self.0.store(3, Ordering::Release);
+        } else {
+            let _ = self
+                .0
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                    (old != 3).then(|| Self::encode(next))
+                });
+        }
+    }
+    pub(crate) fn transition(&self, from: AccessMode, to: AccessMode) -> bool {
+        self.0
+            .compare_exchange(
+                Self::encode(from),
+                Self::encode(to),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, mode: AccessMode) {
+        self.0.store(Self::encode(mode), Ordering::Release);
+    }
+}
+impl AccessState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            mode: AtomicAccessMode::new(AccessMode::Idle),
+        }
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.mode.get() == AccessMode::Stopped
+    }
+    pub(crate) fn stop(&self) {
+        self.mode.set(AccessMode::Stopped);
+    }
+}
+
+/// 长期登记的来源凭证；World 移动后仍有效，不暴露可构造的数值。
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct WorldBinding(u64);
+
+impl std::fmt::Debug for WorldBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(debug_assertions)]
+        return f.debug_tuple("WorldBinding").field(&self.0).finish();
+        #[cfg(not(debug_assertions))]
+        f.write_str("WorldBinding")
+    }
+}
+
+impl WorldBinding {
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_id(self) -> u64 {
+        self.0
+    }
+}
+
 /// 支持分区的非泛型 World；游戏与渲染使用不同实例；持有核心固定身份实现和分区状态。
 /// 组件/Table/原型/通知全局共享；实体按出生分区分配，当前分区只存于位置用于分类系统过滤。
 pub struct World {
     /// 全 World 长期查询的 tick 需求登记，通知需求由 notifications.subscriptions 单源提供。
     pub(crate) tracking: crate::tracking::TrackingRegistry,
-    /// RC 整体关闭的单向状态；独占访问，不与 AccessState 的运行/停止门禁混为一谈。
-    #[cfg(feature = "rc")]
+    /// 整体关闭的单向状态；独占访问，不与 AccessState 的运行/停止门禁混为一谈。
     pub(crate) shutdown: crate::shutdown::ShutdownState,
-    /// 本 World 唯一且不复用的身份；由初始化入口从全局计数分配，恢复不改变。
-    /// QueryState 用它拒绝跨 World 复用，不能只凭 layout_epoch 判断兼容。
-    pub(crate) identity: u64,
-    /// 唯一身份定位入口；rc 为 RefCell 局部可变身份表，非 rc 保留原子后端。
+    /// 长期登记和缓存的不可伪造来源凭证。
+    pub(crate) binding: WorldBinding,
+    /// 唯一身份定位入口；同步槽表中统一保存位置与强弱计数。
     /// 身份表借用不得跨业务析构/用户回调或逃逸到组件结果，不共享转可变 World。
     pub(crate) entities: crate::entity_store::EntityIdentityStore,
     /// 统一类型化命令服务，payload 原地延迟可见，外部入口不提供组件权限。
-    pub(crate) commands: crate::command::CommandHub,
-    /// 不随游戏恢复回退，旧后台结果必须拒绝。
-    pub(crate) epoch: crate::command::WorldEpoch,
+    pub(crate) commands: pi_ecs_command::command::CommandHub,
     /// 显式推进的模拟时间，不等于 change_tick。
-    pub(crate) simulation_tick: crate::command::SimulationTick,
+    pub(crate) simulation_tick: pi_ecs_command::command::SimulationTick,
     /// 全 World 唯一资源实例。
     pub(crate) resources: crate::resource::ResourceStore,
     /// 每 World 的查询默认来源，独占维护修改，查询仅共享读取。
@@ -212,18 +209,12 @@ pub struct World {
     pub(crate) multi_resources: crate::resource::MultiResourceStore,
     /// 强引用归零只登记；阶段末无组件借用时收束物理销毁。
     pub(crate) pending_destruction: crate::destruction::PendingDestruction,
-    /// 单向/双向容器节点统一存储；节点不是实体组件，不带用途 T。
-    pub(crate) entity_nodes: crate::entity_container::EntityNodePools,
+    /// 按完整容器组件类型隔离的节点池目录，注册冻结后只读。
+    pub(crate) entity_nodes: crate::entity_container::NodePoolDirectory,
     /// 构造后固定的分区数，默认1；上限为 MAX_PARTITIONS，当前分区编号须小于该值。
     pub(crate) partition_count: usize,
-    /// 非零 u64 变化时钟，初始为 1，不是模拟帧；系统/宿主上下文取得一次 tick。
-    /// AtomicU64 无非零类型，封装必须保持非零不变量，恢复拒绝零，耗尽报错不回绕。
-    /// rc 为普通 u64，由 &mut 独占写；非 rc 为原子。
-    #[cfg(feature = "rc")]
-    pub(crate) change_tick: u64,
-    /// 非 rc 原子时钟，支持共享读取与并发分配。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) change_tick: AtomicU64,
+    /// Host-owned nonzero change clock; workers receive ticks before dispatch.
+    pub(crate) change_tick: u32,
     /// Added/Changed/Removed 的可靠多读者通知及历史旧值所有权。
     pub(crate) notifications: crate::notification::Notifications,
     /// 本 World 恢复后递增，所有布局相关派生计划须失效重建。
@@ -231,24 +222,22 @@ pub struct World {
     /// 本 World 独占的类型、Table 布局及动态原型登记；不与另一 World 共用可变登记状态。
     pub(crate) registry: TypeRegistry,
     /// 冻结前为 None；全局 Table/稀疏/原型成员准备成功后一次安装。
-    pub(crate) storage: Option<crate::storage::WorldStorage>,
+    pub(crate) storage: Option<pi_ecs_storage::storage::WorldStorage>,
     // 单一内部门禁：Idle 可进入多个宿主只读 pin 或 Running/Maintaining 排他态。
     // pin 存活时拒绝运行、组件写与维护；全部读授权释放后才可转入冲突状态。
     // 子 Schedule 复用根运行授权；完成任务/借用/提交收束后才回 Idle，不可恢复失败进停止态。
     // 宿主运行后使用具体资源/flush/settle/恢复入口，不返回整个 &mut World，也不共享转可变。
-    // 停止态传播：entity_scope/write/pin/query/try_acquire/spawn/change_archetype、
+    // 停止态传播：entity_scope/write/pin/query/try_acquire/insert/change_archetype、
     // 资源/默认值修改、通知订阅/回收、原型登记、flush/settle/迁区以及阶段运行均不得重新进入。
     // 各自 Result 入口须在数据访问与时钟分配前返回错误；停止不解释为缺组件/空集合。
     // 允许只读诊断元数据、拥有责任释放和整体关闭清理；禁止新增强/弱责任或重置停止状态。
-    // RC EntityScope 与 WorldWrite 的组件访问先检查本次授权；本地通知失败不能被闭包捕获后解除。
+    // EntityScope 与 WorldWrite 的组件访问先检查本次授权；本地通知失败不能被闭包捕获后解除。
     // World 只保存 AccessState；模式转换、等待与失败停机的驱动在 Stage 和宿主入口。
     /// # 用途
     /// 共享授权门禁及停止状态；不授予业务值访问，转换受宿主或根运行协议约束。
     pub(crate) access: AccessState,
 }
-// 非 rc 下 World 必须可跨线程共享；字段不满足 Sync 时此处编译失败，禁止用 unsafe impl 绕过。
 // 依赖 storage 的 RowCell、SparseArray/RawArr 自身 Sync 不变量；运行期协议仍待实现验证。
-#[cfg(not(feature = "rc"))]
 const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<World>();
@@ -280,67 +269,35 @@ impl Drop for WorldPin<'_> {
 /// 宿主独占组件访问，不是整个可变 World；不开放结构维护，无 Copy/Clone/提前解锁。
 /// 与 pin、运行、其他写访问和维护互斥，Drop 释放，forget 只泄漏授权使冲突持续拒绝。
 pub struct WorldWrite<'w> {
-    /// rc 持有从 &mut World 取得的独占借用；普通安全代码直接写，不靠内部可变性。
-    #[cfg(feature = "rc")]
+    /// 持有从 &mut World 取得的独占借用；普通安全代码直接写，不靠内部可变性。
     pub(crate) world: &'w mut World,
-    /// 非 rc 只持有共享 World，内部访问由运行授权与并发存储约束。
-    #[cfg(not(feature = "rc"))]
-    pub(crate) world: &'w World,
     /// 成功取得写授权后分配的非零时间，全部组件/资源/容器标记共用，不在每项写入时重新分配。
     pub(crate) tick: crate::change_detection::ChangeTick,
     /// 本次点查已验证的声明；结果独占短借令牌，期间声明不能替换或释放。
-    #[cfg(feature = "rc")]
     pub(super) point_declaration: Option<crate::access::AccessDeclaration>,
 }
 impl<'w> WorldWrite<'w> {
-    /// 共享读取借用本访问对象；rc 结果只能绑定本次借用，不能越过 &mut World。
-    #[cfg(feature = "rc")]
+    /// 共享读取借用本访问对象；结果只能绑定本次借用，不能越过 &mut World。
     pub fn get<C: crate::component::Component>(
         &self,
         entity: Entity,
     ) -> Option<crate::component::ComponentRead<'_, '_, C>> {
         Self::write_get_inner::<C>(self, entity)
     }
-    /// 非 rc 共享读取；结果可绑定 World 寿命。
-    #[cfg(not(feature = "rc"))]
-    pub fn get<C: crate::component::Component>(
-        &self,
-        entity: Entity,
-    ) -> Option<crate::component::ComponentRead<'_, 'w, C>> {
-        Self::write_get_inner::<C>(self, entity)
-    }
-    /// 短借用防止冲突结果并存；rc 从独占 World 重借，结果绑定 &mut self。
-    #[cfg(feature = "rc")]
+    /// 短借用防止冲突结果并存；从独占 World 重借，结果绑定 &mut self。
     pub fn get_mut<C: crate::component::Component>(
         &mut self,
         entity: Entity,
     ) -> Option<crate::component::ComponentWrite<'_, '_, C>> {
         Self::write_get_mut_inner::<C>(self, entity)
     }
-    /// 非 rc 写读取；结果可绑定 World 寿命。
-    #[cfg(not(feature = "rc"))]
-    pub fn get_mut<C: crate::component::Component>(
-        &mut self,
-        entity: Entity,
-    ) -> Option<crate::component::ComponentWrite<'_, 'w, C>> {
-        Self::write_get_mut_inner::<C>(self, entity)
-    }
     /// 只准备本实体的组合点查，先检查 Q 内部别名/类型及目标，失败不改值、不创建全局缓存。
-    /// RC：非法组件访问组合报 InvalidInput；无实体为 NotFound/NoSuchEntity，不匹配为 InvalidInput/NotMatched。
+    /// 非法组件访问组合报 InvalidInput；无实体为 NotFound/NoSuchEntity，不匹配为 InvalidInput/NotMatched。
     /// 已停止的授权报 InvalidState。结果绑定 &mut self；不开放任意结构操作。
-    #[cfg(feature = "rc")]
     pub fn query_one_mut<Q: crate::query::QueryData>(
         &mut self,
         entity: Entity,
     ) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::write_query_one_inner::<Q>(self, entity)
-    }
-    /// 非 rc 结果可绑定 World 寿命。
-    #[cfg(not(feature = "rc"))]
-    pub fn query_one_mut<Q: crate::query::QueryData>(
-        &mut self,
-        entity: Entity,
-    ) -> Result<Q::Item<'_, 'w>, EcsError> {
         Self::write_query_one_inner::<Q>(self, entity)
     }
 }
@@ -356,7 +313,6 @@ impl World {
     /// 组件结果借用 'a；身份责任能力仍绑定原来源 'w。
     /// # Safety
     /// 调用者保证位置已发布且有效，整个 'a 无冲突写入或结构修改。
-    #[cfg(feature = "rc")]
     pub(crate) unsafe fn read_component_at<'a, 'w: 'a, C: crate::component::Component>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
         entity: Entity,
@@ -370,7 +326,6 @@ impl World {
     /// cell 和 location 必须同源；时钟耗尽标停并 panic，结果保留 'w 的身份责任能力。
     /// # Safety
     /// 调用者持 Maintaining，保证 location 当前有效且整个 'a 无冲突槽或结构访问。
-    #[cfg(feature = "rc")]
     pub(crate) unsafe fn scope_write_component_at<'a, 'w: 'a, C: crate::component::Component>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
         entity: Entity,
@@ -386,15 +341,14 @@ impl World {
     /// 行与身份移交后，通知发布失败在展开中标停；已发布值留给关闭清理。
     /// # Safety
     /// 调用者持匹配模式的结构权限，无冲突值、节点或布局借用；系统已验证有序声明。
-    #[cfg(feature = "rc")]
-    pub(crate) unsafe fn install_spawn<'w, B: crate::bundle::Bundle>(
+    pub(crate) unsafe fn install_insert<'w, B: crate::bundle::Bundle>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
-        domain: crate::entity::AllocationDomain,
+        domain: pi_ecs_types::entity::AllocationDomain,
         authorized: Option<&[ComponentId]>,
         system_tick: Option<crate::change_detection::ChangeTick>,
         values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError> {
-        unsafe { Self::install_spawn_inner(cell, domain, authorized, system_tick, values) }
+        unsafe { Self::install_insert_inner(cell, domain, authorized, system_tick, values) }
     }
 
     /// # 用途
@@ -402,7 +356,6 @@ impl World {
     /// 空操作不分配 tick；成功发布一次修改，普通错误保留源实体与原门禁。
     /// # Safety
     /// cell 来自独占根，调用者已通过 Idle 或持有 Maintaining 结构授权，无冲突业务借用。
-    #[cfg(feature = "rc")]
     pub(crate) unsafe fn change_archetype_in_cell<B: crate::bundle::Bundle>(
         cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
         entity: Entity,
@@ -415,7 +368,7 @@ impl World {
     /// # 用途
     /// 分配进程内非零且永不复用的身份；全局 checked 分配，耗尽后永久返回 ResourceExhausted。
     /// 不允许计数回绕恢复可用，不消耗失败后再次分配历史编号；并发构造须保持唯一性。
-    pub(crate) fn allocate_identity() -> Result<u64, EcsError> {
+    pub(crate) fn allocate_identity() -> Result<WorldBinding, EcsError> {
         Self::allocate_identity_inner()
     }
     /// # 用途
@@ -423,7 +376,6 @@ impl World {
     /// run 可跨操作保存 OwnedEntity，但组件借用须在下一次冲突操作前结束。
     /// 普通入口错误不调用 run；闭包错误原样返回，已完成操作不回滚；panic 不得捕获后继续使用 World。
     /// 正常/展开退出释放局部拥有责任和授权；不自动 flush_destruction、settle 或推进模拟时间。
-    /// rc 由 &mut World 排除外部访问；非 rc 同样需要唯一宿主维护会话。
     /// 仅在 Idle、registry 已冻结且 storage 已安装时执行 run；拒绝不取 tick、不修改状态。
     /// 入口从宿主独占根派生同源能力，进入 Maintaining 并由私有 EntityScopeSession 管理退出。
     /// run 返回 Ok/普通 Err 后结束字段借用并归还会话；已停止的状态不得因正常返回恢复 Idle。
@@ -452,94 +404,49 @@ impl World {
         Self::read_change_tick_inner(self)
     }
     /// # 用途
-    /// RC 静态独占不替代状态检查：仅 Idle/未关闭且无遗留授权时取得写授权。
+    /// 静态独占不替代状态检查：仅 Idle/未关闭且无遗留授权时取得写授权。
     /// Running/Pinning/Maintaining/Stopped/关闭均在数据访问和分配 tick 前拒绝。
     /// 成功后 checked 分配一次非零 tick；耗尽不交付对象，释放本次授权，不回绕。
     /// 之后写包装共用该 tick，实际标记才产生变化；展开由原守卫标停，不能恢复运行。
-    #[cfg(feature = "rc")]
     pub fn write(&mut self) -> Result<WorldWrite<'_>, EcsError> {
         Self::write_inner(self)
     }
-    /// 非 rc 申请宿主独占组件访问，冲突前置报错不等待且不消耗 tick。
     /// 取得授权后分配一次非零 ChangeTick；耗尽报错并释放本次授权，不返回写对象、不回绕。
     /// 成功但未修改值可消耗 tick，不产生值变化或通知；普通/内置/资源全部写包装共用该 tick。
-    #[cfg(not(feature = "rc"))]
-    pub fn write(&self) -> Result<WorldWrite<'_>, EcsError> {
-        /* 设计已确认：
-        检查运行状态并取得独占访问授权，冲突立即拒绝，不推进时钟。
-        原子分配本次非零 tick；耗尽则清理本次授权并报错，不发布可写对象。
-        成功构造持授权与固定 tick 的 WorldWrite；后续实际标记复用 tick。
-        无写入也不退回 tick，不生成业务通知；失败耗尽后的停止状态按全局时钟契约处理。
-        */
-        Self::write_inner(self)
-    }
     /// # 用途
-    /// RC 完整复用 World::write 的状态检查与一次 tick 分配；前置拒绝不调用 run。
+    /// 完整复用 World::write 的状态检查与一次 tick 分配；前置拒绝不调用 run。
     /// run 仅短借写对象，R 不得含本次组件引用；正常结束释放授权，panic 标停并原样传播。
     /// Changed 发布失败局部标停，闭包内捕获 panic 后仍拒绝组件与资源访问，退出不恢复 Idle。
     /// 已发布写入不回滚，不补 finish，不自动 flush/settle。
-    #[cfg(feature = "rc")]
     pub fn write_scope<'w, R>(
         &'w mut self,
         run: impl for<'a> FnOnce(&'a mut WorldWrite<'w>) -> R,
     ) -> Result<R, EcsError> {
         Self::write_scope_inner(self, run)
     }
-    /// 非 rc 完整复用 write 的授权与一次 tick 分配；不为闭包另取 tick。
     /// R 可含 World 寿命的 OwnedEntity，不得含本次组件借用。
     /// 拒绝不调用 run，正常/展开释放授权，闭包中结构维护冲突须报错。
-    #[cfg(not(feature = "rc"))]
-    pub fn write_scope<'w, R>(
-        &'w self,
-        run: impl for<'a> FnOnce(&'a mut WorldWrite<'w>) -> R,
-    ) -> Result<R, EcsError> {
-        Self::write_scope_inner(self, run)
-    }
-    /// rc 取得唯一只读授权：&mut World 被重借为 &World，pin 期间不能再取得 &mut。
-    #[cfg(feature = "rc")]
+    /// 取得唯一只读授权：&mut World 被重借为 &World，pin 期间不能再取得 &mut。
     pub fn pin(&mut self) -> Result<WorldPin<'_>, EcsError> {
         Self::pin_inner(self)
     }
-    /// 非 rc 取得一份宿主只读授权，多读允许；运行/维护/停止态冲突前置报错。
     /// 所有冲突入口须检查同一读授权状态；计数增持/释放仍允许但归零只登记，不物理销毁。
-    #[cfg(not(feature = "rc"))]
-    pub fn pin(&self) -> Result<WorldPin<'_>, EcsError> {
-        Self::pin_inner(self)
-    }
-    /// rc 作用域：独占借用期间执行，闭包结束自动归还。
-    #[cfg(feature = "rc")]
+    /// 作用域：独占借用期间执行，闭包结束自动归还。
     pub fn read_scope<'w, R>(
         &'w mut self,
         run: impl for<'a> FnOnce(&'a WorldPin<'w>) -> R,
     ) -> Result<R, EcsError> {
         Self::read_scope_inner(self, run)
     }
-    /// 非 rc：run 仅在 pin 授权期执行，R 不得携带本次 pin 的借用。
     /// 申请拒绝不执行闭包，闭包 panic 展开释放授权；闭包内冲突维护应拒绝，不能提前解锁。
-    #[cfg(not(feature = "rc"))]
-    pub fn read_scope<'w, R>(
-        &'w self,
-        run: impl for<'a> FnOnce(&'a WorldPin<'w>) -> R,
-    ) -> Result<R, EcsError> {
-        Self::read_scope_inner(self, run)
-    }
-    /// rc 增持身份：&mut 独占，计数更新无需原子。
-    #[cfg(feature = "rc")]
+    /// 增持身份：&mut 独占，计数更新无需原子。
     pub fn try_acquire(
         &mut self,
         entity: Entity,
     ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
         Self::try_acquire_inner(self, entity)
     }
-    /// 非 rc 原子增持完整身份；不授予组件访问。
     /// 未知键/代际失效/PendingDestroy/Dead/计数溢出拒绝，不改变计数、不复活。
-    #[cfg(not(feature = "rc"))]
-    pub fn try_acquire(
-        &self,
-        entity: Entity,
-    ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
-        Self::try_acquire_inner(self, entity)
-    }
 
     // 宿主共享单组件读取迁入 WorldPin::get，不保留脱离读授权的 World::get。
     // 宿主写点查迁入 WorldWrite，禁止脱离独占组件授权取得写结果。
@@ -565,12 +472,11 @@ impl World {
     /// 校验后自动复用或登记原型，按最大覆盖 Table（同分首次登记）确定数据源；
     /// 自首次原型/物理创建修改起失败 panic，不回滚、不捕获后继续使用 World。
     /// 成功返回初始 strong=1 的拥有引用；初始分区为 domain，组件 Added/Changed 共用本次 tick。
-    /// rc 宿主入口仅 Idle 进入 Maintaining，正常退出回 Idle，修改后展开保持 Stopped，不在 Running 内重入。
-    /// rc 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
-    #[cfg(feature = "rc")]
-    pub fn spawn<B: crate::bundle::Bundle>(
+    /// 宿主入口仅 Idle 进入 Maintaining，正常退出回 Idle，修改后展开保持 Stopped，不在 Running 内重入。
+    /// 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
+    pub fn insert<B: crate::bundle::Bundle>(
         &mut self,
-        domain: crate::entity::AllocationDomain,
+        domain: pi_ecs_types::entity::AllocationDomain,
         values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
         /* 设计已确认：
@@ -579,7 +485,7 @@ impl World {
         首次创建修改后失败 panic；以 domain 同时分配身份和设置当前分区。
         安装值与引用责任，发布成员和位置，最后发布 Added/Changed，返回初始拥有引用。
         */
-        Self::spawn_inner(self, domain, values)
+        Self::insert_inner(self, domain, values)
     }
     /// # 用途
     /// 从 values 的完整组件类型集合推导原型并创建实体，不要求调用者预登记原型。
@@ -589,36 +495,25 @@ impl World {
     /// 校验后自动复用或登记原型，按最大覆盖 Table（同分首次登记）确定数据源；
     /// 自首次原型/物理创建修改起失败 panic，不回滚、不捕获后继续使用 World。
     /// 成功返回初始 strong=1 的拥有引用；初始分区为 domain，组件 Added/Changed 共用本次 tick。
-    /// rc 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
-    /// 非 rc 入口内部取得排他准备能力；不得在并行查询持借用时扩展原型。
-    #[cfg(not(feature = "rc"))]
-    pub fn spawn<B: crate::bundle::Bundle>(
-        &self,
-        domain: crate::entity::AllocationDomain,
-        values: B,
-    ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
-        // 核心流程见 rc 的 World::spawn；差异为共享入口须取得运行/维护授权，不能强转 &mut World。
-        Self::spawn_inner(self, domain, values)
-    }
+    /// 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
 
     /// # 用途
-    /// 在已有系统运行结构授权下创建实体；access 是本 Spawn 位置的同源叶子，partition 为其固定分区。
+    /// 在已有系统运行结构授权下创建实体；access 是本 Insert 位置的同源叶子，partition 为其固定分区。
     /// ordered_components 是该位置授权的有序完整清单；输入的 Shape 不构成安全证明。
     /// 逐项核对实际输入类型和来源，且只用授权清单计划目标与发布通知；前置拒绝不发布实体。
-    /// 安装及发布顺序复用 World::spawn：默认不创建新 Table，直接写空槽，再发布成员、位置和 Added/Changed。
+    /// 安装及发布顺序复用 World::insert：默认不创建新 Table，直接写空槽，再发布成员、位置和 Added/Changed。
     /// 出生域与初始位置取 partition 的同一编号，tick 使用系统 this_run；不重入 Idle 门禁、不分配新 tick。
     /// 成功返回初始 strong，同系统授权寿命；展开沿已有停止和责任清理规则。
     /// # Safety
     /// 调用者须持完整目标的排他结构写授权，排除会被表/稀疏值搬移失效的活视图。
-    #[cfg(feature = "rc")]
-    pub(crate) unsafe fn spawn_from_system<'w, B: crate::bundle::Bundle>(
+    pub(crate) unsafe fn insert_from_system<'w, B: crate::bundle::Bundle>(
         access: &crate::access::RunAccess<'w>,
-        partition: crate::entity::PartitionId,
+        partition: pi_ecs_types::entity::PartitionId,
         ordered_components: &[crate::component::ComponentId],
         tick: crate::change_detection::ChangeTick,
         values: B,
     ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError> {
-        Self::spawn_from_system_inner(access, partition, ordered_components, tick, values)
+        Self::insert_from_system_inner(access, partition, ordered_components, tick, values)
     }
 
     /// 交还 forget 转出的外部强引用，不无视其他持有者强制销毁。
@@ -628,14 +523,14 @@ impl World {
     /// # Safety
     /// entity 必须属于本 World，且调用者拥有一份 forget 转出的未释放强引用责任。
     /// 每份责任只调用一次，复制裸 Entity 不增加责任；重复释放不是幂等操作。
-    pub unsafe fn despawn(&mut self, entity: Entity) -> Result<bool, EcsError> {
+    pub unsafe fn delete(&mut self, entity: Entity) -> Result<bool, EcsError> {
         /* 设计流程：
         中文伪码：
           校验外部责任，交还一份 strong；非零返回 false。
           归零禁止增持/升级，登记 PendingDestroy 并返回 true，不隐藏本阶段组件。
           阶段末或宿主显式 flush_destruction 才收束物理销毁。
         */
-        Self::despawn_inner(self, entity)
+        Self::delete_inner(self, entity)
     }
 
     /// # 用途
@@ -646,9 +541,8 @@ impl World {
     /// 校验后自动复用/登记目标原型，不要求调用者预登记；不新增组件或 Table。
     /// 自首次原型/物理创建修改起失败 panic，不回滚；成功返回时新组合与位置已发布。
     /// 保留共有值及变化 tick；移除值按订阅转交 Removed 或释放，新增/移除共用本次结构 tick。
-    /// rc 宿主仅 Idle 认领 Maintaining，正常退出回 Idle，修改后展开保持 Stopped。
+    /// 宿主仅 Idle 认领 Maintaining，正常退出回 Idle，修改后展开保持 Stopped。
     /// 调用前必须结束冲突组件借用；保留拥有引用时从 EntityScope 调用，Running 内使用 QueryAlter 而非重入宿主入口。
-    #[cfg(feature = "rc")]
     pub fn change_archetype<B: crate::bundle::Bundle>(
         &mut self,
         entity: Entity,
@@ -672,18 +566,7 @@ impl World {
     /// 校验后自动复用/登记目标原型，不要求调用者预登记；不新增组件或 Table。
     /// 自首次原型/物理创建修改起失败 panic，不回滚；成功返回时新组合与位置已发布。
     /// 保留共有值及变化 tick；移除值按订阅转交 Removed 或释放，新增/移除共用本次结构 tick。
-    /// rc 调用前必须结束冲突组件借用；保留拥有引用时从 EntityScope 调用。
-    /// 非 rc 内部取得结构排他与原型登记能力，冲突在修改前报错。
-    #[cfg(not(feature = "rc"))]
-    pub fn change_archetype<B: crate::bundle::Bundle>(
-        &self,
-        entity: Entity,
-        added: B,
-        removed: &[ComponentId],
-    ) -> Result<(), EcsError> {
-        // 核心流程见 rc 的 World::change_archetype；共享入口不能构造整份 &mut World。
-        Self::change_archetype_inner(self, entity, added, removed)
-    }
+    /// 调用前必须结束冲突组件借用；保留拥有引用时从 EntityScope 调用。
     /// 在初始化登记阶段显式登记 T 与 storage；不要求 Clone 或 Default。
     /// 同类型同策略返回原 ComponentId，冲突或冻结后登记错误且登记不变。
     /// T 显式实现 Component，框架从 T::Access 生成一致的分类/释放元数据；不构造业务值。
@@ -723,8 +606,8 @@ impl World {
     /// 动态原型仅追加声明，不新增 Table；选最大覆盖的子集 Table，同分选先登记者。
     /// 未登记或重复组件、未冻结或编号耗尽返回错误且不公开半声明；不创建实体。
     /// 内部顺序：registry.plan_archetype → storage.prepare_archetype → registry.commit；
-    /// 普通错误在提交前返回；RC 成功只增加原型数量，不推进布局替换代次，查询/Alter 增量扫描。
-    /// RC 此公开宿主入口仅 Idle；Running 中新增原型只由已有排他结构操作的内部准备路径完成，不能重入宿主门禁。
+    /// 普通错误在提交前返回；成功只增加原型数量，不推进布局替换代次，查询/Alter 增量扫描。
+    /// 此公开宿主入口仅 Idle；Running 中新增原型只由已有排他结构操作的内部准备路径完成，不能重入宿主门禁。
     pub fn register_archetype(
         &mut self,
         components: &[ComponentId],
@@ -734,7 +617,7 @@ impl World {
 
     /// 显式选择本 World 基础 Table；base 必须 variant=0 且 components 包含其全部组件。
     /// components 必须符合已有集合幂等规则；失败不登记半原型，不允许跨 World 使用编号。
-    /// 与 register_archetype 共用内部 plan → storage prepare → commit 及 RC 宿主 Idle 门禁；base 必须 variant=0。
+    /// 与 register_archetype 共用内部 plan → storage prepare → commit 及 宿主 Idle 门禁；base 必须 variant=0。
     pub fn register_archetype_on(
         &mut self,
         base: ArchetypeId,
@@ -750,9 +633,8 @@ impl World {
     pub fn notifications(&self) -> &crate::notification::Notifications {
         &self.notifications
     }
-    /// rc：宿主 Idle 静止点登记通知订阅；组件须已登记，Running/Stopped/关闭拒绝。
+    /// 宿主 Idle 静止点登记通知订阅；组件须已登记，Running/Stopped/关闭拒绝。
     /// 系统阶段初始化改走 ParameterRegistration::subscribe_notice，不复用本宿主入口放宽门禁。
-    #[cfg(feature = "rc")]
     pub fn subscribe_notice(
         &mut self,
         component: ComponentId,
@@ -760,9 +642,8 @@ impl World {
     ) -> Result<crate::notification::NoticeSubscription, EcsError> {
         self.subscribe_notice_inner(component, kind)
     }
-    /// rc：宿主 Idle/Stopped 静止点注销通知订阅；不推进其他读者游标，Running/关闭拒绝。
+    /// 宿主 Idle/Stopped 静止点注销通知订阅；不推进其他读者游标，Running/关闭拒绝。
     /// 系统失败清理/注销经 ParameterRegistration::unsubscribe_notice；关闭由其清偿作用域承担。
-    #[cfg(feature = "rc")]
     pub fn unsubscribe_notice(
         &mut self,
         subscription: crate::notification::NoticeSubscription,
@@ -820,10 +701,9 @@ impl World {
     /// 宿主静止点执行单个纯迁区请求；组件全局不动，只提交 EntityLocation.partition。
     /// self 必须已冻结且为 Idle，无活宿主授权、查询结果或存储视图；&mut World 不代替状态检查。
     /// Running/Stopped/Closing/Closed 拒绝；系统不能重入本入口，首轮不提供系统内迁区能力。
-    /// request.entity 必须属于本 World、完整身份有效且位置非 Null；RC strong 必须大于零。
+    /// request.entity 必须属于本 World、完整身份有效且位置非 Null；strong 必须大于零。
     /// request.target 必须小于本 World 固定 partition_count；出生域、完整键与计数保持。
     /// 在全部前提检查后，同区请求幂等返回，不改任何位置或分配 tick。
-    /// 成功仅改变当前位置分区；table/table_row/archetype/archetype_row、成员顺序、
     /// 所有值及 added/changed tick 保持，不认领/搬移/移除物理行，不登记 settle 工作。
     /// 当前查询与排序均不按分区收窄，首轮没有额外“分区系统实体集合”需要同步。
     /// 后续宿主 locate/查询观察新分区；不发 Added/Removed/Changed，不触发自动判区插件。
@@ -842,7 +722,7 @@ impl World {
     }
     /// 回收通知系统中已无读者借用且通过最小游标的 Removed 旧值；统一经 release_value 选择特殊释放。
     /// 调用者须处于无通知批次/旧值借用的收束点；普通 Added/Changed 头不在此释放。
-    /// RC 仅宿主 Idle 进入 Maintaining，成功回 Idle，异常标停；不在 Running 内嵌套调用。
+    /// 仅宿主 Idle 进入 Maintaining，成功回 Idle，异常标停；不在 Running 内嵌套调用。
     /// 不分配业务 tick、不物理销毁归零实体/回收身份槽；新归零仅登记，宿主可随后 flush_destruction。
     /// 阶段末统一 flush 主体在已有 Running 授权内执行相同旧值释放协议，不重入此宿主门禁。
     pub fn reclaim_notifications(&mut self) -> Result<(), EcsError> {
@@ -861,10 +741,10 @@ impl World {
     /// Table 整理须同步修正原型成员的 table_row；原型成员填洞须修正 EntityLocation::archetype_row。
     /// SparseSet 不参与阶段末整理；其 remove 只返回 OwningPtr，不搬动其他实体。
     /// 整理前准备动作表和所需空间；开始搬行后失败直接 panic，不回滚。
-    /// RC 当前公开入口仅宿主 Idle 认领 Maintaining，正常返回回 Idle，搬行后展开保持 Stopped。
+    /// 当前公开入口仅宿主 Idle 认领 Maintaining，正常返回回 Idle，搬行后展开保持 Stopped。
     /// 调度不得在 Running 内直接重入此宿主入口；需要运行内整理时另有显式设计后才提供能力。
     /// 不随每个 Stage 自动执行，避免隐式搬行。
-    /// RC 委托 WorldStorage::settle，接收 SettledLocation 后经身份表无分配修正全部位置；
+    /// 委托 WorldStorage::settle，接收 SettledLocation 后经身份表无分配修正全部位置；
     /// 应用时保留当前分区，交接完成前不可返回 Idle 或恢复业务读取，失败保持 Stopped。
     pub fn settle(&mut self) -> Result<(), EcsError> {
         /* 设计已确认：沿用 pi_world 的阶段末整理，先准备动作表再执行。

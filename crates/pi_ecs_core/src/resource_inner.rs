@@ -1,5 +1,5 @@
 //! 资源宿主配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod rc_run_resource_tests {
     use crate::{
         access::*, resource::ResourceId, unsafe_world_cell::UnsafeWorldCell, world::World,
@@ -164,7 +164,7 @@ mod rc_run_resource_tests {
                         let mut value = access.resource_mut::<u32>(id, tick).unwrap().unwrap();
                         let window = crate::change_detection::ChangeWindow {
                             last_run: Some(crate::change_detection::ChangeTick::new(
-                                std::num::NonZeroU64::new(tick.get() - 1).unwrap(),
+                                std::num::NonZeroU32::new(tick.get() - 1).unwrap(),
                             )),
                             this_run: tick,
                         };
@@ -187,8 +187,7 @@ mod rc_run_resource_tests {
     }
 }
 
-#[cfg(feature = "rc")]
-fn run_resource_error() -> crate::error::EcsError {
+fn run_resource_error() -> pi_ecs_types::error::EcsError {
     pi_ecs_types::error::classified_error(
         pi_ecs_types::error::ErrorKind::InvalidState,
         "资源叶子权限、类型或生产者绑定无效",
@@ -196,7 +195,6 @@ fn run_resource_error() -> crate::error::EcsError {
 }
 // 类型擦除只擦除查元数据的单态函数；不缓存 World、值地址或生产者责任。
 // 所有映射/版本仍以 MultiResourceCore<T> 为单源；非泛型入口经 TypeId 选择安全 downcast。
-#[cfg(feature = "rc")]
 static PRODUCER_LOOKUPS: std::sync::OnceLock<
     std::sync::Mutex<
         std::collections::HashMap<
@@ -205,7 +203,6 @@ static PRODUCER_LOOKUPS: std::sync::OnceLock<
         >,
     >,
 > = std::sync::OnceLock::new();
-#[cfg(feature = "rc")]
 fn producer_lookup<T: Send + Sync + 'static>(
     entry: &dyn std::any::Any,
     producer: u64,
@@ -221,7 +218,7 @@ fn producer_lookup<T: Send + Sync + 'static>(
     })
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod multi_resource_producer_batch {
     use crate::world::World;
     use std::sync::{
@@ -244,11 +241,12 @@ mod multi_resource_producer_batch {
         let id = world.register_multi_resource::<Payload>().unwrap();
         world.register_multi_resource::<u32>().unwrap();
         world.finish_registration().unwrap();
-        let world_id = crate::unsafe_world_cell::UnsafeWorldCell::from_ref(&world).id();
+        let world_binding =
+            crate::unsafe_world_cell::UnsafeWorldCell::from_ref(&world).world_binding();
         let first = world
             .schedule_scope(|world| {
                 world.parameter_registration_scope(|mut scope| {
-                    assert_eq!(scope.world_id(), world_id);
+                    assert_eq!(scope.world_binding(), world_binding);
                     assert_eq!(scope.multi_resource_id::<Payload>(), Some(id));
                     let first = scope.register_producer(Payload(7, drops.clone()))?;
                     let rollback = scope.register_producer(Payload(11, drops.clone()))?;
@@ -529,7 +527,7 @@ mod multi_resource_producer_batch {
         assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 }
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod host_registry_resource_batch {
     use crate::world::World;
     use std::sync::{
@@ -556,7 +554,7 @@ mod host_registry_resource_batch {
             AccessMode::Maintaining,
             AccessMode::Stopped,
         ] {
-            world.access.mode.set(mode);
+            world.access.mode.set_for_test(mode);
             assert!(world.register_resource::<u32>().is_err());
             assert!(world.register_multi_resource::<u32>().is_err());
             assert!(world.insert_resource(9u32).is_err());
@@ -566,17 +564,17 @@ mod host_registry_resource_batch {
             assert!(world.finish_registration().is_err());
             assert_eq!(world.read_change_tick(), before);
         }
-        world.access.mode.set(AccessMode::Idle);
+        world.access.mode.set_for_test(AccessMode::Idle);
         assert_eq!(
             world
                 .read_scope(|pin| pin.resource::<u32>().copied())
                 .unwrap(),
             Some(7)
         );
-        world.change_tick = u64::MAX;
+        world.change_tick = u32::MAX;
         assert!(world.write().is_err());
         assert!(world.insert_resource(11u32).is_err());
-        assert_eq!(world.read_change_tick().get(), u64::MAX);
+        assert_eq!(world.read_change_tick().get(), u32::MAX);
         assert_eq!(world.remove_resource::<u32>().unwrap(), Some(7));
     }
     #[test]
@@ -726,11 +724,10 @@ mod host_registry_resource_batch {
         assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 }
-#[cfg(feature = "rc")]
 impl crate::world::World {
     pub(super) fn register_multi_resource_inner<T: Send + Sync + 'static>(
         &mut self,
-    ) -> Result<crate::resource::ResourceId, crate::error::EcsError> {
+    ) -> Result<crate::resource::ResourceId, pi_ecs_types::error::EcsError> {
         idle(self)?;
         let ty = std::any::TypeId::of::<T>();
         PRODUCER_LOOKUPS
@@ -772,23 +769,22 @@ impl crate::world::World {
     pub(super) fn producer_binding_inner(
         &self,
         _registration: &crate::parameter_registration::ProducerRegistration,
-    ) -> Result<crate::resource::ProducerBinding, crate::error::EcsError> {
+    ) -> Result<crate::resource::ProducerBinding, pi_ecs_types::error::EcsError> {
         let invalid = || {
             pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidState,
                 "生产者绑定来源或责任无效",
             )
         };
-        let mode = self.access.mode.replace(crate::world::AccessMode::Stopped);
+        let mode = self.access.mode.get();
         let allowed = matches!(
             mode,
             crate::world::AccessMode::Idle | crate::world::AccessMode::Running
         );
-        self.access.mode.set(mode);
         if !allowed
             || self.shutdown != crate::shutdown::ShutdownState::Open
             || !self.registry.frozen
-            || _registration.world_identity != self.identity
+            || _registration.world_binding != self.binding
         {
             return Err(invalid());
         }
@@ -813,8 +809,8 @@ impl crate::world::World {
         lookup(entry.as_ref(), _registration.producer).ok_or_else(invalid)
     }
 }
-use crate::{change_detection::Mut, error::EcsError, resource::ResourceId, world::World};
-#[cfg(feature = "rc")]
+use crate::{change_detection::Mut, resource::ResourceId, world::World};
+use pi_ecs_types::error::EcsError;
 fn multi_read<T: Send + Sync + 'static>(world: &World) -> Option<super::MultiResourceRead<'_, T>> {
     let id = world
         .multi_resources
@@ -828,11 +824,9 @@ fn multi_read<T: Send + Sync + 'static>(world: &World) -> Option<super::MultiRes
         unsafe { std::slice::from_raw_parts(core.values_root.as_ptr(), core.producers.len()) };
     Some(super::MultiResourceRead { values })
 }
-#[cfg(feature = "rc")]
 fn idle(world: &World) -> Result<(), EcsError> {
-    let mode = world.access.mode.replace(crate::world::AccessMode::Stopped);
+    let mode = world.access.mode.get();
     let allowed = matches!(mode, crate::world::AccessMode::Idle);
-    world.access.mode.set(mode);
     if !allowed || !matches!(world.shutdown, crate::shutdown::ShutdownState::Open) {
         return Err(pi_ecs_types::error::classified_error(
             pi_ecs_types::error::ErrorKind::InvalidState,
@@ -841,7 +835,6 @@ fn idle(world: &World) -> Result<(), EcsError> {
     }
     Ok(())
 }
-#[cfg(feature = "rc")]
 fn next_tick(world: &mut World) -> Result<crate::change_detection::ChangeTick, EcsError> {
     let next = world.change_tick.checked_add(1).ok_or_else(|| {
         pi_ecs_types::error::classified_error(
@@ -851,14 +844,13 @@ fn next_tick(world: &mut World) -> Result<crate::change_detection::ChangeTick, E
     })?;
     world.change_tick = next;
     Ok(crate::change_detection::ChangeTick::new(
-        std::num::NonZeroU64::new(next).expect("非零时钟"),
+        std::num::NonZeroU32::new(next).expect("非零时钟"),
     ))
 }
 impl World {
     pub(crate) fn register_resource_inner<T: Send + Sync + 'static>(
         _world: &mut World,
     ) -> Result<ResourceId, EcsError> {
-        #[cfg(feature = "rc")]
         {
             idle(_world)?;
             let ty = std::any::TypeId::of::<T>();
@@ -882,11 +874,8 @@ impl World {
             _world.resources.ids.insert(ty, id);
             Ok(id)
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T59，尚未实现， 非 RC 资源存储与授权接线")
     }
 }
-#[cfg(feature = "rc")]
 impl World {
     pub(crate) fn insert_resource_inner<T: Send + Sync + 'static>(
         _world: &mut World,
@@ -942,16 +931,6 @@ impl World {
         Ok(old)
     }
 }
-#[cfg(not(feature = "rc"))]
-impl World {
-    pub(crate) fn insert_resource_inner<T: Send + Sync + 'static>(
-        _world: &World,
-        _value: T,
-    ) -> Result<Option<T>, EcsError> {
-        todo!("编号：T60，尚未实现， 非 rc 资源插入")
-    }
-}
-#[cfg(feature = "rc")]
 impl World {
     pub(crate) fn remove_resource_inner<T: Send + Sync + 'static>(
         _world: &mut World,
@@ -975,19 +954,10 @@ impl World {
         Ok(old)
     }
 }
-#[cfg(not(feature = "rc"))]
-impl World {
-    pub(crate) fn remove_resource_inner<T: Send + Sync + 'static>(
-        _world: &World,
-    ) -> Result<Option<T>, EcsError> {
-        todo!("编号：T61，尚未实现， 非 rc 资源移出")
-    }
-}
 impl crate::world::WorldPin<'_> {
     pub(crate) fn pin_resource_inner<'a, T: Send + Sync + 'static>(
         _access: &'a crate::world::WorldPin<'_>,
     ) -> Option<&'a T> {
-        #[cfg(feature = "rc")]
         {
             let world = _access.world;
             let id = world.resources.ids.get(&std::any::TypeId::of::<T>())?;
@@ -999,15 +969,12 @@ impl crate::world::WorldPin<'_> {
             // SAFETY: pin 排除资源写与替换；引用只借本访问对象。
             Some(unsafe { &*value.value.get() })
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T62，尚未实现， 非 RC 授权资源读取")
     }
 }
 impl crate::world::WorldWrite<'_> {
     pub(crate) fn write_resource_inner<'a, T: Send + Sync + 'static>(
         _access: &'a crate::world::WorldWrite<'_>,
     ) -> Option<&'a T> {
-        #[cfg(feature = "rc")]
         {
             _access.require_active();
             let world = &*_access.world;
@@ -1020,15 +987,12 @@ impl crate::world::WorldWrite<'_> {
             // SAFETY: 独占授权的共享短借，期间不能取资源 Mut。
             Some(unsafe { &*value.value.get() })
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T63，尚未实现， 非 RC 授权资源读取")
     }
 }
 impl crate::world::WorldWrite<'_> {
     pub(crate) fn write_resource_mut_inner<'a, T: Send + Sync + 'static>(
         _access: &'a mut crate::world::WorldWrite<'_>,
     ) -> Option<Mut<'a, T>> {
-        #[cfg(feature = "rc")]
         {
             _access.require_active();
             let id = _access
@@ -1050,33 +1014,25 @@ impl crate::world::WorldWrite<'_> {
                 marked: false,
             })
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T64，尚未实现， 非 RC 授权资源写入")
     }
 }
 impl crate::world::WorldPin<'_> {
     pub(crate) fn pin_multi_inner<'a, T: Send + Sync + 'static>(
         _access: &'a crate::world::WorldPin<'_>,
     ) -> Option<crate::resource::MultiResourceRead<'a, T>> {
-        #[cfg(feature = "rc")]
         {
             multi_read::<T>(_access.world)
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T65，尚未实现， 非 RC 授权多例视图")
     }
 }
 impl crate::world::WorldWrite<'_> {
     pub(crate) fn write_multi_inner<'a, T: Send + Sync + 'static>(
         _access: &'a crate::world::WorldWrite<'_>,
     ) -> Option<crate::resource::MultiResourceRead<'a, T>> {
-        #[cfg(feature = "rc")]
         {
             _access.require_active();
             multi_read::<T>(&*_access.world)
         }
-        #[cfg(not(feature = "rc"))]
-        todo!("编号：T66，尚未实现， 非 RC 授权多例视图")
     }
 }
 impl<T> crate::resource::MultiResourceRead<'_, T> {
@@ -1097,7 +1053,6 @@ impl<T> crate::resource::MultiResourceRead<'_, T> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl<'w> crate::access::RunAccess<'w> {
     fn multi_core<T: Send + Sync + 'static>(
         &self,
@@ -1154,7 +1109,7 @@ impl<'w> crate::access::RunAccess<'w> {
     pub(super) fn resource_parts_inner<T: Send + Sync + 'static>(
         &self,
         _resource: super::ResourceId,
-    ) -> Result<Option<(&'w T, &'w super::ResourceTicks)>, crate::error::EcsError> {
+    ) -> Result<Option<(&'w T, &'w super::ResourceTicks)>, pi_ecs_types::error::EcsError> {
         let value = self.unique_value::<T>(_resource, false)?;
         // SAFETY: 原叶子读/写授权及 fetch 协议排除冲突；字段 UnsafeCell 根保活至 'w。
         Ok(value.map(|value| unsafe { (&*value.value.get(), &*value.ticks.get()) }))
@@ -1163,7 +1118,7 @@ impl<'w> crate::access::RunAccess<'w> {
         &self,
         _resource: super::ResourceId,
         _tick: crate::change_detection::ChangeTick,
-    ) -> Result<Option<crate::change_detection::Mut<'w, T>>, crate::error::EcsError> {
+    ) -> Result<Option<crate::change_detection::Mut<'w, T>>, pi_ecs_types::error::EcsError> {
         let value = self.unique_value::<T>(_resource, true)?;
         // SAFETY: 调用方兑现本叶子一次；两个独立 UnsafeCell 字段仅覆盖获准单槽。
         Ok(value.map(|value| unsafe {
@@ -1182,7 +1137,7 @@ impl<'w> crate::access::RunAccess<'w> {
     pub(super) fn multi_resource_parts_inner<T: Send + Sync + 'static>(
         &self,
         _resource: super::ResourceId,
-    ) -> Result<super::MultiResourceView<'w, T>, crate::error::EcsError> {
+    ) -> Result<super::MultiResourceView<'w, T>, pi_ecs_types::error::EcsError> {
         let crate::access::AccessTree::Leaf(declaration) = self.declaration else {
             return Err(run_resource_error());
         };
@@ -1208,12 +1163,12 @@ impl<'w> crate::access::RunAccess<'w> {
         _registration: &crate::parameter_registration::ProducerRegistration,
         _binding: &super::ProducerBinding,
         _tick: crate::change_detection::ChangeTick,
-    ) -> Result<crate::change_detection::Mut<'w, T>, crate::error::EcsError> {
+    ) -> Result<crate::change_detection::Mut<'w, T>, pi_ecs_types::error::EcsError> {
         let crate::access::AccessTree::Leaf(declaration) = self.declaration else {
             return Err(run_resource_error());
         };
         if !self.world.mutable
-            || self.world.id() != _registration.world_identity
+            || self.world.world_binding() != _registration.world_binding
             || !declaration.multi_resources.iter().any(|(id, mode)| {
                 *id == _registration.resource
                     && matches!(mode,

@@ -48,21 +48,20 @@ use crate::{
     stage_plan::StagePlan,
     system_param::ParamRegistration,
 };
-use pi_ecs_core::{error::EcsError, world::WorldRef};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
 impl Stage {
     pub(crate) fn new_inner(id: StageId, executor: ExecutorId) -> Stage {
         Stage {
             id,
             executor,
             systems: Vec::new(),
-            #[cfg(feature = "rc")]
             entry_flow: None,
             ordering_snapshot: None,
             ordering: None,
         }
     }
 }
-#[cfg(feature = "rc")]
 impl Stage {
     pub(super) fn set_entry_flow_inner(
         &mut self,
@@ -71,8 +70,8 @@ impl Stage {
         if self.entry_flow.is_some() {
             return Err(crate::stage::StageFlowInstallError {
                 flow,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::AlreadyExists,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::AlreadyExists,
                     "阶段已安装入口图",
                 ),
             });
@@ -92,12 +91,11 @@ impl Stage {
             .filter_map(|slot| slot.system.as_ref())
             .any(|system| !system.is_uninitialized())
         {
-            return Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::InvalidState,
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
                 "阶段包含已初始化或已消费配置的活动系统",
             ));
         }
-        #[cfg(feature = "rc")]
         if let Some(flow) = &self.entry_flow {
             flow.validate_stage_install()?;
         }
@@ -111,8 +109,8 @@ impl Stage {
         if !system.is_uninitialized() {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::InvalidState,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidState,
                     "只接管未初始化系统",
                 ),
             });
@@ -125,8 +123,8 @@ impl Stage {
         {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::InvalidInput,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidInput,
                     "带端口的系统须登记到阶段入口图或帧间图",
                 ),
             });
@@ -134,8 +132,8 @@ impl Stage {
         if stage.systems.iter().any(|slot| slot.id == id) {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::AlreadyExists,
+                error: pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::AlreadyExists,
                     "系统历史身份重复",
                 ),
             });
@@ -172,7 +170,6 @@ impl Stage {
         stage: &'s mut Stage,
         mut world: WorldRef<'_>,
     ) -> Result<PreparedStage<'s>, EcsError> {
-        #[cfg(feature = "rc")]
         {
             world.parameter_registration_scope(|access| {
                 let mut registration = ParamRegistration::new(access);
@@ -192,7 +189,7 @@ impl Stage {
             }
             let cell = pi_ecs_core::unsafe_world_cell::UnsafeWorldCell::from_ref(&mut *world);
             let (epoch, count) = cell.archetype_revision();
-            let snapshot = (cell.id(), epoch, count);
+            let snapshot = (cell.world_binding(), epoch, count);
             if stage.ordering_snapshot != Some(snapshot) || stage.ordering.is_none() {
                 let active: Vec<_> = stage
                     .systems
@@ -217,19 +214,10 @@ impl Stage {
             }
             Ok(PreparedStage { stage })
         }
-        #[cfg(not(feature = "rc"))]
-        {
-            let _ = (stage, world);
-            Err(pi_ecs_core::error::classified_error(
-                pi_ecs_core::error::ErrorKind::Unsupported,
-                "非 RC 阶段准备延期",
-            ))
-        }
     }
 }
 
 impl Stage {
-    #[cfg(feature = "rc")]
     pub(crate) fn run_inner(
         stage: &mut Stage,
         world: WorldRef<'_>,
@@ -245,18 +233,8 @@ impl Stage {
         // SAFETY: the root schedule still owns Running; no stage task or parameter remains live.
         unsafe { world.flush_destruction_in_run() }
     }
-    #[cfg(not(feature = "rc"))]
-    pub(crate) fn run_inner(
-        stage: &mut Stage,
-        world: WorldRef<'_>,
-        executor: &mut Executor,
-    ) -> Result<(), EcsError> {
-        let mut prepared = stage.prepare(world)?;
-        executor.execute(world, &mut prepared)
-    }
 }
 
-#[cfg(feature = "rc")]
 impl crate::stage::Stage {
     pub(super) fn unregister_system_inner(
         &mut self,
@@ -268,8 +246,8 @@ impl crate::stage::Stage {
             .iter_mut()
             .find(|slot| slot.id == id)
             .ok_or_else(|| {
-                pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::NotFound,
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
                     "系统身份未登记",
                 )
             })?;
@@ -291,7 +269,7 @@ impl crate::stage::Stage {
     pub(super) fn unregister_inner(
         &mut self,
         _world: &mut pi_ecs_core::world::World,
-    ) -> Result<(), pi_ecs_core::error::EcsError> {
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
         let first = self
             .entry_flow
             .as_mut()
@@ -328,16 +306,15 @@ impl crate::stage::Stage {
 }
 
 impl crate::stage::Stage {
-    pub(super) fn validate_configuration_inner(&self) -> Result<(), pi_ecs_core::error::EcsError> {
-        #[cfg(feature = "rc")]
+    pub(super) fn validate_configuration_inner(&self) -> Result<(), pi_ecs_types::error::EcsError> {
         if let Some(flow) = &self.entry_flow {
             flow.validate_configuration(true)?;
         }
         let mut identities = std::collections::HashSet::new();
         for slot in &self.systems {
             if !identities.insert(slot.id) {
-                return Err(pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::AlreadyExists,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::AlreadyExists,
                     "阶段系统历史身份重复",
                 ));
             }
@@ -346,8 +323,8 @@ impl crate::stage::Stage {
                 .as_ref()
                 .is_some_and(|system| system.id() != slot.id)
             {
-                return Err(pi_ecs_core::error::classified_error(
-                    pi_ecs_core::error::ErrorKind::InvalidState,
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidState,
                     "活动系统身份与槽身份不一致",
                 ));
             }

@@ -1,10 +1,8 @@
-#![cfg(feature = "rc")]
 
 use pi_ecs_core::{
     alter::QueryAlter,
     bundle::ComponentValue,
     component::{Component, PlainAccess, StoragePolicy},
-    entity::{AllocationDomain, Entity},
     query::{Query, QueryState},
     query_filter::{Changed, With},
     world::World,
@@ -16,13 +14,12 @@ use pi_ecs_schedule::{
     system::SystemId,
     system_builder::SystemBuilder,
 };
+use pi_ecs_types::entity::{AllocationDomain, Entity};
 
 #[test]
 fn typed_empty_alter_rejects_a_write_at_the_zero_slot_writer() {
-    use pi_ecs_core::{
-        bundle::{Bundle, BundleContext, BundleWriter, SystemBundle},
-        error::EcsError,
-    };
+    use pi_ecs_core::bundle::{Bundle, BundleContext, BundleWriter, SystemBundle};
+    use pi_ecs_types::error::EcsError;
     use std::{
         any::TypeId,
         cell::Cell,
@@ -54,7 +51,7 @@ fn typed_empty_alter_rejects_a_write_at_the_zero_slot_writer() {
         .register_component::<Tag>(StoragePolicy::SparseOnly)
         .unwrap();
     world.finish_registration().unwrap();
-    let entity = world.spawn(AllocationDomain(0), ()).unwrap().forget();
+    let entity = world.insert(AllocationDomain(0), ()).unwrap().forget();
     let location = world.locate(entity).unwrap();
     let reached_writer = Rc::new(Cell::new(false));
     let marker = Rc::clone(&reached_writer);
@@ -87,7 +84,7 @@ fn typed_empty_alter_rejects_a_write_at_the_zero_slot_writer() {
     assert_eq!(world.locate(entity).unwrap(), location);
     schedule.unregister(&mut world).unwrap();
     // SAFETY: the test owns the initial strong transferred by forget.
-    unsafe { world.despawn(entity).unwrap() };
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 }
 
@@ -111,7 +108,7 @@ fn alter_publishes_a_new_archetype_before_an_earlier_registered_reader_and_unreg
         .unwrap();
     world.finish_registration().unwrap();
     let owned = world
-        .spawn(AllocationDomain(0), ComponentValue(Anchor))
+        .insert(AllocationDomain(0), ComponentValue(Anchor))
         .unwrap();
     let entity = owned.forget();
     let before = world.archetypes().unwrap().len();
@@ -165,8 +162,8 @@ fn alter_publishes_a_new_archetype_before_an_earlier_registered_reader_and_unreg
     world.apply_tracking().unwrap();
     assert!(world.read_change_tick() > before_reenable);
     probe.unregister_tracking(&mut world).unwrap();
-    // SAFETY: the successful spawn transferred one release responsibility.
-    unsafe { world.despawn(entity).unwrap() };
+    // SAFETY: the successful insert transferred one release responsibility.
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 }
 
@@ -213,7 +210,7 @@ fn param_set_retake_sees_the_new_target_even_when_it_cannot_be_altered_again() {
         .unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(AllocationDomain(0), ComponentValue(Anchor))
+        .insert(AllocationDomain(0), ComponentValue(Anchor))
         .unwrap()
         .forget();
     let mut schedule = Schedule::new();
@@ -227,7 +224,7 @@ fn param_set_retake_sees_the_new_target_even_when_it_cannot_be_altered_again() {
     schedule.add_stage(stage).unwrap();
     schedule.run(&mut world).unwrap();
     schedule.unregister(&mut world).unwrap();
-    // SAFETY: the successful spawn transferred one release responsibility.
-    unsafe { world.despawn(entity).unwrap() };
+    // SAFETY: the successful insert transferred one release responsibility.
+    unsafe { world.delete(entity).unwrap() };
     world.close().unwrap();
 }

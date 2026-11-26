@@ -4,13 +4,13 @@ use pi_ecs_core::access::{
     AccessMode, ResolvedAccess, ResolvedStructureAccess, ResolvedValueAccess,
 };
 use pi_ecs_core::component::ComponentId;
-use pi_ecs_core::entity::ArchetypeId;
 use pi_ecs_schedule::stage_plan::StagePlan;
+use pi_ecs_types::entity::ArchetypeId;
 
 fn arch(variant: u16) -> ArchetypeId {
     ArchetypeId {
-        table: pi_ecs_core::entity::TableId(0),
-        variant: pi_ecs_core::entity::VariantId(variant),
+        table: pi_ecs_types::entity::TableId(0),
+        variant: pi_ecs_types::entity::VariantId(variant),
     }
 }
 

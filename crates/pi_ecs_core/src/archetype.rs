@@ -1,5 +1,7 @@
 //! 原型组件声明与全局成员行；查询先匹配原型，再遍历其实体。
-use crate::{component::ComponentId, entity::ArchetypeId, table::ColumnId};
+use crate::component::ComponentId;
+use pi_ecs_storage::table::ColumnId;
+use pi_ecs_types::entity::ArchetypeId;
 #[path = "archetype_inner.rs"]
 mod archetype_inner;
 /// 组件在特定原型中的唯一数据来源；不能只按 Rust 类型固定列或稀疏。
@@ -61,6 +63,6 @@ impl ArchetypeComponent {
         self.source_inner()
     }
 }
-// @to_design 后续性能优化（不属首轮 RC）：参考 Bevy Edges 设计组合增删目标缓存的键、失效及失败规则。
+// @to_design 后续性能优化（不属首轮 ）：参考 Bevy Edges 设计组合增删目标缓存的键、失效及失败规则。
 // 首轮沿现有目标解析/Alter 计划执行，不新增缓存字段，不依赖边缓存完成结构修改。
 // 不预先构造所有组合，也不因缓存未命中认定目标原型不存在。

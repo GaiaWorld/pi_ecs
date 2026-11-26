@@ -5,7 +5,7 @@ use crate::{
     system::{FunctionSystem, SystemFunction, SystemId},
     system_param::SystemParam,
 };
-use pi_ecs_core::error::EcsError;
+use pi_ecs_types::error::EcsError;
 /// # 用途
 /// 拥有完整参数配置，不允许用任意 State 工厂绕过 initialize。
 pub struct ParamConfig<P: SystemParam> {
@@ -13,7 +13,7 @@ pub struct ParamConfig<P: SystemParam> {
     pub(crate) value: P::Config,
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod compile_checks {
     use super::*;
     use crate::{
@@ -73,7 +73,7 @@ impl<P: SystemParam> ParamConfig<P> {
 }
 /// # 用途
 /// 拥有函数及其完整配置，Marker 为静态函数签名标记，构造不绑定 World。
-/// RC 允许 !Send 捕获；登记 Stage 时函数及配置状态所需类型必须满足 static，不能捕获外部短借用。
+/// 允许 !Send 捕获；登记 Stage 时函数及配置状态所需类型必须满足 static，不能捕获外部短借用。
 pub struct SystemBuilder<F: SystemFunction<Marker>, Marker> {
     /// 普通 FnMut 函数/闭包或高级手写适配，首版返回 ()。
     pub(crate) function: F,

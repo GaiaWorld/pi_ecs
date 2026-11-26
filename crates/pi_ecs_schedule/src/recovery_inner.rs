@@ -1,6 +1,7 @@
 //! 恢复协调配对芯；不访问 core 私有表示，不调用其他芯。
 use crate::{schedule::Schedule, snapshot::GameSnapshot};
-use pi_ecs_core::{error::EcsError, world::World};
+use pi_ecs_core::world::World;
+use pi_ecs_types::error::EcsError;
 impl super::GameRecovery {
     pub(crate) fn capture_game_inner(
         _world: &World,

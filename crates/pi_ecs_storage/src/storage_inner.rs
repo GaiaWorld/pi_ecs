@@ -1,5 +1,5 @@
 //! 物理所有权组装配对芯；不依赖逻辑注册表或其他配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod shutdown_take_tests {
     use super::*;
     use pi_ecs_types::{
@@ -83,7 +83,7 @@ mod shutdown_take_tests {
                     changed: true,
                 }],
                 pi_ecs_types::change_detection::ChangeTick::new(
-                    std::num::NonZeroU64::new(2).unwrap(),
+                    std::num::NonZeroU32::new(2).unwrap(),
                 ),
             )
             .unwrap();
@@ -98,10 +98,10 @@ mod shutdown_take_tests {
                 unsafe { crate::ptr::OwningPtr::from_raw(NonNull::from(&mut *value).cast()) },
                 pi_ecs_types::change_detection::ComponentTicks {
                     added: Some(pi_ecs_types::change_detection::ChangeTick::new(
-                        std::num::NonZeroU64::new(2).unwrap(),
+                        std::num::NonZeroU32::new(2).unwrap(),
                     )),
                     changed: Some(pi_ecs_types::change_detection::ChangeTick::new(
-                        std::num::NonZeroU64::new(2).unwrap(),
+                        std::num::NonZeroU32::new(2).unwrap(),
                     )),
                 },
             );
@@ -143,7 +143,6 @@ mod shutdown_take_tests {
         }
     }
 }
-#[cfg(feature = "rc")]
 impl WorldStorage {
     pub(super) unsafe fn take_one_sparse_for_shutdown_raw_inner(
         &mut self,
@@ -213,7 +212,7 @@ impl WorldStorage {
     }
 }
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod capacity_tests {
     use super::*;
     #[test]
@@ -237,11 +236,10 @@ mod capacity_tests {
             )
             .is_err());
         assert_eq!(world.archetypes[0].variants[0].len, 1 << 20);
-        assert_eq!(world.archetypes[0].variants[0].members.contiguous_len(), 0);
+        assert!(world.archetypes[0].variants[0].members.get(0).is_none());
     }
 }
 
-#[cfg(feature = "rc")]
 impl super::WorldStorage {
     /// Returns the raw destination of a prepared but unpublished sparse slot.
     pub fn prepared_sparse_slot(
@@ -320,7 +318,6 @@ impl super::WorldStorage {
         unsafe { &mut *slot.get() }.insert_tracked(entity, value, ticks)
     }
 }
-#[cfg(feature = "rc")]
 impl super::TableMaintenance<'_> {
     /// Returns an uninitialized slot in a claimed, unpublished row.
     pub fn claimed_column_slot(
@@ -340,7 +337,6 @@ use crate::{
 };
 use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
 
-#[cfg(feature = "rc")]
 fn prepare_sparse_tracking(
     set: &crate::sparse_set::SparseArraySparseSet<{ crate::sparse_set::SPARSE_PAGE }>,
     tick: pi_ecs_types::change_detection::ChangeTick,
@@ -391,7 +387,7 @@ fn prepare_sparse_tracking(
         let values = entries[domain].values.get_or_insert_with(|| {
             // SAFETY: tick 元数据无析构责任，回调布局匹配。
             unsafe {
-                pi_arr::RawArr::new(
+                pi_arr::SegmentedRawArr::new(
                     std::alloc::Layout::new::<Option<pi_ecs_types::change_detection::ChangeTick>>(),
                     init,
                     None,
@@ -426,15 +422,8 @@ impl WorldStorage {
             .tables
             .get(usize::from(table))
             .ok_or_else(|| error(pi_ecs_types::error::ErrorKind::NotFound, "Table 未登记"))?;
-        #[cfg(feature = "rc")]
         {
             Ok(table.published_rows)
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            Ok(table
-                .published_rows
-                .load(std::sync::atomic::Ordering::Acquire))
         }
     }
     pub(super) fn row_entity_inner(
@@ -450,19 +439,11 @@ impl WorldStorage {
             .get(usize::from(table))?
             .rows
             .get(row.index() as usize)?;
-        #[cfg(feature = "rc")]
         {
             match cell.0 {
                 crate::table::RowState::Live(entity) => Some(entity),
                 crate::table::RowState::Retired => None,
             }
-        }
-        #[cfg(not(feature = "rc"))]
-        {
-            let key = cell.0.load(std::sync::atomic::Ordering::Acquire);
-            (key != u64::MAX).then(|| {
-                pi_ecs_types::entity::Entity::from(pi_ecs_types::entity::KeyData::from_ffi(key))
-            })
         }
     }
     pub(super) fn member_len_inner(&self, id: ArchetypeId) -> Result<u32, EcsError> {
@@ -492,7 +473,6 @@ impl WorldStorage {
             table_row: member.table_row,
         })
     }
-    #[cfg(feature = "rc")]
     pub(super) fn apply_tracking_inner(
         &mut self,
         targets: &[crate::storage::TrackingTarget],
@@ -522,12 +502,12 @@ impl WorldStorage {
                     found = true;
                     let prepare = |enabled: bool,
                                    old: &Option<
-                        pi_arr::Arr<Option<pi_ecs_types::change_detection::ChangeTick>>,
+                        pi_arr::SegmentedArr<Option<pi_ecs_types::change_detection::ChangeTick>>,
                     >| {
                         if !enabled || old.is_some() {
                             return None;
                         }
-                        let mut array = pi_arr::Arr::new();
+                        let mut array = pi_arr::SegmentedArr::new();
                         if table.claimed_rows > 0 {
                             array.alloc(table.claimed_rows as usize - 1);
                         }
@@ -622,7 +602,6 @@ impl WorldStorage {
         }
         Ok(())
     }
-    #[cfg(feature = "rc")]
     pub(super) fn settle_inner(
         &mut self,
     ) -> Result<Vec<crate::storage::SettledLocation>, EcsError> {
@@ -754,9 +733,16 @@ impl WorldStorage {
                 member_plans.try_reserve(1).map_err(|_| exhausted())?;
                 member_plans.push((table_index, variant_index, member_moves, member_end));
             }
-            plans.push((SettlePlan { moves, len: end }, mapping));
+            plans.push((
+                SettlePlan {
+                    moves,
+                    len: end,
+                    old_len,
+                },
+                mapping,
+            ));
         }
-        // 从此只做无分配提交。RC 数组已连续，保留空容量而不调用重分配整理 API。
+        // 从此只做无分配提交；保留已分配的段，不重建后端。
         for (table_index, (plan, mapping)) in plans.iter().enumerate() {
             let table = &mut self.tables[table_index];
             for slot in &table.columns {
@@ -827,42 +813,16 @@ impl WorldStorage {
         }
         Ok(WorldStorage {
             tables,
-            #[cfg(not(feature = "rc"))]
-            sparse,
-            #[cfg(feature = "rc")]
             sparse: sparse
                 .into_vec()
                 .into_iter()
-                .map(|slot| slot.map(|value| std::rc::Rc::new(std::cell::UnsafeCell::new(value))))
+                .map(|slot| {
+                    slot.map(|value| std::sync::Arc::new(crate::fixed_slot::FixedSlot::new(value)))
+                })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             archetypes: archetypes.into_boxed_slice(),
         })
-    }
-}
-
-impl WorldStorage {
-    #[cfg(not(feature = "rc"))]
-    pub(super) fn sparse_inner(
-        storage: &WorldStorage,
-        component: pi_ecs_types::component::ComponentId,
-    ) -> Option<&SparseSetStorage> {
-        storage
-            .sparse
-            .get(component.0 as usize)
-            .and_then(Option::as_ref)
-    }
-}
-impl WorldStorage {
-    #[cfg(not(feature = "rc"))]
-    pub(super) fn sparse_mut_inner(
-        storage: &mut WorldStorage,
-        component: pi_ecs_types::component::ComponentId,
-    ) -> Option<&mut SparseSetStorage> {
-        storage
-            .sparse
-            .get_mut(component.0 as usize)
-            .and_then(Option::as_mut)
     }
 }
 
@@ -940,7 +900,6 @@ impl WorldStorage {
     }
 }
 
-#[cfg(feature = "rc")]
 impl WorldStorage {
     pub(super) fn sparse_inner(
         &self,
@@ -961,15 +920,14 @@ impl WorldStorage {
     }
 }
 
-#[cfg(feature = "rc")]
 impl WorldStorage {
     pub(super) fn sparse_address_inner(
         &self,
         component: pi_ecs_types::component::ComponentId,
     ) -> Option<std::ptr::NonNull<SparseSetStorage>> {
         let slot = self.sparse.get(component.0 as usize)?.as_ref()?;
-        // SAFETY: 地址来自固定 Rc 分配体的 UnsafeCell，不创建容器引用。
-        Some(unsafe { std::ptr::NonNull::new_unchecked((*std::rc::Rc::as_ptr(slot)).get()) })
+        // SAFETY: 地址来自固定分配 分配体的 UnsafeCell，不创建容器引用。
+        Some(unsafe { std::ptr::NonNull::new_unchecked((*std::sync::Arc::as_ptr(slot)).get()) })
     }
     pub(super) fn prepare_sparse_inner(
         &mut self,
@@ -981,7 +939,7 @@ impl WorldStorage {
             .get(component.0 as usize)
             .and_then(Option::as_ref)
             .ok_or_else(|| error(pi_ecs_types::error::ErrorKind::NotFound, "稀疏组件未登记"))?;
-        // SAFETY: 独占结构操作期无活结果；从固定分配体短借，不替换对象或经 Rc 取得独占所有权。
+        // SAFETY: 独占结构操作期无活结果；从固定分配体短借，不替换对象或经 固定句柄 取得独占所有权。
         unsafe { &mut *slot.get() }.prepare(entity)
     }
     pub(super) fn insert_sparse_inner(

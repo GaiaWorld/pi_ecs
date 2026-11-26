@@ -71,7 +71,7 @@ impl<T: Send + Sync + 'static> MultiResConfig<T> {
     }
     /// 选择 Clone 保存当前值而非初值；调用方保证副本独立，不适用于运行引用计数句柄。
     /// 消费 self；已选择策略则错误，不静默覆盖、不修改 World。错误时配置按普通拥有值释放。
-    pub fn save_clone(self) -> Result<Self, pi_ecs_core::error::EcsError>
+    pub fn save_clone(self) -> Result<Self, pi_ecs_types::error::EcsError>
     where
         T: Clone,
     {
@@ -83,7 +83,7 @@ impl<T: Send + Sync + 'static> MultiResConfig<T> {
         self,
         capture: pi_ecs_core::snapshot_rules::SnapshotCapture<T, S>,
         restore: pi_ecs_core::snapshot_rules::SnapshotRestore<T, S>,
-    ) -> Result<Self, pi_ecs_core::error::EcsError> {
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::multiresconfig_with(self, capture, restore)
     }
     /// reset 为恢复准备时的合法值工厂，不访问未安装 World；首次仍使用 initial。
@@ -91,12 +91,12 @@ impl<T: Send + Sync + 'static> MultiResConfig<T> {
     pub fn rebuild(
         self,
         reset: pi_ecs_core::snapshot_rules::DerivedInitial<T>,
-    ) -> Result<Self, pi_ecs_core::error::EcsError> {
+    ) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::multiresconfig_rebuild(self, reset)
     }
     /// 选择保留目标当前值，仅用于不影响确定性模拟的状态；空目标需先完成初始化。
     /// 消费 self；重复选择错误，失败配置正常释放。
-    pub fn preserve(self) -> Result<Self, pi_ecs_core::error::EcsError> {
+    pub fn preserve(self) -> Result<Self, pi_ecs_types::error::EcsError> {
         Self::multiresconfig_preserve(self)
     }
 }
@@ -215,7 +215,7 @@ impl<T: Send + Sync + 'static> MultiRes<'_, T> {
     }
 }
 
-// RC 登记/清偿使用 ParameterRegistration 责任接口，运行注入使用 RunAccess 的资源单槽/集合读取接口。
-// 历史恢复能力的表示延期，不阻塞 RC 初值/槽拥有关系。
+// 登记/清偿使用 ParameterRegistration 责任接口，运行注入使用 RunAccess 的资源单槽/集合读取接口。
+// 历史恢复能力的表示延期，不阻塞 初值/槽拥有关系。
 // 单例按资源编号判读写冲突；多例不同生产者写写兼容，读全体与全部写者冲突。
 // 多例注销在静止点移除值并正常 Drop；跳过运行保留旧值，读者不自动清空。

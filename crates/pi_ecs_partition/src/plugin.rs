@@ -2,10 +2,10 @@
 #[path = "plugin_inner.rs"]
 mod plugin_inner;
 use pi_ecs_app::{app::App, plugin::Plugin};
-use pi_ecs_core::error::EcsError;
+use pi_ecs_types::error::EcsError;
 /// 安装普通判区系统及有序迁移阶段；不持有身份或实体数据。
 pub struct PartitionPlugin {
-    // @to_design 后续扩展（不属首轮 RC）：判区输入、阶段标签、稳定提交顺序及配置。
+    // @to_design 后续扩展（不属首轮 ）：判区输入、阶段标签、稳定提交顺序及配置。
     /// # 用途
     /// 判区配置占位，不表示存在默认策略或已登记迁移系统。
     pub(crate) _pending_config: (),

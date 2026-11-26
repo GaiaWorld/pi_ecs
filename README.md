@@ -1,6 +1,6 @@
 # pi_ecs
 
-pi_ecs 是一个由宿主显式驱动的 Rust ECS，当前支持 `rc` 单线程模式。
+pi_ecs 是一个由宿主显式驱动的 Rust ECS，当前支持串行执行。
 
 - **带拥有计数的实体生命周期**：强引用和强关系容器可以保活实体。
 - **分区感知的存储与即时结构写**：系统可在同一阶段看到先前系统发布的结构变化。
@@ -11,22 +11,22 @@ pi_ecs 是一个由宿主显式驱动的 Rust ECS，当前支持 `rc` 单线程�
 
 以下对照 Bevy ECS 0.17.2 的公开 API，比较的是语义，不是性能。
 
-| 主题 | pi_ecs（RC） | Bevy ECS 0.17.2 |
+| 主题 | pi_ecs | Bevy ECS 0.17.2 |
 | --- | --- | --- |
 | 实体生命周期 | 裸 `Entity` 只是 World 内的代际键；`OwnedEntity` 和强关系容器可以保活实体。最后一份 strong 释放后先登记，在维护阶段销毁。 | [`Entity`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/entity/struct.Entity.html) 是标识，持有 ID 不会保活实体。 |
 | 分区与存储 | 键记录出生域，位置另存当前分区；迁区不搬组件。同一个 `TableEligible` 组件在基础表覆盖它时走列，否则走稀疏存储。 | 组件选择 [`StorageType`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/component/enum.StorageType.html)，默认 `Table`，也可选 `SparseSet`。 |
-| 系统内结构写 | `Spawn<B>` 和 `QueryAlter<Q, F, Add, Remove>` 在调用返回前发布。后启动的系统可以在同一 Stage 看到新原型。 | [`Commands`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Commands.html) 的队列在 `ApplyDeferred` 时应用；使用独占 World 也可以直接修改。 |
-| 调度 | 宿主显式运行命名 Schedule，Stage 顺序执行。RC 仅支持串行执行器；阶段内根据访问声明推导顺序。 | Schedule 同样可以显式运行；[执行器](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/schedule/enum.ExecutorKind.html) 还支持多线程，系统顺序也可显式配置。 |
+| 系统内结构写 | `Insert<B>` 和 `QueryAlter<Q, F, Add, Remove>` 在调用返回前发布。后启动的系统可以在同一 Stage 看到新原型。 | [`Commands`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Commands.html) 的队列在 `ApplyDeferred` 时应用；使用独占 World 也可以直接修改。 |
+| 调度 | 宿主显式运行命名 Schedule，Stage 顺序执行。当前支持串行执行器；阶段内根据访问声明推导顺序。 | Schedule 同样可以显式运行；[执行器](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/schedule/enum.ExecutorKind.html) 还支持多线程，系统顺序也可显式配置。 |
 | 查询与移除通知 | 用 `Query` 读、用 `QueryMut` 写；关系组件返回专用访问对象。`RemovedReader<T>` 还能短借移出的旧组件值。 | [`Query`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Query.html) 同时支持共享和可变查询；[`RemovedComponents<T>`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/lifecycle/struct.RemovedComponents.html) 提供被移除组件的实体 ID，不提供旧值。 |
 
-pi_ecs 的类型化命令队列有独立的模拟时钟、定时和取消能力，与 `Spawn` / `QueryAlter` 的即时发布是两套机制。
+pi_ecs 的类型化命令队列有独立的模拟时钟、定时和取消能力，与 `Insert` / `QueryAlter` 的即时发布是两套机制。
 
 ## 快速运行
 
 外部依赖从 crates.io 获取，不要求克隆相邻仓库。从仓库根目录运行 [Motion 示例](examples/motion.rs)：
 
 ```sh
-cargo run --features rc --example motion
+cargo run --example motion
 ```
 
 ```text
@@ -42,9 +42,9 @@ position=10 next=13
 
 ### 2. 执行一轮
 
-宿主调用 `App::run(frame)`。Stage 初始化参数、应用跟踪需求并准备排序；Executor 在每个系统开始前刷新真实匹配并提供本次 `this_run`。示例先登记读者，但两个 Spawn 会按推导出的依赖先执行。Stage 成功后回收通知并收束归零实体；最后由宿主显式关闭 App。
+宿主调用 `App::run(frame)`。Stage 初始化参数、应用跟踪需求并准备排序；Executor 在每个系统开始前刷新真实匹配并提供本次 `this_run`。示例先登记读者，但两个 Insert 会按推导出的依赖先执行。Stage 成功后回收通知并收束归零实体；最后由宿主显式关闭 App。
 
-![执行：阶段准备、两个 Spawn 即时发布、读者观察、阶段末收束](design/unified-partitioned-ecs/execution.svg)
+![执行：阶段准备、两个 Insert 即时发布、读者观察、阶段末收束](design/unified-partitioned-ecs/execution.svg)
 
 ### 3. 一个具体查询：Motion
 
@@ -83,9 +83,9 @@ struct Step(i32);
 struct Stats(usize);
 struct Frame;
 
-fn seed(mut spawn: Spawn<'_, (ComponentValue<Position>, ComponentValue<Velocity>)>) {
-    let entity = spawn
-        .spawn((ComponentValue(Position(10)), ComponentValue(Velocity(3))))
+fn seed(mut insert: Insert<'_, (ComponentValue<Position>, ComponentValue<Velocity>)>) {
+    let entity = insert
+        .insert((ComponentValue(Position(10)), ComponentValue(Velocity(3))))
         .unwrap();
     // 这个一次性示例把初始 strong 的清偿留给 World 整体关闭。
     entity.forget();
@@ -154,7 +154,7 @@ fn main() -> Result<(), EcsError> {
 | 读取或修改实体 | `Query::iter()` / `QueryMut::iter_mut()`；`With<T>` 筛选有组件的实体，`Option<&T>` 在缺失时返回 `None` | [Motion](examples/motion.rs)、[系统参数](crates/pi_ecs_schedule/tests/system_params.rs) |
 | 读写资源、保留系统私有状态 | `Res<T>`、`ResMut<T>`、`Option<ResMut<T>>` 和 `Local<T>` | [资源和 Local 用例](crates/pi_ecs_schedule/tests/system_params.rs) |
 | 分时使用互斥参数 | `ParamSet` 用 `p0()`、`p1()` 依次短借；先结束上一个借用 | [同一资源分时写入](crates/pi_ecs_schedule/tests/system_params.rs) |
-| 创建实体或为已有实体增删组件 | `Spawn<B>` 返回初始 strong；`QueryAlter<Q, F, Add, Remove>` 只接受匹配的实体和严格增删 | [Spawn](crates/pi_ecs_schedule/tests/spawn.rs)、[QueryAlter](crates/pi_ecs_schedule/tests/query_alter.rs) |
+| 创建实体或为已有实体增删组件 | `Insert<B>` 返回初始 strong；`QueryAlter<Q, F, Add, Remove>` 只接受匹配的实体和严格增删 | [Insert](crates/pi_ecs_schedule/tests/insert.rs)、[QueryAlter](crates/pi_ecs_schedule/tests/query_alter.rs) |
 | 消费新增、变化或移除通知 | `AddedReader<T>` / `ChangedReader<T>` 读取通知头；`RemovedReader<T>` 还能读取旧值。每个读者持独立游标 | [通知与系统参数用例](crates/pi_ecs_schedule/tests/system_params.rs) |
 
 ## 系统输入输出与阶段入口
@@ -248,7 +248,7 @@ app.close().unwrap();
 
 ### 例 3：异步任务完成，只投递；宿主随后回调
 
-RPC、文件读取等异步任务只交回拥有型结果。若完成回调就在宿主线程，可以用 `CommandSender<C>::send` 直接入队；若在后台线程，则先通过线程安全的通道把结果交回宿主，再由宿主入队。RC 的 `CommandSender` 不能跨线程。入队不会借用 `World`、调用 ECS 系统或打断当前阶段。宿主在帧间调用 `run_next_ready`，被选中的系统用 `CommandRead<C>` 读取本次批次，再更新 ECS。
+RPC、文件读取等异步任务可以通过 `CommandSender<C>::send` 直接交回拥有型结果，包括从后台线程提交。入队不会借用 `World`、调用 ECS 系统或打断当前阶段。宿主在帧间调用 `run_next_ready`，被选中的系统用 `CommandRead<C>` 读取本次批次，再更新 ECS。
 
 ```mermaid
 sequenceDiagram
@@ -364,10 +364,10 @@ fn main() -> Result<(), EcsError> {
 
     let entities = world.entity_scope(|scope| {
         let domain = AllocationDomain(0);
-        let root = scope.spawn(domain, (ComponentValue(Name("root")), EmptyQueue::<ChildLink>::new()))?;
-        let left = scope.spawn(domain, (ComponentValue(Name("left")), EmptyQueue::<ChildLink>::new()))?;
-        let right = scope.spawn(domain, ComponentValue(Name("right")))?;
-        let leaf = scope.spawn(domain, ComponentValue(Name("leaf")))?;
+        let root = scope.insert(domain, (ComponentValue(Name("root")), EmptyQueue::<ChildLink>::new()))?;
+        let left = scope.insert(domain, (ComponentValue(Name("left")), EmptyQueue::<ChildLink>::new()))?;
+        let right = scope.insert(domain, ComponentValue(Name("right")))?;
+        let leaf = scope.insert(domain, ComponentValue(Name("leaf")))?;
         let ids = [root.entity(), left.entity(), right.entity(), leaf.entity()];
 
         scope.get_mut::<Children>(ids[1])?.unwrap()
@@ -400,7 +400,7 @@ root
 
 ## 支持范围与进一步阅读
 
-当前支持单线程 RC、显式迁区、类型化结构参数、查询、资源、通知、定时命令、系统输入输出及帧间调度。非 RC 运行、并行执行、快照恢复、自动判区和外层执行图不在当前支持范围。
+当前支持串行执行、显式迁区、类型化结构参数、查询、资源、通知、定时命令、系统输入输出及帧间调度。并行执行、快照恢复、自动判区和外层执行图不在当前支持范围。
 
 - [概念与术语](design/unified-partitioned-ecs/concepts.md)
 - [实现设计与源码索引](design/unified-partitioned-ecs/design.md)

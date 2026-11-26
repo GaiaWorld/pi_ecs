@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-rc = ["pi_ecs_core/rc"]
-
 [dependencies]
+pi_ecs_storage.workspace = true
+pi_ecs_types.workspace = true
+pi_ecs_command.workspace = true
 pi_ecs_core.workspace = true
 pi_graph_core.workspace = true
 pi_graph_storage.workspace = true

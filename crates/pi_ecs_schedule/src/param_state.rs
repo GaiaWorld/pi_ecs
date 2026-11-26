@@ -6,25 +6,24 @@ use pi_ecs_core::{
 };
 /// # 用途
 /// 每个命令发送参数位置独立的同源句柄；不保存运行授权或业务引用。
-#[cfg(feature = "rc")]
 pub struct CommandSenderParamState<C: Send + 'static> {
     /// 初始化时所属 World，prepare/fetch/unregister 核对，不跨 World 注入。
-    pub(crate) world_identity: u64,
+    pub(crate) world_binding: pi_ecs_core::world::WorldBinding,
     /// 已登记队列的拥有型发送句柄；fetch 只借用，显式 Clone 可外逃但不保活 World。
-    pub(crate) sender: pi_ecs_core::command::CommandSender<C>,
+    pub(crate) sender: pi_ecs_command::command::CommandSender<C>,
 }
 /// # 用途
 /// 每个命令接收参数位置唯一拥有消费资格；不按每次执行重新领取。
 /// 命令参数结果是借用，不把 Receiver 所有权交给系统函数。
 /// ```no_run
-/// use pi_ecs_core::command::{CommandRead, CommandSender};
+/// use pi_ecs_command::command::{CommandRead, CommandSender};
 /// use pi_ecs_schedule::system_param::SystemParam;
 /// fn receiver_item<'r>(item: <CommandRead<'static, u32> as SystemParam>::Item<'r>) -> CommandRead<'r, u32> { item }
 /// fn sender_item<'r>(item: <&'static CommandSender<u32> as SystemParam>::Item<'r>) -> &'r CommandSender<u32> { item }
 /// ```
 /// 批次存活时不能再次读取同一个 Receiver，即使队列内部采用短借。
 /// ```compile_fail,E0499
-/// use pi_ecs_core::command::CommandRead;
+/// use pi_ecs_command::command::CommandRead;
 /// fn overlapping(mut receiver: CommandRead<'_, u32>) {
 ///     let mut first = receiver.read().unwrap();
 ///     let second = receiver.read().unwrap();
@@ -33,17 +32,16 @@ pub struct CommandSenderParamState<C: Send + 'static> {
 /// ```
 /// 系统不能把借用的消费资格移出长期 State。
 /// ```compile_fail,E0616
-/// use pi_ecs_core::command::CommandReceiver;
-/// fn take(view: pi_ecs_core::command::CommandRead<'_, u32>, foreign: CommandReceiver<u32>) {
+/// use pi_ecs_command::command::CommandReceiver;
+/// fn take(view: pi_ecs_command::command::CommandRead<'_, u32>, foreign: CommandReceiver<u32>) {
 ///     let _ = std::mem::replace(view.receiver, foreign);
 /// }
 /// ```
-#[cfg(feature = "rc")]
 pub struct CommandReceiverParamState<C: Send + 'static> {
     /// 取得资格时所属 World，准备与注销前核对；同 C 第二次初始化必须拒绝。
-    pub(crate) world_identity: u64,
+    pub(crate) world_binding: pi_ecs_core::world::WorldBinding,
     /// 唯一 Receiver；fetch 独占短借，初始化回滚/注销/State Drop 归还资格，不清队列。
-    pub(crate) receiver: pi_ecs_core::command::CommandReceiver<C>,
+    pub(crate) receiver: pi_ecs_command::command::CommandReceiver<C>,
 }
 /// 单资源参数已解析身份；可选参数复用此状态，缺实例时返回 None，不吞其他错误。
 pub struct ResourceParamState {

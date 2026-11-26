@@ -1,11 +1,11 @@
-//! 自定义 fetch 受限入口的配对芯；RC 校验原授权后访问单槽。
+//! 自定义 fetch 受限入口的配对芯；校验原授权后访问单槽。
 use super::{FetchAccess, FetchEntity, FetchScope};
 use crate::{
     archetype::Archetype,
     component::{Component, ComponentId, ComponentRead, ComponentWrite},
-    entity::{ArchetypeId, Entity, EntityLocation},
     world::World,
 };
+use pi_ecs_types::entity::{ArchetypeId, Entity, EntityLocation};
 impl FetchEntity {
     pub(super) fn entity_inner(_entity: &FetchEntity) -> Entity {
         _entity.entity
@@ -23,6 +23,7 @@ impl<'w> FetchAccess<'w> {
             declaration: _access.declaration,
             window: _access.window,
             write_tick: _access.write_tick,
+            table_scan_end: _access.table_scan_end,
         }
     }
 }
@@ -31,7 +32,6 @@ impl<'w> FetchAccess<'w> {
         _access: &FetchAccess<'w>,
         _entity: &FetchEntity,
     ) -> Option<ComponentRead<'w, 'w, T>> {
-        #[cfg(feature = "rc")]
         unsafe {
             let root = _access.world.pointer.as_ptr();
             let registry = &*std::ptr::addr_of!((*root).registry);
@@ -69,8 +69,6 @@ impl<'w> FetchAccess<'w> {
             );
             World::read_component_at::<T>(_access.world, _entity.entity, _entity.location)
         }
-        #[cfg(not(feature = "rc"))]
-        panic!("非 RC Fetch 读取延期")
     }
 }
 impl<'w> FetchAccess<'w> {
@@ -78,7 +76,6 @@ impl<'w> FetchAccess<'w> {
         access: &FetchAccess<'w>,
         entity: &FetchEntity,
     ) -> Option<ComponentWrite<'w, 'w, T>> {
-        #[cfg(feature = "rc")]
         unsafe {
             use crate::access::AccessMode;
             assert!(access.world.mutable, "Fetch 来源未授权可变访问");
@@ -119,8 +116,6 @@ impl<'w> FetchAccess<'w> {
             // SAFETY: the caller excludes overlapping results; the checks above validate the original leaf.
             World::write_component_at::<T>(access.world, entity.entity, entity.location, tick)
         }
-        #[cfg(not(feature = "rc"))]
-        panic!("非 RC Fetch 写入延期")
     }
 }
 impl World {
@@ -136,39 +131,34 @@ impl World {
 impl super::FetchBinding<'_> {
     pub(super) fn column_address_inner(
         &self,
-        _table: crate::entity::TableId,
+        _table: pi_ecs_types::entity::TableId,
         _column: pi_ecs_storage::table::ColumnId,
-    ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, crate::error::EcsError> {
-        #[cfg(feature = "rc")]
+    ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, pi_ecs_types::error::EcsError>
+    {
         return self
             .storage
             .table(_table)
             .and_then(|table| table.column_address(_column))
             .ok_or_else(|| {
-                crate::error::classified_error(crate::error::ErrorKind::NotFound, "列绑定不存在")
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
+                    "列绑定不存在",
+                )
             });
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 列绑定延期",
-        ))
     }
     pub(super) fn sparse_address_inner(
         &self,
         _component: ComponentId,
     ) -> Result<
         std::ptr::NonNull<pi_ecs_storage::sparse_set::SparseSetStorage>,
-        crate::error::EcsError,
+        pi_ecs_types::error::EcsError,
     > {
-        #[cfg(feature = "rc")]
         return self.storage.sparse_address(_component).ok_or_else(|| {
-            crate::error::classified_error(crate::error::ErrorKind::NotFound, "稀疏绑定不存在")
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
+                "稀疏绑定不存在",
+            )
         });
-        #[cfg(not(feature = "rc"))]
-        Err(crate::error::classified_error(
-            crate::error::ErrorKind::Unsupported,
-            "非 RC 稀疏绑定延期",
-        ))
     }
 }
 

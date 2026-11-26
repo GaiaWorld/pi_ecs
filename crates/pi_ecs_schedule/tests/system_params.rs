@@ -1,5 +1,3 @@
-#![cfg(feature = "rc")]
-
 use pi_ecs_core::world::World;
 use pi_ecs_schedule::{
     executor::{ExecutionMode, Executor},
@@ -135,10 +133,10 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
     use pi_ecs_core::{
         bundle::ComponentValue,
         component::{Component, PlainAccess, StoragePolicy},
-        entity::AllocationDomain,
         query::Query,
         query_filter::{Or, With},
     };
+    use pi_ecs_types::entity::AllocationDomain;
     struct Tag;
     impl Component for Tag {
         type Access = PlainAccess;
@@ -156,14 +154,14 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
         .unwrap();
     world.finish_registration().unwrap();
     let tagged = world
-        .spawn(AllocationDomain(0), ComponentValue(Tag))
+        .insert(AllocationDomain(0), ComponentValue(Tag))
         .unwrap()
         .forget();
     let valued = world
-        .spawn(AllocationDomain(0), ComponentValue(Other(19)))
+        .insert(AllocationDomain(0), ComponentValue(Other(19)))
         .unwrap()
         .forget();
-    let excluded = world.spawn(AllocationDomain(0), ()).unwrap().forget();
+    let excluded = world.insert(AllocationDomain(0), ()).unwrap().forget();
     let called = Rc::new(RefCell::new(0));
     let seen = called.clone();
     let system = SystemBuilder::new(
@@ -184,10 +182,10 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
     .unwrap();
     run_once(&mut world, system);
     assert_eq!(*called.borrow(), 1);
-    // SAFETY: each successful spawn explicitly transferred one release responsibility.
+    // SAFETY: each successful insert explicitly transferred one release responsibility.
     unsafe {
         for entity in [tagged, valued, excluded] {
-            world.despawn(entity).unwrap();
+            world.delete(entity).unwrap();
         }
     }
     world.close().unwrap();
@@ -195,7 +193,7 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
 
 #[test]
 fn failed_tuple_registration_returns_the_receiver_without_consuming_commands() {
-    use pi_ecs_core::command::{CommandCapacity, CommandRead};
+    use pi_ecs_command::command::{CommandCapacity, CommandRead};
     let mut world = World::new().unwrap();
     world
         .register_command::<u32>(CommandCapacity::Unbounded)
@@ -274,7 +272,6 @@ fn param_set_query_and_lookup_share_a_value_without_sharing_a_live_borrow() {
     use pi_ecs_core::{
         bundle::ComponentValue,
         component::{Component, PlainAccess, StoragePolicy},
-        entity::{AllocationDomain, Entity},
         lookup::Lookup,
         query::QueryMut,
     };
@@ -282,6 +279,7 @@ fn param_set_query_and_lookup_share_a_value_without_sharing_a_live_borrow() {
         param_composition::{ParamSet, ParamSetItem},
         system::SystemFunction,
     };
+    use pi_ecs_types::entity::{AllocationDomain, Entity};
     struct Value(u32);
     impl Component for Value {
         type Access = PlainAccess;
@@ -304,16 +302,16 @@ fn param_set_query_and_lookup_share_a_value_without_sharing_a_live_borrow() {
         .unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .spawn(AllocationDomain(0), ComponentValue(Value(7)))
+        .insert(AllocationDomain(0), ComponentValue(Value(7)))
         .unwrap()
         .forget();
     run_once(
         &mut world,
         SystemBuilder::new(Step(entity)).build(SystemId(1)).unwrap(),
     );
-    // SAFETY: spawn transferred one release responsibility to this test.
+    // SAFETY: insert transferred one release responsibility to this test.
     unsafe {
-        world.despawn(entity).unwrap();
+        world.delete(entity).unwrap();
     }
     world.close().unwrap();
 }
@@ -375,9 +373,9 @@ fn scheduled_readers_keep_independent_cursors_for_the_same_stream() {
     use pi_ecs_core::{
         bundle::ComponentValue,
         component::{Component, PlainAccess, StoragePolicy},
-        entity::AllocationDomain,
     };
     use pi_ecs_schedule::notification_reader::AddedReader;
+    use pi_ecs_types::entity::AllocationDomain;
     struct Tag;
     impl Component for Tag {
         type Access = PlainAccess;
@@ -402,16 +400,16 @@ fn scheduled_readers_keep_independent_cursors_for_the_same_stream() {
     );
     schedule.run(&mut world).unwrap();
     let entity = world
-        .spawn(AllocationDomain(0), ComponentValue(Tag))
+        .insert(AllocationDomain(0), ComponentValue(Tag))
         .unwrap()
         .forget();
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
     schedule.unregister(&mut world).unwrap();
     assert_eq!(*seen.borrow(), [(0, 0), (1, 1), (0, 0)]);
-    // SAFETY: spawn transferred one release responsibility to this test.
+    // SAFETY: insert transferred one release responsibility to this test.
     unsafe {
-        world.despawn(entity).unwrap();
+        world.delete(entity).unwrap();
     }
     world.close().unwrap();
 }

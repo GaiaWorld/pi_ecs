@@ -1,4 +1,4 @@
-//! 列操作配对芯；rc 路径可读写擦除槽，非 rc 并发路径仍为失败桩。
+//! 列操作配对芯；结构操作要求独占维护授权。
 //!
 //! 冻结视图的派生结果不能跨越增长：
 //! ```compile_fail
@@ -22,12 +22,37 @@ use std::ptr::NonNull;
 
 unsafe fn noop_init(_value: *mut u8) {}
 
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod view_tests {
     use super::*;
-    use std::{alloc::Layout, num::NonZeroU64};
-    fn tick(value: u64) -> ChangeTick {
-        ChangeTick::new(NonZeroU64::new(value).unwrap())
+    use std::{alloc::Layout, num::NonZeroU32};
+    fn tick(value: u32) -> ChangeTick {
+        ChangeTick::new(NonZeroU32::new(value).unwrap())
+    }
+
+    #[test]
+    fn growth_preserves_existing_value_and_tick_addresses() {
+        let mut column = Column::new(
+            pi_ecs_types::component::ComponentId(0),
+            Layout::new::<u32>(),
+        )
+        .unwrap();
+        column.changed = Some(pi_arr::SegmentedArr::new());
+        column.prepare(0).unwrap();
+        let mut value = 37u32;
+        unsafe { column.insert_raw(0, (&mut value as *mut u32).cast(), Layout::new::<u32>()) };
+        column.set_ticks(0, None, Some(tick(5)));
+        let value_slot = unsafe { column.get(0) }.as_non_null();
+        let tick_slot = std::ptr::from_ref(column.changed.as_ref().unwrap().get(0).unwrap());
+
+        column.prepare(1024).unwrap();
+
+        let value = unsafe { column.get(0) };
+        assert_eq!(value.as_non_null(), value_slot);
+        assert_eq!(unsafe { *value.as_ref::<u32>() }, 37);
+        let changed = column.changed.as_ref().unwrap().get(0).unwrap();
+        assert_eq!(std::ptr::from_ref(changed), tick_slot);
+        assert_eq!(*changed, Some(tick(5)));
     }
 
     #[test]
@@ -37,8 +62,8 @@ mod view_tests {
             Layout::new::<u32>(),
         )
         .unwrap();
-        column.added = Some(pi_arr::Arr::new());
-        column.changed = Some(pi_arr::Arr::new());
+        column.added = Some(pi_arr::SegmentedArr::new());
+        column.changed = Some(pi_arr::SegmentedArr::new());
         for row in 0..2 {
             column.prepare(row).unwrap();
             let mut value = 10u32 + row as u32;
@@ -91,7 +116,7 @@ impl Column {
         layout: std::alloc::Layout,
     ) -> Result<Column, EcsError> {
         // SAFETY: 空槽 init 不构造业务值；drop 为 None，列不自动析构未知类型。
-        let buffer = unsafe { pi_arr::RawArr::new(layout, noop_init, None) };
+        let buffer = unsafe { pi_arr::SegmentedRawArr::new(layout, noop_init, None) };
         Ok(Column {
             component,
             buffer,
@@ -101,7 +126,6 @@ impl Column {
     }
 }
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn get_inner(column: &Column, row: usize) -> Ptr<'_> {
         let ptr = column.buffer.get(row).expect("Column::get 要求活行已准备");
@@ -109,14 +133,7 @@ impl Column {
         unsafe { Ptr::new(NonNull::new_unchecked(ptr)) }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn get_inner(_column: &Column, _row: usize) -> Ptr<'_> {
-        todo!("编号：T107，尚未实现， 非 rc 列读取")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn get_mut_inner(column: &mut Column, row: usize) -> PtrMut<'_> {
         let ptr = column
@@ -127,14 +144,7 @@ impl Column {
         unsafe { PtrMut::new(NonNull::new_unchecked(ptr)) }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn get_mut_inner(_column: &mut Column, _row: usize) -> PtrMut<'_> {
-        todo!("编号：T108，尚未实现， 非 rc 列写读取")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn get_mut_with_ticks_inner<'a>(
         column: &'a mut Column,
@@ -151,17 +161,7 @@ impl Column {
         (value, ComponentTicksMut { added, changed })
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn get_mut_with_ticks_inner<'a>(
-        _column: &'a mut Column,
-        _row: usize,
-    ) -> (PtrMut<'a>, ComponentTicksMut<'a>) {
-        todo!("编号：T109，尚未实现， 非 rc 值与 tick 同步借用")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn prepare_inner(column: &mut Column, row: usize) -> Result<(), EcsError> {
         column.buffer.alloc(row).map_err(|error| {
@@ -183,14 +183,7 @@ impl Column {
         Ok(())
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn prepare_inner(_column: &mut Column, _row: usize) -> Result<(), EcsError> {
-        todo!("编号：T110，尚未实现， 非 rc 列槽准备")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn insert_inner(column: &mut Column, row: usize, value: OwningPtr<'_>) {
         let target = column
@@ -203,14 +196,7 @@ impl Column {
         unsafe { OwningPtr::move_into_layout(value, target, layout) };
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn insert_inner(_column: &mut Column, _row: usize, _value: OwningPtr<'_>) {
-        todo!("编号：T111，尚未实现， 非 rc 列写入")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn remove_inner(column: &mut Column, row: usize) -> OwningPtr<'_> {
         let source = column.buffer.get(row).expect("Column::remove 要求活行");
@@ -218,25 +204,10 @@ impl Column {
         unsafe { OwningPtr::new(NonNull::new_unchecked(source)) }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn remove_inner(_column: &mut Column, _row: usize) -> OwningPtr<'_> {
-        todo!("编号：T112，尚未实现， 非 rc 列移出")
-    }
-}
 
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn settle_inner(_column: &mut Column, _plan: &SettlePlan) {
-        todo!("编号：T113，尚未实现， 非 rc 按计划整理擦除缓冲（延期分支）")
-    }
-}
-
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn settle_inner(column: &mut Column, plan: &SettlePlan) {
-        // RC RawArr/Arr 本来就是连续区；无需调用会重新分配的 settle。
-        // 普通容量保留，逻辑范围由 Table 的提交长度唯一维护。
+        // 只移动计划中的活行，不重建分段分配。
         for action in &plan.moves {
             let source = action.source.index() as usize;
             let target = action.target.index() as usize;
@@ -263,14 +234,13 @@ impl Column {
             .into_iter()
             .flatten()
         {
-            for (_, slot) in ticks.slice_mut(plan.len..ticks.contiguous_len()) {
+            for (_, slot) in ticks.slice_mut(plan.len..plan.old_len) {
                 *slot = None;
             }
         }
     }
 }
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) unsafe fn insert_raw_inner(
         column: &mut Column,
@@ -287,19 +257,7 @@ impl Column {
         }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) unsafe fn insert_raw_inner(
-        _column: &mut Column,
-        _row: usize,
-        _source: *mut u8,
-        _layout: std::alloc::Layout,
-    ) {
-        todo!("编号：T114，尚未实现， 非 rc 原始值写入")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) fn set_ticks_inner(
         column: &mut Column,
@@ -319,32 +277,13 @@ impl Column {
         }
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) fn set_ticks_inner(
-        _column: &mut Column,
-        _row: usize,
-        _added: Option<pi_ecs_types::change_detection::ChangeTick>,
-        _changed: Option<pi_ecs_types::change_detection::ChangeTick>,
-    ) {
-        todo!("编号：T115，尚未实现， 非 rc tick 写入")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) unsafe fn remove_raw_inner(column: &mut Column, row: usize) -> *mut u8 {
         column.buffer.get(row).expect("Column::remove_raw 要求活行")
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) unsafe fn remove_raw_inner(_column: &mut Column, _row: usize) -> *mut u8 {
-        todo!("编号：T116，尚未实现， 非 rc 原始值移出")
-    }
-}
 
-#[cfg(feature = "rc")]
 impl Column {
     pub(super) unsafe fn remove_raw_with_ticks_inner(
         column: &mut Column,
@@ -368,19 +307,6 @@ impl Column {
         (pointer, added, changed)
     }
 }
-#[cfg(not(feature = "rc"))]
-impl Column {
-    pub(super) unsafe fn remove_raw_with_ticks_inner(
-        _column: &mut Column,
-        _row: usize,
-    ) -> (
-        *mut u8,
-        Option<pi_ecs_types::change_detection::ChangeTick>,
-        Option<pi_ecs_types::change_detection::ChangeTick>,
-    ) {
-        todo!("编号：T117，尚未实现， 非 rc tick 原始值移出")
-    }
-}
 
 impl Column {
     pub(super) fn bind_view_inner(&self) -> super::ColumnView<'_> {
@@ -389,17 +315,42 @@ impl Column {
             values: &self.buffer,
             added: self.added.as_ref(),
             changed: self.changed.as_ref(),
+            scan: None,
         }
     }
 }
 impl<'a> super::ColumnView<'a> {
+    #[inline]
+    fn value_address(&self, row: usize) -> *mut u8 {
+        if let Some(scan) = &self.scan {
+            if let Some(segment) = scan.segment.get() {
+                let offset = row.wrapping_sub(segment.start);
+                if offset < segment.len {
+                    // SAFETY: the segment belongs to this frozen column and offset is in bounds.
+                    return unsafe { segment.ptr.add(offset * scan.stride) };
+                }
+            }
+            if row < scan.end {
+                let segment = self
+                    .values
+                    .segments(row..scan.end)
+                    .next()
+                    .filter(|segment| segment.start == row)
+                    .expect("活列值槽必须已准备");
+                scan.segment.set(Some(segment));
+                return segment.ptr;
+            }
+        }
+        self.values.get(row).expect("活列值槽必须已准备")
+    }
+
     pub(super) fn read_inner(&self, row: usize) -> Ptr<'a> {
-        let pointer = self.values.get(row).expect("活列值槽必须已准备");
+        let pointer = self.value_address(row);
         // SAFETY: 冻结视图及调用方授权保证该单槽的存活、类型与共享访问。
         unsafe { Ptr::new(NonNull::new(pointer).expect("RawArr 非空槽地址")) }
     }
     pub(super) fn write_inner(&self, row: usize) -> (PtrMut<'a>, ComponentTicksMut<'a>) {
-        let pointer = self.values.get(row).expect("活列值槽必须已准备");
+        let pointer = self.value_address(row);
         // 先完成全部布局验证，再兑现独占 tick；不借整列或整个数组。
         for array in [self.added, self.changed].into_iter().flatten() {
             assert!(
@@ -423,7 +374,6 @@ impl<'a> super::ColumnView<'a> {
     }
 }
 
-#[cfg(feature = "rc")]
 impl super::ColumnMaintenance<'_> {
     pub(super) unsafe fn maintenance_get(&mut self, row: usize) -> Ptr<'_> {
         // SAFETY: 受限维护借用保证独占操作，原槽协议前提沿用；不替换容器。
@@ -478,7 +428,7 @@ impl super::ColumnMaintenance<'_> {
 
 impl super::ColumnView<'_> {
     pub(super) fn ticks_inner(&self, row: usize) -> pi_ecs_types::change_detection::ComponentTicks {
-        let read = |array: &pi_arr::Arr<Option<ChangeTick>>| {
+        let read = |array: &pi_arr::SegmentedArr<Option<ChangeTick>>| {
             Some(
                 array
                     .get(row)

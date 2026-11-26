@@ -1,7 +1,7 @@
 //! 快照能力登记壳；复制、初始值构造与系统重建职责分离。
 #[path = "snapshot_rules_inner.rs"]
 mod snapshot_rules_inner;
-use crate::error::EcsError;
+use pi_ecs_types::error::EcsError;
 
 /// 历史捕获上下文，不授予任意 World 修改；内部引用只记录身份和拥有关系，不增减运行计数。
 pub struct SnapshotCopyContext {

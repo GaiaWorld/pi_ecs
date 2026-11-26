@@ -4,14 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-rc = ["pi_ecs_types/rc", "pi_arr/rc"]
-
 [dependencies]
 pi_null.workspace = true
 pi_ecs_types.workspace = true
 pi_arr.workspace = true
-pi_buckets.workspace = true
-
-pi_append_vec.workspace = true

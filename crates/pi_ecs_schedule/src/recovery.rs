@@ -4,7 +4,8 @@
 #[path = "recovery_inner.rs"]
 mod recovery_inner;
 use crate::{schedule::Schedule, snapshot::GameSnapshot};
-use pi_ecs_core::{error::EcsError, world::World};
+use pi_ecs_core::world::World;
+use pi_ecs_types::error::EcsError;
 /// 游戏捕获恢复的编排入口，协调世界数据与系统状态。
 pub struct GameRecovery;
 impl GameRecovery {

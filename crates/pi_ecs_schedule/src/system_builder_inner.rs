@@ -12,7 +12,6 @@ mod builder_tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-    #[cfg(feature = "rc")]
     #[test]
     fn builder_build_is_uninitialized_and_unregister_releases_config_once() {
         use crate::{
@@ -233,7 +232,7 @@ use crate::{
     system_builder::{ParamConfig, SystemBuilder},
     system_param::SystemParam,
 };
-use pi_ecs_core::error::EcsError;
+use pi_ecs_types::error::EcsError;
 impl<P: SystemParam> ParamConfig<P> {
     pub(crate) fn config_inner(value: P::Config) -> ParamConfig<P> {
         ParamConfig { value }

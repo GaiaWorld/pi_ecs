@@ -1,12 +1,12 @@
 //! 变化追踪配对芯。
-#[cfg(all(test, feature = "rc"))]
+#[cfg(test)]
 mod host_registry_resource_batch_mut {
     use super::*;
     use crate::change_detection::{ChangeMarker, ChangeTarget, ChangeTick};
     use crate::resource::ResourceTicks;
 
-    fn tick(value: u64) -> ChangeTick {
-        ChangeTick::new(std::num::NonZeroU64::new(value).unwrap())
+    fn tick(value: u32) -> ChangeTick {
+        ChangeTick::new(std::num::NonZeroU32::new(value).unwrap())
     }
 
     // Seam: 显式标记支持内部可变性，资源及多例保持 added。
@@ -57,9 +57,8 @@ mod host_registry_resource_batch_mut {
                     layouts: vec![Some(std::alloc::Layout::new::<u32>())],
                     type_ids: vec![Some(std::any::TypeId::of::<u32>())],
                 };
-                let state = crate::world::AccessState {
-                    mode: std::cell::Cell::new(crate::world::AccessMode::Maintaining),
-                };
+                let state = crate::world::AccessState::new();
+                state.mode.set(crate::world::AccessMode::Maintaining);
                 let component = ComponentId(0);
                 let entity = Default::default();
                 let mut reader = notifications
@@ -149,7 +148,6 @@ mod host_registry_resource_batch_mut {
 use crate::change_detection::Mut;
 impl crate::change_detection::NoticeWrite<'_> {
     fn append_changed(&self, tick: crate::change_detection::ChangeTick) {
-        #[cfg(feature = "rc")]
         let guard = StopOnNoticeFailure(self.access);
         self.notifications.append_change(
             self.component,
@@ -157,15 +155,12 @@ impl crate::change_detection::NoticeWrite<'_> {
             self.entity,
             tick,
         );
-        #[cfg(feature = "rc")]
         std::mem::forget(guard);
     }
 }
 
-#[cfg(feature = "rc")]
 struct StopOnNoticeFailure<'a>(&'a crate::world::AccessState);
 
-#[cfg(feature = "rc")]
 impl Drop for StopOnNoticeFailure<'_> {
     fn drop(&mut self) {
         self.0.mode.set(crate::world::AccessMode::Stopped);
