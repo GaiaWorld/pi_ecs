@@ -3,6 +3,13 @@
 //! 紧凑查询状态及本次权限包装；无独立 View，点查与迭代复用内置 fetch 状态。
 #[path = "query_inner.rs"]
 mod query_inner;
+pub use crate::lookup::Lookup;
+pub use crate::query_batch::{
+    BatchQueryContext, BatchQueryError, QueryEntityContext, QueryEntityError, QueryMany,
+    QueryManyMut,
+};
+pub use crate::query_data::{Has, OrDefault, OrDefaultRef, Ref, ValueRef};
+pub use crate::query_filter::{Added, Changed, Or, With, Without};
 use crate::{
     access::{AccessDeclaration, AccessMode},
     change_detection::TrackingDemand,
@@ -77,6 +84,10 @@ impl QueryAccessDeclaration {
 /// # Safety
 /// 实现必须完整声明实际访问并保持结果生命周期，禁止内部可变别名和越权取值。
 pub unsafe trait QueryData {
+    /// # 用途
+    /// 共享查询结果的只读描述。它与原描述匹配同一范围、复用同一长期状态和计划，
+    /// 只可使用原声明已覆盖的读权限，不能修改值或变化状态。只读内置描述投影为自身。
+    type ReadOnly: ReadOnlyQueryData<State = Self::State, FetchState = Self::FetchState>;
     /// 'a 是组件借用期，'w 是拥有结果有效期；宿主组合点查分离两者。
     /// 系统当前壳保守使用相同短寿命，后续 fetch 不得将其扩大至运行授权外，不引用临时缓冲。
     type Item<'a, 'w>;
@@ -112,13 +123,16 @@ pub unsafe trait QueryData {
     /// Option 首版仅 &T/&mut T，可选缺失返回 None，不决定原型匹配；存在时照常计入别名检查。
     /// 单一 &mut C 实现委托 ComponentWrite，&C 委托 ComponentRead；不另写重叠容器特化。
     /// 普通值返回 Mut，内置容器返回专用对象；Option/元组/Lookup/批量遵守同一映射。
-    /// 重复只读允许。失败不改业务值；实际引用 QueryData/QueryFetch 实例尚未接线。
+    /// 重复只读允许，失败不改业务值。
     fn init_state(world: &World) -> Result<Self::State, EcsError>;
 }
 /// 只产生共享结果，允许共享 World 宿主入口。
 /// # Safety
 /// 所有取值及其派生行为只读，不得隐藏修改访问。
 pub unsafe trait ReadOnlyQueryData: QueryData {}
+
+/// 共享方法返回的结果类型；即便 Q 声明可写，也只能取得只读投影。
+pub type ReadOnlyItem<'a, 'w, Q> = <<Q as QueryData>::ReadOnly as QueryData>::Item<'a, 'w>;
 /// 过滤的结构匹配和实体判定分离，点查不可绕过过滤。
 /// # Safety
 /// 必须完整声明只读过滤访问，不能修改业务值；结构匹配与逐实体判断保持一致。
@@ -174,52 +188,6 @@ pub struct NoFilter;
 pub struct NoFilterFetch;
 impl private::Sealed for NoFilter {}
 impl private::Sealed for NoFilterFetch {}
-unsafe impl<'w> crate::query_fetch::FilterFetch<'w> for NoFilterFetch {
-    /// # 用途
-    /// 判断已授权目标的无过滤访问；尚未接入真实过滤取值。
-    /// # Safety
-    /// 调用方保证实体、计划与授权同源且有效，读取期排除冲突修改。
-    unsafe fn matches(&mut self, _entity: &crate::query_fetch::FetchEntity) -> bool {
-        Self::matches_inner(self, _entity)
-    }
-}
-unsafe impl QueryFilter for NoFilter {
-    const IS_ARCHETYPAL: bool = true;
-    type State = ();
-    type FetchState = ();
-    type Fetch<'w> = NoFilterFetch;
-    /// # 用途
-    /// 无过滤在 Table/Archetype 范围均返回完整空状态，不绑定业务后端。
-    fn init_fetch_state(
-        state: &Self::State,
-        scope: crate::query_fetch::FetchScope,
-        binding: &crate::query_fetch::FetchBinding<'_>,
-    ) -> Result<FetchStateResult<Self::FetchState>, EcsError> {
-        crate::query_filter::CompositeFilterState::init_fetch::<Self>(state, scope, binding)
-    }
-    /// # 用途
-    /// 解析无过滤长期状态，不登记组件或访问业务值。
-    fn init_state(_world: &World) -> Result<(), EcsError> {
-        Self::init_state_inner(_world)
-    }
-    /// # 用途
-    /// 描述无额外过滤的权限与需求，不授予运行权限。
-    fn declare_access(_state: &()) -> Result<QueryFilterDeclaration, EcsError> {
-        crate::query_filter::CompositeFilterState::declare_inner::<Self>(_state)
-    }
-    /// # 用途
-    /// 绑定同源计划与本次授权，结果不得越过授权寿命。
-    /// # Safety
-    /// 调用方保证实体、计划与授权同源且有效，读取期排除冲突修改。
-    unsafe fn prepare<'w>(
-        _access: &crate::query_fetch::FetchAccess<'w>,
-        _plan: crate::query_fetch::FetchScope,
-        _state: &(),
-        _fetch_state: &(),
-    ) -> Result<NoFilterFetch, EcsError> {
-        Self::prepare_inner(_access, _plan, _state, _fetch_state)
-    }
-}
 pub(crate) mod private {
     /// 数据描述独立封闭，避免与过滤元组的条件实现重叠。
     pub trait DataSealed {}
@@ -294,213 +262,84 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
     pub fn declaration(&self) -> Result<QueryAccessDeclaration, EcsError> {
         Self::declaration_inner(self)
     }
-    /// 宿主显式只读观察窗口；不分配写 tick，不修改或自动推进宿主观察点。
-    /// window.last_run=None 表示首次，按左开右闭筛选；非法时间顺序拒绝，不能隐式替换全局基线。
-    /// 观察点的 World/恢复分支正确性完全由调用者负责，不附加身份/epoch 或分支校验。
-    /// # Safety
-    /// 同 query：保证包装及全部结果期间无冲突写/结构失效，World/后端保护有效。
-    /// tick 读取不是写者完成屏障，调用者须保证观察截点前相关写入已收束。
-    pub unsafe fn query_with_window<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-        window: crate::change_detection::ChangeWindow,
-    ) -> Result<Query<'w, Q, F>, EcsError>
-    where
-        Q: ReadOnlyQueryData,
-    {
-        Self::query_with_window_inner(self, world, window)
-    }
-    /// 宿主可写观察：last_run 为调用者上次成功观察点，None 为首次；准备后取得本次写 tick 作为上界。
-    /// 分配规则同 query_mut，不另收任意上界；非法窗口/耗尽在交出可写结果前报错，不推进调用者进度。
-    /// 观察点的 World/恢复分支正确性完全由调用者负责，不附加身份/epoch 或分支校验。
-    /// # Safety
-    /// 同 query_mut：全使用期排除冲突访问/结构失效并保活存储；不申请门禁，截点需外部同步。
-    pub unsafe fn query_mut_since<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-        last_run: Option<crate::change_detection::ChangeTick>,
-    ) -> Result<QueryMut<'w, Q, F>, EcsError> {
-        Self::query_mut_since_inner(self, world, last_run)
-    }
-
-    /// world 兼容且已冻结，共享 &World 绑定本次可变访问，不要求 WorldPin/WorldWrite。
-    /// 宿主无窗口入口若 F 含 Added/Changed（含组合分支）返回缺少观察窗口错误，不隐式选择基线。
-    /// 共享签名不是可变授权：按 Q/F 的访问声明排除冲突，系统复用已有运行授权。
-    /// 不申请/登记宿主门禁，不持动态访问租约；仍校验组合/计划并准备 fetch 和后端保护。
-    /// 准备全部完成后借 self.host_access 生成完整叶子 RunAccess，包装只读借整个准备状态；
-    /// host_access 与 state 均为 self 的共享投影，避免返回借状态内字段同时独占整个状态的自引用结构。
-    /// 生命周期仍由入口独占 self 的借用限制，活包装/结果期间不能刷新状态或再次绑定。
-    /// 宿主校验/准备成功后分配一次非零写 tick，整次 QueryMut 点查/遍历共用；无实际修改也允许消耗。
-    /// 耗尽在交出可写结果前报错，不回绕；系统可信绑定使用已有 this_run，不调用此宿主分配路径。
-    /// # Safety
-    /// 调用者须保证本次包装及所有派生结果/迭代器有效期内，无重叠可变访问、冲突系统执行、
-    /// 会使存储失效的结构修改/回收/settle/恢复/关闭；World/后端保护始终有效。
-    /// 不能依赖 pin/write/维护入口发现本查询：本入口没有登记。
-    pub unsafe fn query_mut<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-    ) -> Result<QueryMut<'w, Q, F>, EcsError> {
-        /* 设计已确认：
-        校验 World/类型/计划并准备 fetch 与后端保护，不申请访问门禁。
-        准备成功后分配一次非零写 tick；耗尽清理本次准备并报错，不交出可写结果。
-        返回持固定 tick 的 QueryMut；实际写标记才更新组件时间/通知。
-        系统由可信绑定提供 this_run，不重复分配；外部同步责任不变。
-        */
-        Self::query_mut_inner(self, world)
-    }
-    /// 仅只读 Q，共享绑定不申请门禁、不分配写 tick；错误不改业务值。
-    /// 宿主无窗口入口若 F 含 Added/Changed（含组合分支）返回缺少观察窗口错误，不隐式选择基线。
-    /// # Safety
-    /// 调用者在本次包装及全部派生结果有效期内排除冲突写入、系统执行及失效存储的结构操作，
-    /// 保证 World 与后端保护有效；只读不等于无需外部同步，系统由调度器履行此责任。
-    pub unsafe fn query<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-    ) -> Result<Query<'w, Q, F>, EcsError>
-    where
-        Q: ReadOnlyQueryData,
-    {
-        Self::query_inner(self, world)
-    }
-    /// 共享 World 单点入口，只补目标原型；缺实体/不匹配返回错误，不构造全局 View。
-    /// 宿主无窗口入口若 F 含 Added/Changed（含组合分支）返回缺少观察窗口错误，不隐式选择基线。
-    /// 不申请/保存宿主访问租约；返回值可越过调用，必需的后端 guard 仍须保活到结果结束。
-    /// 校验匹配与准备成功后每次分配一个新写 tick，耗尽在返回可写结果前报错；拒绝不分配。
-    /// 实际写入才标 Changed；批量优先绑定 QueryMut 复用 tick，系统点查使用已有 this_run。
-    /// # Safety
-    /// 调用者在返回结果有效期内保证 World/后端保护有效、无冲突读写或系统执行、无使结果
-    /// 失效的结构修改/回收/settle/恢复/关闭；本入口不登记，其他安全入口不会自动发现该访问。
-    pub unsafe fn get_mut<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-        entity: Entity,
-    ) -> Result<Q::Item<'w, 'w>, EcsError> {
-        Self::get_mut_inner(self, world, entity)
-    }
-    /// 只读单点，完整 Entity 与过滤均需通过，不改业务值，不申请宿主门禁、不分配写 tick。
-    /// 宿主无窗口入口若 F 含 Added/Changed（含组合分支）返回缺少观察窗口错误，不隐式选择基线。
-    /// # Safety
-    /// 调用者在返回结果有效期内排除冲突写入/系统执行和使存储失效的结构操作，
-    /// 保证 World 与后端保护有效；不能以共享签名或只读结果替代外部同步。
-    pub unsafe fn get<'w>(
-        &'w mut self,
-        world: crate::world::WorldRef<'w>,
-        entity: Entity,
-    ) -> Result<Q::Item<'w, 'w>, EcsError>
-    where
-        Q: ReadOnlyQueryData,
-    {
-        Self::get_inner(self, world, entity)
-    }
 }
-/// 本次共享访问包装，随机点查和遍历共用 QueryState 内置 fetch，不另建 View。
-/// 安全构造依赖 unsafe 入口调用方/调度器的访问证明，不代表已登记动态门禁。
-pub struct Query<'w, Q: ReadOnlyQueryData, F: QueryFilter = NoFilter> {
-    /// 本次显式宿主窗口或系统注入窗口；无变化过滤时可为 None，不保存在长期 QueryState。
+/// 本次查询绑定：共享方法按只读投影取值，可变方法按原始 Q 取值。
+/// 原始 Q 的调度声明在整个绑定期间保持不变。
+/// 宿主由 EntityScope 安全绑定，系统由调度授权绑定。
+pub struct Query<'w, Q: QueryData, F: QueryFilter = NoFilter> {
+    /// 本次运行授权及关联计划，结果不能超过对查询的借用。
+    pub(crate) binding: QueryBinding<'w, Q, F>,
+}
+
+/// 原描述、只读投影和点查包装共用的运行绑定。
+pub(crate) struct QueryBinding<'w, Q: QueryData, F: QueryFilter> {
+    /// 变化过滤的观察窗口；没有窗口时不得绑定需要窗口的描述。
     pub(crate) window: Option<crate::change_detection::ChangeWindow>,
-    /// 按值完整叶子授权，宿主/系统均复用原授权寿命，不借临时运行描述，也不恢复整份 World。
+    /// 可写运行的固定 tick；纯宿主读绑定为空，不推进时钟。
+    pub(crate) write_tick: Option<crate::change_detection::ChangeTick>,
+    /// 原始数据及过滤声明验证后的运行授权。
     pub(crate) access: crate::access::RunAccess<'w>,
-    /// 已完成阶段准备的紧凑状态。
+    /// 原始描述的长期计划；只读投影不另建计划或登记。
     pub(crate) state: &'w QueryState<Q, F>,
 }
-impl<Q: ReadOnlyQueryData, F: QueryFilter> Query<'_, Q, F> {
-    /// entity 完整有效；位置→压缩偏移→内置 fetch→实体过滤→取值，不扫描全局原型。
-    /// 缺失或不匹配返回错误，引用受本次借用限制。
-    pub fn get(&self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::query_get_inner(self, entity)
+impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
+    /// # 用途
+    /// 按完整键 entity 点查；不存在或未通过过滤时返回分类错误。
+    /// 结果仅借用 self，按 Q::ReadOnly 取值，不标记变化；结果存活时不能独占借用查询。
+    pub fn get(&self, entity: Entity) -> Result<ReadOnlyItem<'_, '_, Q>, EcsError> {
+        self.binding.get(entity)
     }
     /// 为一批只读点查复用最近一次匹配范围的访问器。
     /// 每次仍检查实体当前位置并执行动态过滤；切换范围时重新绑定。
     pub fn lookup_cursor(&self) -> Result<QueryLookupCursor<'_, Q, F>, EcsError> {
-        let mut access = self.access.fetch_access()?;
-        access.window = self.window;
+        let access = self.binding.read_access()?;
         Ok(QueryLookupCursor {
             access,
-            state: self.state,
+            state: self.binding.state,
             current: None,
         })
     }
     /// 遍历紧凑匹配原型成员，跳过洞且每实体最多一次；不承诺稳定顺序。
-    pub fn iter(&self) -> Result<crate::query_iter::QueryIter<'_, Q, F>, EcsError> {
+    pub fn iter(&self) -> Result<crate::query_iter::QueryIter<'_, Q, F, Q::ReadOnly>, EcsError> {
         Self::iter_inner(self)
     }
 }
 
 /// 一次只读查询内的点查游标；派生结果由原查询保活，可以跨游标推进继续使用。
-pub struct QueryLookupCursor<'w, Q: ReadOnlyQueryData, F: QueryFilter = NoFilter> {
+pub struct QueryLookupCursor<'w, Q: QueryData, F: QueryFilter = NoFilter> {
     access: crate::query_fetch::FetchAccess<'w>,
     state: &'w QueryState<Q, F>,
     current: Option<LookupScope<'w, Q, F>>,
 }
 
-struct LookupScope<'w, Q: ReadOnlyQueryData, F: QueryFilter> {
+struct LookupScope<'w, Q: QueryData, F: QueryFilter> {
     scope: crate::query_fetch::FetchScope,
     plan: &'w QueryArchetype<Q, F>,
     filter: F::Fetch<'w>,
-    data: Option<Q::Fetch<'w>>,
+    data: Option<<Q::ReadOnly as QueryData>::Fetch<'w>>,
 }
-/// 本次可变包装，直接绑定共享 World；组件可变性由调用方/调度器证明，不申请宿主门禁。
-pub struct QueryMut<'w, Q: QueryData, F: QueryFilter = NoFilter> {
-    /// 本次显式宿主窗口或系统注入窗口；无变化过滤时可为 None，不保存在长期 QueryState。
-    pub(crate) window: Option<crate::change_detection::ChangeWindow>,
-    /// 宿主绑定时分配、系统绑定时提供的 this_run；所有派生写包装共用，不逐 get/next 分配。
-    pub(crate) write_tick: crate::change_detection::ChangeTick,
-    /// 按值完整叶子授权，保留原声明及原型版本；宿主 unsafe 绑定亦构造同源叶子授权。
-    /// get_mut/iter_mut 仅短借此授权，不能从裸句柄重建更宽权限或重复兑现同一可变位置。
-    pub(crate) access: crate::access::RunAccess<'w>,
-    /// 已准备紧凑原型/fetch 状态；写标记使用 write_tick，取得包装本身不标变化。
-    pub(crate) state: &'w QueryState<Q, F>,
-}
-impl<Q: QueryData, F: QueryFilter> QueryMut<'_, Q, F> {
-    /// 返回固定写 tick，也是 query_mut_since 的观察上界；不推进宿主观察点，不另分配。
-    pub fn this_run(&self) -> crate::change_detection::ChangeTick {
-        Self::this_run_inner(self)
+impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
+    /// # 用途
+    /// 查询本次绑定的固定写 tick。纯宿主读绑定返回 None，不推进观察点或另分配 tick。
+    pub fn this_run(&self) -> Option<crate::change_detection::ChangeTick> {
+        self.binding.write_tick
     }
     /// entity 完整有效；通过压缩偏移选择已准备条目，不重复解析组合或建立临时 View。
     /// 返回短借用防止同实体重复可变取值并存，缺失/过滤失败返回错误。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::query_get_mut_inner(self, entity)
+        self.binding.get_mut(entity)
     }
     /// 每实体只产出一次，可同时保留不同实体结果；创建失败返回错误，next 内部失败 panic。
     pub fn iter_mut(&mut self) -> Result<crate::query_iter::QueryIter<'_, Q, F>, EcsError> {
         Self::iter_mut_inner(self)
     }
 }
-#[cfg(test)]
-mod unchecked_binding_compile_checks {
-    use super::*;
-    // 只编译，不执行失败桩；本函数把完整使用期的排他责任继续交给调用者。
-    unsafe fn bind_and_read<Q: ReadOnlyQueryData, F: QueryFilter>(
-        state: &mut QueryState<Q, F>,
-        world: &mut World,
-        entity: Entity,
-    ) -> Result<(), EcsError> {
-        // SAFETY: 本函数调用者保证本次包装和派生结果期间没有冲突写入/结构操作。
-        let query = unsafe { state.query(world)? };
-        let value = query.get(entity)?;
-        drop(value);
-        drop(query);
-        Ok(())
-    }
-    unsafe fn bind_and_write<Q: QueryData, F: QueryFilter>(
-        state: &mut QueryState<Q, F>,
-        world: &mut World,
-        entity: Entity,
-    ) -> Result<(), EcsError> {
-        // SAFETY: 本函数调用者保证全使用期排他访问及存储有效。
-        let mut query = unsafe { state.query_mut(world)? };
-        let value = query.get_mut(entity)?;
-        drop(value);
-        drop(query);
-        Ok(())
-    }
-}
 // 长期 FetchState 与本次 Fetch 分开；状态直接保存稳定容器地址，不保存可搬移值/tick 缓冲地址。
 // 因此所有结果寿命由 FetchAccess/Query 的 'w 约束，不需要另建遗忘型 guard 表。
-// 单点结果借用本次 Query/QueryMut；遍历每实体最多一次，结构修改前必须结束。
+// 单点结果借用本次 Query；遍历每实体最多一次，结构修改前必须结束。
 // QueryState 直接共享入口均 unsafe 且不申请门禁/租约，系统由调度器证明后在内部绑定。
 // 重绑定、World 身份与布局代次检查见 QueryState；分区 fetch 的位宽组织仍在计划侧。
-// 不将接口改为传入 WorldPin/WorldWrite，也不暗中给每个系统查询重新申请宿主全局门禁。
+// 系统查询复用调度授权；宿主查询使用 EntityScope 的独占授权。
 
 /// # 用途
 /// 单 Table 的完整查询状态；编号为 cache.first_table 加数组偏移，不另存路由。
@@ -528,20 +367,7 @@ pub(crate) enum QueryTable<Q: QueryData, F: QueryFilter> {
     },
 }
 
-/// # 用途
-/// Q/F 对匹配范围的完整状态构造结果；与 Err 分离，不把无法优化当作故障。
-/// 外层 Result 的错误单源为 pi_result 报告；本枚举无错误字段，三个正常分支不创建报告。
-pub enum FetchStateResult<T> {
-    /// 给定范围不匹配；Table 表示所有合法变体均不匹配，Archetype 表示该具体原型不匹配。
-    NotMatched,
-    /// 无法证明全表统一，改用变体匹配；不代表存在任何当前匹配变体。
-    NeedsVariants,
-    /// 已完成范围匹配、来源与地址绑定的长期状态；不含本次借用。
-    Ready(
-        /// 已匹配范围的数据或过滤长期状态，不含未绑定来源。
-        T,
-    ),
-}
+pub use crate::query_fetch::FetchStateResult;
 impl<Q: QueryData, F: QueryFilter> QueryTable<Q, F> {
     /// # 用途
     /// data/filter 是同源已初始化声明，layout 为本固定表，binding 仅提供元数据与稳定地址。
@@ -575,5 +401,51 @@ impl<Q: QueryData, F: QueryFilter> QueryTable<Q, F> {
         binding: &crate::query_fetch::FetchBinding<'_>,
     ) -> Result<(), EcsError> {
         self.bind_variant_inner(data, filter, archetype, binding)
+    }
+}
+
+impl<'w, Q: QueryData, F: QueryFilter> Query<'w, Q, F> {
+    /// # 用途
+    /// 按 entities 原顺序返回只读结果，允许重复；失败不返回部分结果。
+    pub fn get_many<const N: usize>(
+        &self,
+        entities: [Entity; N],
+    ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], BatchQueryError> {
+        self.binding.get_many(entities)
+    }
+
+    /// # 用途
+    /// 按 entities 原顺序流式点查，逐项返回只读结果或错误。
+    pub fn iter_many<I: IntoIterator<Item = Entity>>(
+        &self,
+        entities: I,
+    ) -> QueryMany<'_, 'w, Q, F, I::IntoIter> {
+        QueryMany {
+            query: &self.binding,
+            entities: entities.into_iter(),
+        }
+    }
+}
+
+impl<'w, Q: QueryData, F: QueryFilter> Query<'w, Q, F> {
+    /// # 用途
+    /// 按 entities 原顺序取得原描述的结果；先查重，失败不返回部分结果。
+    pub fn get_many_mut<const N: usize>(
+        &mut self,
+        entities: [Entity; N],
+    ) -> Result<[Q::Item<'_, '_>; N], BatchQueryError> {
+        self.binding.get_many_mut(entities)
+    }
+
+    /// # 用途
+    /// 按 entities 原顺序流式点查；每项独占短借，允许重复键。
+    pub fn iter_many_mut<I: IntoIterator<Item = Entity>>(
+        &mut self,
+        entities: I,
+    ) -> QueryManyMut<'_, 'w, Q, F, I::IntoIter> {
+        QueryManyMut {
+            query: &mut self.binding,
+            entities: entities.into_iter(),
+        }
     }
 }

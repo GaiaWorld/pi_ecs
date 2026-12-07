@@ -19,10 +19,10 @@ mod compile_checks {
     use crate::{
         local::{Local, LocalConfig},
         resource_param::{MultiResConfig, MultiResMut, Res},
-        stage::Stage,
+        stage::SystemStage,
     };
     use pi_ecs_core::alter::QueryAlter;
-    // 只编译，不执行构造/运行失败桩；验证普通函数推导及 Stage 登记完整链。
+    // 只编译，不执行构造/运行失败桩；验证普通函数推导及 SystemStage 登记完整链。
     fn no_args() {}
     fn resource(_value: Res<'_, u32>) {}
     fn locals(_first: Local<'_, u32>, _second: Local<'_, u32>) {}
@@ -32,7 +32,7 @@ mod compile_checks {
         _alter: QueryAlter<'_, ()>,
     ) {
     }
-    fn build(stage: &mut Stage) -> Result<(), EcsError> {
+    fn build(stage: &mut SystemStage) -> Result<(), EcsError> {
         stage
             .add_system(SystemBuilder::new(no_args).build(SystemId(100))?)
             .map_err(|rejected| rejected.error)?;
@@ -73,7 +73,7 @@ impl<P: SystemParam> ParamConfig<P> {
 }
 /// # 用途
 /// 拥有函数及其完整配置，Marker 为静态函数签名标记，构造不绑定 World。
-/// 允许 !Send 捕获；登记 Stage 时函数及配置状态所需类型必须满足 static，不能捕获外部短借用。
+/// 允许 !Send 捕获；登记 SystemStage 时函数及配置状态所需类型必须满足 static，不能捕获外部短借用。
 pub struct SystemBuilder<F: SystemFunction<Marker>, Marker> {
     /// 普通 FnMut 函数/闭包或高级手写适配，首版返回 ()。
     pub(crate) function: F,
@@ -99,7 +99,7 @@ impl<F: SystemFunction<Marker>, Marker> SystemBuilder<F, Marker> {
         Self::new_inner(function)
     }
     /// # 用途
-    /// id 为调用方分配身份，重复由 Stage 登记拒绝；得到未初始化系统，不执行函数或参数初始化。
+    /// id 为调用方分配身份，重复由 SystemStage 登记拒绝；得到未初始化系统，不执行函数或参数初始化。
     /// 未初始化销毁仅释放函数及配置；初始化后必须由所属调度先 unregister 再释放。
     pub fn build(self, id: SystemId) -> Result<FunctionSystem<F, F::Param, Marker>, EcsError> {
         self.build_inner(id)

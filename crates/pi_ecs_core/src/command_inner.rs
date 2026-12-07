@@ -2,10 +2,10 @@
 #[cfg(test)]
 mod rc_host_command_tests {
     use crate::world::World;
-    use pi_ecs_command::command::{CommandCapacity, SimulationTick};
-    // Seam: World 命令登记、阶段前消费资格和定时可见性。
+    use pi_ecs_command::command::CommandCapacity;
+    // Seam: World 命令登记、阶段前消费资格和即时可见性。
     #[test]
-    fn rc_host_command_gates_capacity_and_simulation_time() {
+    fn rc_host_command_gates_capacity_and_receiver_claim() {
         let mut world = World::new().unwrap();
         world
             .register_command::<u32>(CommandCapacity::Bounded(
@@ -21,26 +21,21 @@ mod rc_host_command_tests {
             .register_command::<u32>(CommandCapacity::Unbounded)
             .is_err());
         let sender = world.command_sender::<u32>().unwrap();
-        assert!(sender.schedule_at(SimulationTick(3), 7).is_ok());
+        assert!(sender.send(7).is_ok());
         world.finish_registration().unwrap();
         let mut receiver = world.command_receiver::<u32>().unwrap();
         assert!(world.command_receiver::<u32>().is_err());
-        assert_eq!(receiver.read().unwrap().next(), None);
         world
             .schedule_scope(|world| {
                 assert!(world
                     .register_command::<u64>(CommandCapacity::Unbounded)
                     .is_err());
                 assert!(world.command_receiver::<u32>().is_err());
-                assert!(world.advance_command_time(SimulationTick(3)).is_err());
                 Ok(())
             })
             .unwrap();
-        world.advance_command_time(SimulationTick(2)).unwrap();
-        assert_eq!(receiver.read().unwrap().next(), None);
-        assert!(world.advance_command_time(SimulationTick(1)).is_err());
-        world.advance_command_time(SimulationTick(3)).unwrap();
         assert_eq!(receiver.read().unwrap().collect::<Vec<_>>(), [7]);
+        assert_eq!(receiver.read().unwrap().next(), None);
         drop(receiver);
         assert!(world.command_receiver::<u32>().is_ok());
         world.close().unwrap();
@@ -50,7 +45,6 @@ mod rc_host_command_tests {
             ))
             .is_err());
         assert!(world.command_receiver::<u32>().is_err());
-        assert!(world.advance_command_time(SimulationTick(4)).is_err());
         assert_eq!(sender.send(11).unwrap_err().command, 11);
     }
 }
@@ -93,28 +87,6 @@ impl World {
     ) -> Result<CommandReceiver<C>, EcsError> {
         host_idle(_world)?;
         _world.commands.receiver::<C>()
-    }
-}
-impl World {
-    pub(crate) fn command_advance_inner(
-        _world: &mut World,
-        _now: SimulationTick,
-    ) -> Result<(), EcsError> {
-        host_idle(_world)?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            _world.commands.advance(_now)
-        }));
-        match result {
-            Ok(result) => {
-                result?;
-                _world.simulation_tick = _now;
-                Ok(())
-            }
-            Err(payload) => {
-                _world.access.stop();
-                std::panic::resume_unwind(payload)
-            }
-        }
     }
 }
 impl crate::world::World {

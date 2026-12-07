@@ -2,12 +2,12 @@
 use super::*;
 use crate::{
     access::AccessMode,
-    archetype::ComponentSource,
+    archetype::ComponentStorage,
     query::{FetchStateResult, QueryComponentAccess, QueryItemPresence},
     tracking::ComponentTickDemand,
 };
-use pi_ecs_types::error::{classified_error, ErrorKind};
 use FetchStateResult::{NeedsVariants, NotMatched, Ready};
+use pi_ecs_types::error::{ErrorKind, classified_error};
 
 pub(super) trait DataParts: QueryData {
     fn init(world: &World) -> Result<Self::State, EcsError>;
@@ -76,15 +76,10 @@ fn component_bind(
         FetchScope::Archetype { archetype } => (archetype, false),
     };
     let archetype = binding
-        .archetypes
-        .iter()
-        .find(|a| a.id() == archetype)
+        .storage
+        .archetype(archetype)
         .ok_or_else(|| classified_error(ErrorKind::NotFound, "查询原型未登记"))?;
-    let source = archetype
-        .components()
-        .iter()
-        .find(|entry| entry.component() == state.component)
-        .map(|entry| entry.source());
+    let source = archetype.layout().storage_of(state.component);
     if source.is_none() {
         if uniform {
             return Ok(NeedsVariants);
@@ -95,11 +90,16 @@ fn component_bind(
     }
     let storage = if values {
         match source {
-            Some(ComponentSource::Table(column)) => ComponentStorageBinding::Column(
+            Some(ComponentStorage::TableColumn(column)) => ComponentStorageBinding::Column(
                 binding.column_address(archetype.id().table, column)?,
             ),
-            Some(ComponentSource::Sparse) => {
-                ComponentStorageBinding::Sparse(binding.sparse_address(state.component)?)
+            Some(ComponentStorage::LocalColumn(column)) => {
+                ComponentStorageBinding::ArchetypeColumn(
+                    binding.archetype_column_address(archetype.id(), column)?,
+                )
+            }
+            Some(ComponentStorage::Independent) => {
+                ComponentStorageBinding::Independent(binding.independent_address(state.component)?)
             }
             None => ComponentStorageBinding::Missing,
         }
@@ -192,7 +192,7 @@ macro_rules! tuple_descriptor {
             pub(super) fn prepare_tuple_inner<'w>(access: &FetchAccess<'w>, scope: FetchScope, state: &<($($Q,)+) as QueryData>::State, plan: &<($($Q,)+) as QueryData>::FetchState) -> Result<<($($Q,)+) as QueryData>::Fetch<'w>, EcsError> {
                 Ok(($(unsafe { <$Q::Fetch<'w> as QueryFetch<'w, $Q>>::prepare(access, scope, &state.$i, &plan.$i)? },)+))
             }
-            pub(super) fn fetch_tuple_inner<'w>(fetch: &mut <($($Q,)+) as QueryData>::Fetch<'w>, entity: &FetchEntity) -> <($($Q,)+) as QueryData>::Item<'w, 'w> {
+            pub(super) fn fetch_tuple_inner<'a, 'w: 'a>(fetch: &mut <($($Q,)+) as QueryData>::Fetch<'w>, entity: &FetchEntity) -> <($($Q,)+) as QueryData>::Item<'a, 'a> {
                 ($(unsafe { <$Q::Fetch<'w> as QueryFetch<'w, $Q>>::fetch_at(&mut fetch.$i, entity) },)+)
             }
         }
@@ -258,8 +258,11 @@ unsafe fn bind_live_component<'w, Q, C: Component>(
                 };
                 ComponentView::Column(view)
             }
-            ComponentStorageBinding::Sparse(sparse) => {
-                ComponentView::Sparse(sparse.as_ref().bind_view())
+            ComponentStorageBinding::ArchetypeColumn(column) => {
+                ComponentView::ArchetypeColumn(column.as_ref().bind_view())
+            }
+            ComponentStorageBinding::Independent(independent) => {
+                ComponentView::Independent(independent.as_ref().bind_view())
             }
         };
         let notifications = (writable && info.tracking.changed_notice)
@@ -294,17 +297,21 @@ impl<'w, Q, C: Component> ComponentFetch<'w, Q, C> {
         check_scope(self.scope, target);
         let erased = match &self.storage {
             ComponentView::Missing => return None,
-            ComponentView::Column(view) => unsafe {
-                view.read(target.location.table_row() as usize)
+            ComponentView::Column(view) => unsafe { view.read(target.table_row() as usize) },
+            ComponentView::ArchetypeColumn(view) => unsafe {
+                view.read(target.archetype_row() as usize)
             },
-            ComponentView::Sparse(view) => {
-                unsafe { view.read(target.entity) }.expect("已匹配的稀疏值缺失")
+            ComponentView::Independent(view) => {
+                unsafe { view.read(target.entity) }.expect("已匹配的独立存储值缺失")
             }
         };
         Some(erased.as_non_null().cast())
     }
 
-    unsafe fn read_bound(&self, target: &FetchEntity) -> Option<ComponentRead<'w, 'w, C>> {
+    unsafe fn read_bound<'a>(&self, target: &FetchEntity) -> Option<ComponentRead<'a, 'a, C>>
+    where
+        'w: 'a,
+    {
         let pointer = unsafe { self.read_address(target)? };
         // SAFETY: this view is a live C and 'w is the original authorization, not a borrow of self.
         Some(unsafe { crate::component::read_component(pointer.as_ref(), self.access.world) })
@@ -318,10 +325,10 @@ pub(super) trait ComponentResult<C: Component>:
 {
     const MODE: AccessMode;
     const OBSERVES_TICKS: bool = false;
-    unsafe fn fetch<'w>(
+    unsafe fn fetch<'a, 'w: 'a>(
         bound: &mut ComponentFetch<'w, Self, C>,
         target: &FetchEntity,
-    ) -> Self::Item<'w, 'w>;
+    ) -> Self::Item<'a, 'a>;
 }
 
 macro_rules! component_result {
@@ -329,10 +336,10 @@ macro_rules! component_result {
         impl<C: Component $($bounds)*> ComponentResult<C> for $desc {
             const MODE: AccessMode = AccessMode::$mode;
             const OBSERVES_TICKS: bool = $observes;
-            unsafe fn fetch<'w>(
+            unsafe fn fetch<'a, 'w: 'a>(
                 $bound: &mut ComponentFetch<'w, Self, C>,
                 $target: &FetchEntity,
-            ) -> Self::Item<'w, 'w> {
+            ) -> Self::Item<'a, 'a> {
                 // SAFETY: QueryFetch supplies the validated target and full result authorization.
                 unsafe { $expr }
             }
@@ -355,21 +362,29 @@ component_result!(OrDefault<C>, [<Access = PlainAccess>], Read, false, |bound, t
 component_result!(OrDefaultRef<C>, [<Access = PlainAccess>], Read, true, |bound, target| bound.tracked_bound(target, true));
 
 impl<'w, Q, C: Component> ComponentFetch<'w, Q, C> {
-    unsafe fn write_bound(&self, target: &FetchEntity) -> Option<ComponentWrite<'w, 'w, C>> {
+    unsafe fn write_bound<'a>(&self, target: &FetchEntity) -> Option<ComponentWrite<'a, 'a, C>>
+    where
+        'w: 'a,
+    {
         check_scope(self.scope, target);
         let (pointer, ticks) = match &self.storage {
             ComponentView::Missing => return None,
-            ComponentView::Column(view) => {
-                let row = target.location.table_row() as usize;
+            ComponentView::Column(view) | ComponentView::ArchetypeColumn(view) => {
+                let row = if matches!(&self.storage, ComponentView::ArchetypeColumn(_)) {
+                    target.archetype_row()
+                } else {
+                    target.table_row()
+                } as usize;
                 let address = unsafe { view.read(row) }.as_non_null();
                 let (_, ticks) = unsafe { view.write(row) };
                 (address, ticks)
             }
-            ComponentView::Sparse(view) => {
+            ComponentView::Independent(view) => {
                 let address = unsafe { view.read(target.entity) }
-                    .expect("已匹配的稀疏值缺失")
+                    .expect("已匹配的独立存储值缺失")
                     .as_non_null();
-                let (_, ticks) = unsafe { view.write(target.entity) }.expect("已匹配的稀疏值缺失");
+                let (_, ticks) =
+                    unsafe { view.write(target.entity) }.expect("已匹配的独立存储值缺失");
                 (address, ticks)
             }
         };
@@ -386,7 +401,10 @@ impl<'w, Q, C: Component> ComponentFetch<'w, Q, C> {
 }
 
 impl<'w, Q, C: Component<Access = PlainAccess>> ComponentFetch<'w, Q, C> {
-    unsafe fn tracked_bound(&self, target: &FetchEntity, allow_default: bool) -> ValueRef<'w, C> {
+    unsafe fn tracked_bound<'a>(&self, target: &FetchEntity, allow_default: bool) -> ValueRef<'a, C>
+    where
+        'w: 'a,
+    {
         let window = self.access.window.expect("变化取值需要窗口");
         let Some(value) = (unsafe { self.read_bound(target) }) else {
             assert!(allow_default);
@@ -398,11 +416,12 @@ impl<'w, Q, C: Component<Access = PlainAccess>> ComponentFetch<'w, Q, C> {
         };
         let ticks = match &self.storage {
             ComponentView::Missing => unreachable!("已取得值但没有来源"),
-            ComponentView::Column(view) => unsafe {
-                view.ticks(target.location.table_row() as usize)
+            ComponentView::Column(view) => unsafe { view.ticks(target.table_row() as usize) },
+            ComponentView::ArchetypeColumn(view) => unsafe {
+                view.ticks(target.archetype_row() as usize)
             },
-            ComponentView::Sparse(view) => {
-                unsafe { view.ticks(target.entity) }.expect("已匹配的稀疏 tick 缺失")
+            ComponentView::Independent(view) => {
+                unsafe { view.ticks(target.entity) }.expect("已匹配的独立存储 tick 缺失")
             }
         };
         ValueRef {
@@ -426,7 +445,10 @@ impl<'w, Q: ComponentResult<C>, C: Component> ComponentFetch<'w, Q, C> {
         // SAFETY: 原 QueryFetch 授权覆盖此绑定及全部结果。
         unsafe { bind_live_component(access, scope, state, fetch, Q::MODE, Q::OBSERVES_TICKS) }
     }
-    pub(super) fn fetch_live_inner(&mut self, entity: &FetchEntity) -> Q::Item<'w, 'w> {
+    pub(super) fn fetch_live_inner<'a>(&mut self, entity: &FetchEntity) -> Q::Item<'a, 'a>
+    where
+        'w: 'a,
+    {
         // SAFETY: 调用方已校验目标并排除冲突结果。
         unsafe { Q::fetch(self, entity) }
     }
@@ -434,40 +456,49 @@ impl<'w, Q: ComponentResult<C>, C: Component> ComponentFetch<'w, Q, C> {
 
 pub(super) trait MetadataResult: QueryData + Sized {
     const ARCHETYPE: bool = false;
-    fn result<'w>(bound: &MetadataFetch<'w, Self>, target: &FetchEntity) -> Self::Item<'w, 'w>;
+    fn result<'a, 'w: 'a>(
+        bound: &MetadataFetch<'w, Self>,
+        target: &FetchEntity,
+    ) -> Self::Item<'a, 'a>;
 
-    fn fetch<'w>(bound: &MetadataFetch<'w, Self>, target: &FetchEntity) -> Self::Item<'w, 'w> {
+    fn fetch<'a, 'w: 'a>(
+        bound: &MetadataFetch<'w, Self>,
+        target: &FetchEntity,
+    ) -> Self::Item<'a, 'a> {
         check_scope(bound.scope, target);
         Self::result(bound, target)
     }
 }
 
 impl MetadataResult for Entity {
-    fn result<'w>(_: &MetadataFetch<'w, Self>, target: &FetchEntity) -> Entity {
+    fn result<'a, 'w: 'a>(_: &MetadataFetch<'w, Self>, target: &FetchEntity) -> Entity {
         target.entity
     }
 }
 impl MetadataResult for EntityLocation {
-    fn result<'w>(_: &MetadataFetch<'w, Self>, target: &FetchEntity) -> EntityLocation {
-        target.location
+    fn result<'a, 'w: 'a>(_: &MetadataFetch<'w, Self>, target: &FetchEntity) -> EntityLocation {
+        target.location()
     }
 }
 impl MetadataResult for () {
-    fn result<'w>(_: &MetadataFetch<'w, Self>, _: &FetchEntity) {}
+    fn result<'a, 'w: 'a>(_: &MetadataFetch<'w, Self>, _: &FetchEntity) {}
 }
 impl<T: ?Sized> MetadataResult for PhantomData<T> {
-    fn result<'w>(_: &MetadataFetch<'w, Self>, _: &FetchEntity) {}
+    fn result<'a, 'w: 'a>(_: &MetadataFetch<'w, Self>, _: &FetchEntity) {}
 }
 impl MetadataResult for &'static Archetype {
     const ARCHETYPE: bool = true;
 
-    fn result<'w>(bound: &MetadataFetch<'w, Self>, target: &FetchEntity) -> &'w Archetype {
-        let id = target.location.archetype();
+    fn result<'a, 'w: 'a>(bound: &MetadataFetch<'w, Self>, target: &FetchEntity) -> &'a Archetype {
+        let id = match target.scope() {
+            FetchScope::Archetype { archetype } => archetype,
+            FetchScope::Table { .. } => target.location().archetype(),
+        };
         bound
             .archetypes
+            .as_ref()
             .expect("原型元数据未绑定")
-            .iter()
-            .find(|archetype| archetype.id() == id)
+            .archetype(id)
             .expect("发布实体的原型缺失")
     }
 }
@@ -483,9 +514,9 @@ impl<'w, Q: MetadataResult> MetadataFetch<'w, Q> {
         // archetype declarations remain live for the original authorization.
         let archetypes = Q::ARCHETYPE.then(|| unsafe {
             let root = _access.world.pointer.as_ptr();
-            (&*std::ptr::addr_of!((*root).registry))
-                .archetypes
-                .as_slice()
+            (&*std::ptr::addr_of!((*root).storage))
+                .as_ref()
+                .expect("查询存储缺失")
         });
         Ok(Self {
             access: _access.retain(),
@@ -494,7 +525,10 @@ impl<'w, Q: MetadataResult> MetadataFetch<'w, Q> {
             marker: PhantomData,
         })
     }
-    pub(super) fn fetch_live_inner(&mut self, entity: &FetchEntity) -> Q::Item<'w, 'w> {
+    pub(super) fn fetch_live_inner<'a>(&mut self, entity: &FetchEntity) -> Q::Item<'a, 'a>
+    where
+        'w: 'a,
+    {
         Q::fetch(self, entity)
     }
 }
@@ -513,10 +547,13 @@ impl<'w, C: crate::component::Component> crate::query_data::PresenceFetch<'w, C>
             marker: PhantomData,
         })
     }
-    pub(super) fn fetch_live_inner(
+    pub(super) fn fetch_live_inner<'a>(
         &mut self,
         _entity: &FetchEntity,
-    ) -> <crate::query_data::Has<C> as QueryData>::Item<'w, 'w> {
+    ) -> <crate::query_data::Has<C> as QueryData>::Item<'a, 'a>
+    where
+        'w: 'a,
+    {
         check_scope(self.scope, _entity);
         self.present
     }
@@ -537,15 +574,18 @@ mod rc_metadata_tests {
         }
         let mut world = World::new().unwrap();
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let entity = world
-            .insert(AllocationDomain(0), ComponentValue(Value(317)))
-            .unwrap()
-            .entity();
+            .entity_scope(|scope| {
+                Ok(scope
+                    .insert(AllocationDomain(0), ComponentValue(Value(317)))?
+                    .entity())
+            })
+            .unwrap();
         let state = <&Value as QueryData>::init_state(&world).unwrap();
-        let query = world.query::<&Value>().unwrap();
+        let query = world.query_state::<&Value>().unwrap();
         let tree = AccessTree::Leaf(query.declaration().unwrap().to_access().unwrap());
         let location = world.locate(entity).unwrap();
         let scope = FetchScope::Archetype {
@@ -556,7 +596,6 @@ mod rc_metadata_tests {
             scope,
             &FetchBinding {
                 storage: world.storage.as_ref().unwrap(),
-                archetypes: &world.registry.archetypes,
             },
         )
         .unwrap() else {
@@ -578,7 +617,9 @@ mod rc_metadata_tests {
                             false,
                         )?;
                         drop(descriptor);
-                        let value = bound.read_bound(&FetchEntity { entity, location }).unwrap();
+                        let value = bound
+                            .read_bound(&FetchEntity::located(entity, location))
+                            .unwrap();
                         drop(bound);
                         assert_eq!(value.0, 317);
                         let descriptor = access.fetch_access()?;
@@ -592,7 +633,7 @@ mod rc_metadata_tests {
                         )?;
                         let value = <&Value as ComponentResult<Value>>::fetch(
                             &mut bound,
-                            &FetchEntity { entity, location },
+                            &FetchEntity::located(entity, location),
                         );
                         drop(bound);
                         assert_eq!(value.0, 317);
@@ -610,11 +651,14 @@ mod rc_metadata_tests {
         let mut world = World::new().unwrap();
         world.finish_registration().unwrap();
         let entity = world
-            .insert(pi_ecs_types::entity::AllocationDomain(0), ())
-            .unwrap()
-            .entity();
+            .entity_scope(|scope| {
+                Ok(scope
+                    .insert(pi_ecs_types::entity::AllocationDomain(0), ())?
+                    .entity())
+            })
+            .unwrap();
         let location = world.locate(entity).unwrap();
-        let query = world.query::<&Archetype>().unwrap();
+        let query = world.query_state::<&Archetype>().unwrap();
         let tree = AccessTree::Leaf(query.declaration().unwrap().to_access().unwrap());
         world
             .schedule_scope(|world| {
@@ -639,13 +683,23 @@ mod rc_metadata_tests {
                             access.world_cell().world_binding()
                         );
                         assert_eq!(
-                            prepared.archetypes.unwrap()[0].id().table,
+                            prepared
+                                .archetypes
+                                .as_ref()
+                                .unwrap()
+                                .archetype(pi_ecs_types::entity::ArchetypeId {
+                                    table: pi_ecs_types::entity::TableId(0),
+                                    variant: pi_ecs_types::entity::VariantId(0)
+                                })
+                                .unwrap()
+                                .id()
+                                .table,
                             pi_ecs_types::entity::TableId(0)
                         );
-                        let target = FetchEntity { entity, location };
+                        let target = FetchEntity::located(entity, location);
                         let result = <&Archetype as MetadataResult>::fetch(&prepared, &target);
                         drop(prepared);
-                        assert_eq!(result.id(), target.location.archetype());
+                        assert_eq!(result.id(), target.location().archetype());
                         Ok::<(), EcsError>(())
                     })??;
                 }
@@ -659,11 +713,15 @@ mod rc_metadata_tests {
 }
 
 fn check_scope(scope: FetchScope, entity: &FetchEntity) {
-    let actual = entity.location.archetype();
+    let actual = entity.scope();
     assert!(
-        match scope {
-            FetchScope::Table { table } => actual.table == table,
-            FetchScope::Archetype { archetype } => actual == archetype,
+        match (scope, actual) {
+            (FetchScope::Table { table }, FetchScope::Table { table: actual }) => table == actual,
+            (FetchScope::Table { table }, FetchScope::Archetype { archetype }) =>
+                table == archetype.table,
+            (FetchScope::Archetype { archetype }, FetchScope::Archetype { archetype: actual }) =>
+                archetype == actual,
+            (FetchScope::Archetype { .. }, FetchScope::Table { .. }) => false,
         },
         "Fetch 目标超出绑定范围"
     );

@@ -8,38 +8,38 @@ mod rc_parameter_notice_tests {
     };
     struct Missing;
     #[test]
-    fn producer_clock_exhaustion_stops_after_registration_rollback() {
+    fn producer_registration_wraps_without_stopping() {
         let mut world = World::new().unwrap();
         world.register_multi_resource::<u32>().unwrap();
         world.finish_registration().unwrap();
-        world.change_tick = u32::MAX - 1;
-        let error = world
+        world.change_tick = crate::change_detection::ChangeTick::new(
+            std::num::NonZeroU32::new(u32::MAX - 1).unwrap(),
+        );
+        world
             .schedule_scope(|world| {
                 world.parameter_registration_scope(|mut registration| {
-                    let installed = registration.register_producer(1u32)?;
-                    let failure = registration
-                        .register_producer(2u32)
-                        .err()
-                        .expect("第二笔登记应耗尽");
-                    registration.unregister_producer::<u32>(installed)?;
-                    Err::<(), _>(failure)
+                    registration.register_producer(1u32)?;
+                    registration.register_producer(2u32)?;
+                    Ok(())
                 })
             })
-            .unwrap_err();
-        assert!(world.is_stopped());
-        assert!(format!("{error:?}").contains("变化时钟耗尽"));
+            .unwrap();
+        assert!(!world.is_stopped());
+        assert_eq!(world.read_change_tick().get(), 1);
         world.close().unwrap();
     }
     #[test]
-    fn rollback_version_exhaustion_does_not_skip_reader_or_replace_clock_error() {
+    fn rollback_version_exhaustion_does_not_skip_reader() {
         let mut world = World::new().unwrap();
         let component = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         let resource = world.register_multi_resource::<u32>().unwrap();
         world.register_multi_resource::<u64>().unwrap();
         world.finish_registration().unwrap();
-        world.change_tick = u32::MAX - 1;
+        world.change_tick = crate::change_detection::ChangeTick::new(
+            std::num::NonZeroU32::new(u32::MAX - 1).unwrap(),
+        );
         world.multi_resources.entries[resource.0 as usize]
             .downcast_mut::<crate::resource::MultiResourceCore<u32>>()
             .unwrap()
@@ -49,11 +49,7 @@ mod rc_parameter_notice_tests {
                 world.parameter_registration_scope(|mut registration| {
                     let producer = registration.register_producer(1u32)?;
                     let reader = registration.subscribe_notice(component, NoticeKind::Changed)?;
-                    let first = registration
-                        .register_producer(2u64)
-                        .err()
-                        .expect("第二类生产者应耗尽时钟");
-                    assert!(format!("{first:?}").contains("变化时钟耗尽"));
+                    registration.register_producer(2u64)?;
                     let rollback = registration
                         .unregister_producer::<u32>(producer)
                         .unwrap_err();
@@ -65,7 +61,7 @@ mod rc_parameter_notice_tests {
             .unwrap_err();
         assert!(world.is_stopped());
         assert!(world.notifications.subscriptions.iter().next().is_none());
-        assert!(format!("{error:?}").contains("变化时钟耗尽"));
+        assert!(format!("{error:?}").contains("生产者结构版本耗尽"));
         world.close().unwrap();
     }
     impl Component for Missing {
@@ -155,7 +151,7 @@ mod rc_parameter_notice_tests {
     fn rc_parameter_type_resolution_preserves_frozen_catalogs() {
         let mut world = World::new().unwrap();
         let component = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         let resource = world.register_resource::<u32>().unwrap();
         let multi = world.register_multi_resource::<u64>().unwrap();
@@ -197,12 +193,14 @@ mod rc_parameter_notice_tests {
                     let first = scope.subscribe_notice(id, NoticeKind::Removed)?;
                     let rollback = scope.subscribe_notice(id, NoticeKind::Changed)?;
                     scope.unsubscribe_notice(rollback)?;
-                    assert!(scope
-                        .subscribe_notice(
-                            crate::component::ComponentId(u32::MAX),
-                            NoticeKind::Added
-                        )
-                        .is_err());
+                    assert!(
+                        scope
+                            .subscribe_notice(
+                                crate::component::ComponentId(u32::MAX),
+                                NoticeKind::Added
+                            )
+                            .is_err()
+                    );
                     Ok((first, scope.subscribe_notice(id, NoticeKind::Removed)?))
                 })
             })
@@ -216,10 +214,12 @@ mod rc_parameter_notice_tests {
             })
             .unwrap();
         assert!(world.notifications.is_empty(&second).unwrap());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.schedule_scope::<()>(|_| panic!("停止后仍须清偿"));
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = world.schedule_scope::<()>(|_| panic!("停止后仍须清偿"));
+            }))
+            .is_err()
+        );
         assert!(world.is_stopped());
         world
             .parameter_unregistration_scope(|mut scope| scope.unsubscribe_notice(second))
@@ -344,7 +344,7 @@ impl ParameterRegistration<'_> {
         &mut self,
         partition: pi_ecs_types::entity::PartitionId,
     ) -> Result<crate::insert::InsertState<B>, EcsError> {
-        use pi_ecs_types::error::{classified_error, ErrorKind};
+        use pi_ecs_types::error::{ErrorKind, classified_error};
         check_scope(self.world, true)?;
         if !matches!(self.mode, RegistrationMode::Initialize) {
             return Err(registration_error("清偿能力不能登记 Insert"));
@@ -364,7 +364,10 @@ impl ParameterRegistration<'_> {
             })
             .collect::<Result<Box<[_]>, _>>()?;
         // Validate the frozen target without publishing a variant.
-        self.world.registry.plan_archetype(&ordered_components)?;
+        self.world.registry.plan_archetype(
+            self.world.storage.as_ref().expect("冻结存储缺失"),
+            &ordered_components,
+        )?;
         Ok(crate::insert::InsertState {
             world_binding: self.world.binding,
             partition,
@@ -411,8 +414,7 @@ impl ParameterRegistration<'_> {
             query,
             alteration,
             added_order: added.into_boxed_slice(),
-            iteration_order: Box::new([]),
-            table_order: None,
+            sources: Box::new([]),
         })
     }
     pub(super) fn unregister_query_alter_inner<Q: QueryData, F: QueryFilter>(
@@ -467,6 +469,7 @@ impl ParameterRegistration<'_> {
             .get(&std::any::TypeId::of::<T>())
             .copied()
             .ok_or_else(|| registration_error("多例类型未登记"))?;
+        unsafe { crate::world::World::maintain_change_ticks(self.world) };
         let core = self.world.multi_resources.entries[resource.0 as usize]
             .downcast_mut::<crate::resource::MultiResourceCore<T>>()
             .ok_or_else(|| registration_error("多例类型不符"))?;
@@ -482,13 +485,8 @@ impl ParameterRegistration<'_> {
                 "生产者结构版本耗尽",
             )
         })?;
-        let tick =
-            self.world.change_tick.checked_add(1).ok_or_else(|| {
-                record_fault(self.fatal, super::RegistrationFault::ClockExhausted)
-            })?;
-        let tick_value = crate::change_detection::ChangeTick::new(
-            std::num::NonZeroU32::new(tick).expect("非零时钟"),
-        );
+        let tick = self.world.change_tick.next();
+        let tick_value = tick;
         let producer = crate::resource::ProducerId(core.next_producer);
         // 维护作用域排除所有值/tick 借用；缓存根不是拥有者，重定位后一起发布。
         let values = core.values.get_mut();
@@ -592,7 +590,6 @@ impl World {
                 if let Some(fault) = fatal.get() {
                     self.access.mode.set(crate::world::AccessMode::Stopped);
                     return match fault {
-                        super::RegistrationFault::ClockExhausted => Err(fault_error(fault)),
                         super::RegistrationFault::StructureVersionExhausted => {
                             result.and_then(|_| Err(fault_error(fault)))
                         }
@@ -637,7 +634,6 @@ impl World {
 }
 fn fault_error(fault: super::RegistrationFault) -> EcsError {
     let message = match fault {
-        super::RegistrationFault::ClockExhausted => "变化时钟耗尽",
         super::RegistrationFault::StructureVersionExhausted => "生产者结构版本耗尽",
     };
     pi_ecs_types::error::classified_error(

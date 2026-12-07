@@ -22,7 +22,7 @@ mod reader_tests {
         type Reader = AddedReader<'static, Tag>;
         let mut world = World::new().unwrap();
         let id = world
-            .register_component::<Tag>(StoragePolicy::SparseOnly)
+            .register_component::<Tag>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let state = world
@@ -38,6 +38,8 @@ mod reader_tests {
         assert_eq!(leaf.observations.as_ref(), &[(id, NoticeKind::Added)]);
         assert!(leaf.components.is_empty() && leaf.tick_reads.is_empty());
         let logical = OrderingArchetypes {
+            independent_components: None,
+            tables: Box::new([pi_ecs_types::entity::TableId(0)]),
             components: vec![Box::<[_]>::from([id])].into(),
         };
         let ordering = Reader::ordering_access(&state, &logical).unwrap();
@@ -64,7 +66,7 @@ pub(super) trait ParamImpl: SystemParam {
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError>;
     fn prepare_inner(state: &mut Self::State, world: WorldRef<'_>)
-        -> Result<ParamAccess, EcsError>;
+    -> Result<ParamAccess, EcsError>;
     fn declaration_inner(state: &Self::State, world: WorldRef<'_>) -> Result<AccessTree, EcsError>;
     fn ordering_inner(
         state: &Self::State,
@@ -286,8 +288,7 @@ use pi_ecs_core::access::{
     AccessDeclaration, AccessMode, EntityScope, ResolvedAccess, StructuralAccess,
 };
 use pi_ecs_core::unsafe_world_cell::UnsafeWorldCell;
-use pi_ecs_types::error::{classified_error, ErrorKind};
-
+use pi_ecs_types::error::{ErrorKind, classified_error};
 
 fn empty_leaf() -> AccessDeclaration {
     AccessDeclaration {
@@ -475,6 +476,18 @@ fn matches_query(
         && matches_filter(&query.filter.expression, has)
 }
 
+fn matches_alter_source(
+    structure: &pi_ecs_core::access::StructuralAccess,
+    has: impl Fn(pi_ecs_core::component::ComponentId) -> bool,
+) -> bool {
+    match structure {
+        pi_ecs_core::access::StructuralAccess::Alter { added, removed } => {
+            !added.iter().copied().any(&has) && removed.iter().copied().all(has)
+        }
+        _ => true,
+    }
+}
+
 fn alter_target(
     source: &[pi_ecs_core::component::ComponentId],
     added: &[pi_ecs_core::component::ComponentId],
@@ -524,11 +537,8 @@ fn prepare_query_access(
     let mut matched: Vec<_> = archetypes
         .iter()
         .filter(|arch| {
-            matches_query(query, &|id| {
-                arch.components()
-                    .binary_search_by_key(&id, |part| part.component())
-                    .is_ok()
-            })
+            let has = |id| arch.layout().contains(id);
+            matches_query(query, &has) && matches_alter_source(&access.structure, has)
         })
         .collect();
     matched.sort_unstable_by_key(|arch| (arch.id().table, arch.id().variant));
@@ -537,11 +547,7 @@ fn prepare_query_access(
         mode,
         archetypes: matched
             .iter()
-            .filter(|arch| {
-                arch.components()
-                    .binary_search_by_key(&component, |part| part.component())
-                    .is_ok()
-            })
+            .filter(|arch| arch.layout().contains(component))
             .map(|arch| arch.id())
             .collect(),
     };
@@ -554,28 +560,24 @@ fn prepare_query_access(
             ));
         }
         StructuralAccess::Alter { added, removed } => {
-            let published: std::collections::HashMap<Box<[_]>, _> = archetypes
-                .iter()
-                .map(|arch| {
-                    let components: Box<[_]> = arch
-                        .components()
-                        .iter()
-                        .map(|part| part.component())
-                        .collect();
-                    (components, arch.id())
-                })
-                .collect();
+            let mut published = std::collections::HashMap::<Box<[_]>, Vec<_>>::new();
+            for arch in archetypes.iter() {
+                let components = arch.layout().component_ids().collect();
+                published.entry(components).or_default().push(arch.id());
+            }
             let mut sources = Vec::new();
             let mut targets = Vec::new();
             for source in &matched {
-                let components: Vec<_> = source
-                    .components()
-                    .iter()
-                    .map(|part| part.component())
-                    .collect();
+                let components: Vec<_> = source.layout().component_ids().collect();
                 if let Some(target) = alter_target(&components, &added, &removed) {
                     sources.push(source.id());
-                    targets.extend(published.get(target.as_slice()).copied());
+                    targets.extend(
+                        published
+                            .get(target.as_slice())
+                            .into_iter()
+                            .flatten()
+                            .copied(),
+                    );
                 }
             }
             targets.sort_unstable_by_key(|id| (id.table, id.variant));
@@ -610,9 +612,14 @@ fn prepare_query_access(
 fn order_query<Q: QueryData, F: QueryFilter>(
     state: &QueryState<Q, F>,
     logical: &OrderingArchetypes,
+    scan: bool,
 ) -> Result<Vec<OrderingAccess>, EcsError> {
     let query = state.declaration()?;
-    Ok(order_query_access(&query, query.to_access()?, logical))
+    let mut access = order_query_access(&query, query.to_access()?, logical);
+    if !scan {
+        access[0].entities = Box::new([]);
+    }
+    Ok(access)
 }
 
 fn order_query_access(
@@ -626,27 +633,32 @@ fn order_query_access(
         .iter()
         .enumerate()
         .filter_map(|(index, ids)| {
-            matches_query(query, &|id| ids.binary_search(&id).is_ok()).then_some(index)
+            let has = |id| ids.binary_search(&id).is_ok();
+            (matches_query(query, &has) && matches_alter_source(&declaration.structure, has))
+                .then_some(index)
         })
         .collect();
     let structure = std::mem::replace(&mut declaration.structure, StructuralAccess::None);
-    // Keep the full query match range for member and structural comparisons.
-    // StagePlan intersects it with component presence for value and live tick access.
-    // The separate structural entry keeps strict conversion from narrowing query access.
+    // Query accesses apply only to convertible sources; structural targets are separate.
     let mut structural = None;
     if let StructuralAccess::Alter { added, removed } = &structure {
-        let by_components: std::collections::HashMap<_, _> = logical
-            .components
-            .iter()
-            .enumerate()
-            .map(|(index, ids)| (ids.as_ref(), index))
-            .collect();
+        let mut by_components =
+            std::collections::HashMap::<&[pi_ecs_core::component::ComponentId], Vec<usize>>::new();
+        for (index, ids) in logical.components.iter().enumerate() {
+            by_components.entry(ids).or_default().push(index);
+        }
         let mut sources = Vec::new();
         let mut targets = Vec::new();
         for &source in &entities {
             if let Some(target) = alter_target(&logical.components[source], added, removed) {
                 sources.push(source);
-                targets.extend(by_components.get(target.as_slice()).copied());
+                targets.extend(
+                    by_components
+                        .get(target.as_slice())
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
             }
         }
         targets.sort_unstable();
@@ -671,23 +683,19 @@ fn order_query_access(
 }
 
 macro_rules! query_impl {
-    ($parameter:ident, $data:ident, $bind:ident) => {
+    ($parameter:ident, $data:ident, $bind:ident, $scan:literal) => {
         impl<Q: $data + 'static, F: QueryFilter + 'static> ParamImpl for $parameter<'_, Q, F> {
             fn initialize_inner(
                 _: (),
                 registration: &mut ParamRegistration<'_>,
             ) -> Result<Self::State, EcsError> {
-                {
-                    registration.access().query_state::<Q, F>()
-                }
+                { registration.access().query_state::<Q, F>() }
             }
             fn prepare_inner(
                 state: &mut Self::State,
                 world: WorldRef<'_>,
             ) -> Result<ParamAccess, EcsError> {
-                {
-                    prepare_query(state, world)
-                }
+                { prepare_query(state, world) }
             }
             fn declaration_inner(
                 state: &Self::State,
@@ -699,9 +707,7 @@ macro_rules! query_impl {
                 state: &Self::State,
                 logical: &OrderingArchetypes,
             ) -> Result<Vec<OrderingAccess>, EcsError> {
-                {
-                    order_query(state, logical)
-                }
+                { order_query(state, logical, $scan) }
             }
             unit_pending!();
             unsafe fn fetch_inner<'r>(
@@ -718,9 +724,7 @@ macro_rules! query_impl {
                 mut state: Self::State,
                 registration: &mut ParamRegistration<'_>,
             ) -> Result<(), EcsError> {
-                {
-                    registration.access().unregister_query(&mut state)
-                }
+                { registration.access().unregister_query(&mut state) }
             }
         }
 
@@ -737,9 +741,8 @@ macro_rules! query_impl {
     };
 }
 
-query_impl!(Query, ReadOnlyQueryData, bind_query);
-query_impl!(QueryMut, QueryData, bind_query_mut);
-query_impl!(Lookup, QueryData, bind_lookup);
+query_impl!(Query, QueryData, bind_query, true);
+query_impl!(Lookup, QueryData, bind_lookup, false);
 
 fn command_world(
     expected: pi_ecs_core::world::WorldBinding,
@@ -847,15 +850,12 @@ reader_impl!(AddedReader);
 reader_impl!(ChangedReader);
 reader_impl!(RemovedReader);
 
-
 impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Insert<'_, B> {
     fn initialize_inner(
         config: InsertConfig,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError> {
-        {
-            registration.access().insert_state::<B>(config.partition)
-        }
+        { registration.access().insert_state::<B>(config.partition) }
     }
     fn prepare_inner(
         state: &mut Self::State,
@@ -873,9 +873,8 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Insert<'_, B> {
                 .archetypes()?
                 .iter()
                 .filter_map(|arch| {
-                    arch.components()
-                        .iter()
-                        .map(|entry| entry.component())
+                    arch.layout()
+                        .component_ids()
                         .eq(components.iter().copied())
                         .then_some(arch.id())
                 })
@@ -918,21 +917,23 @@ impl<B: SystemBundle<Shape = B> + 'static> ParamImpl for Insert<'_, B> {
             else {
                 unreachable!()
             };
-            let target = logical
+            let targets: Box<[_]> = logical
                 .components
                 .iter()
-                .position(|ids| ids == components)
-                .ok_or_else(|| {
-                    classified_error(
-                        ErrorKind::InvalidState,
-                        "Insert target missing from stage ordering",
-                    )
-                })?;
+                .enumerate()
+                .filter_map(|(index, ids)| (ids == components).then_some(index))
+                .collect();
+            if targets.is_empty() {
+                return Err(classified_error(
+                    ErrorKind::InvalidState,
+                    "Insert target missing from stage ordering",
+                ));
+            }
             Ok(vec![OrderingAccess {
                 declaration,
                 sources: Box::new([]),
                 entities: Box::new([]),
-                targets: Box::new([target]),
+                targets,
             }])
         }
     }
@@ -1000,9 +1001,7 @@ where
         }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        {
-            Ok(AccessTree::Leaf(state.declaration()?.1))
-        }
+        { Ok(AccessTree::Leaf(state.declaration()?.1)) }
     }
     fn ordering_inner(
         state: &Self::State,
@@ -1028,9 +1027,7 @@ where
         mut state: Self::State,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<(), EcsError> {
-        {
-            registration.access().unregister_query_alter(&mut state)
-        }
+        { registration.access().unregister_query_alter(&mut state) }
     }
 }
 impl<Q, F, Add, Remove> RebindImpl for QueryAlter<'_, Q, F, Add, Remove>
@@ -1049,7 +1046,6 @@ where
         SystemRunContext::new(unsafe { access.refresh_alter(state)? }, window)
     }
 }
-
 
 fn producer_leaf(state: &MultiResourceProducerState) -> AccessDeclaration {
     let (resource, producer) = state.registration.slot_identity();
@@ -1105,17 +1101,13 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiResMut<'_, T> {
         }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        {
-            Ok(AccessTree::Leaf(producer_leaf(state)))
-        }
+        { Ok(AccessTree::Leaf(producer_leaf(state))) }
     }
     fn ordering_inner(
         state: &Self::State,
         _: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        {
-            Ok(non_entity_ordering(producer_leaf(state)))
-        }
+        { Ok(non_entity_ordering(producer_leaf(state))) }
     }
     unit_pending!();
     unsafe fn fetch_inner<'r>(
@@ -1217,17 +1209,13 @@ impl<T: Send + Sync + 'static> ParamImpl for MultiRes<'_, T> {
         }
     }
     fn declaration_inner(state: &Self::State, _: WorldRef<'_>) -> Result<AccessTree, EcsError> {
-        {
-            Ok(AccessTree::Leaf(multi_read_leaf(state)))
-        }
+        { Ok(AccessTree::Leaf(multi_read_leaf(state))) }
     }
     fn ordering_inner(
         state: &Self::State,
         _: &OrderingArchetypes,
     ) -> Result<Vec<OrderingAccess>, EcsError> {
-        {
-            Ok(non_entity_ordering(multi_read_leaf(state)))
-        }
+        { Ok(non_entity_ordering(multi_read_leaf(state))) }
     }
     fn begin_inner(_: &mut Self::State) -> Self::Pending {
         MultiResourcePending {

@@ -10,7 +10,7 @@ fn explicit_classification_keeps_diagnostic_without_parsing_it() {
         Some("容量边界")
     );
 }
-use pi_ecs_core::query_batch::{BatchQueryContext, QueryEntityContext};
+use pi_ecs_core::query::{BatchQueryContext, QueryEntityContext};
 use pi_ecs_types::error::{EcsError, EcsResult, ErrorKind, Report};
 
 #[test]

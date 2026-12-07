@@ -201,9 +201,7 @@ impl<T> Mut<'_, T> {
             crate::change_detection::ChangeTarget::Resource(ticks)
             | crate::change_detection::ChangeTarget::Multi(ticks) => Some(ticks.added),
         };
-        tick.is_some_and(|tick| {
-            tick <= _window.this_run && _window.last_run.is_none_or(|last| tick > last)
-        })
+        tick.is_some_and(|tick| _window.contains(Some(tick)))
     }
     pub(super) fn is_changed_inner(&self, _window: crate::change_detection::ChangeWindow) -> bool {
         let tick = match &self.marker.target {
@@ -213,9 +211,7 @@ impl<T> Mut<'_, T> {
             crate::change_detection::ChangeTarget::Resource(ticks)
             | crate::change_detection::ChangeTarget::Multi(ticks) => Some(ticks.changed),
         };
-        tick.is_some_and(|tick| {
-            tick <= _window.this_run && _window.last_run.is_none_or(|last| tick > last)
-        })
+        tick.is_some_and(|tick| _window.contains(Some(tick)))
     }
 }
 impl<T> Mut<'_, T> {

@@ -1,5 +1,5 @@
 //! 完整游戏恢复协调；core 不反向依赖系统运行时。
-//! @to_design 下列单 Schedule/&mut World 入口是待迁移兼容壳；正式 App 路径覆盖全部 Stage 一次，
+//! @to_design 下列单 Schedule/&mut World 入口是待迁移兼容壳；正式 App 路径覆盖全部 SystemStage 一次，
 //! 通过 World 内部维护门禁独占内部状态，不由共享 World 强转整个可变引用。
 #[path = "recovery_inner.rs"]
 mod recovery_inner;

@@ -1,26 +1,26 @@
 //! 查询迭代：每个缓存范围只绑定一次 fetch，逐行验证发布位置。
 use crate::{
-    query::{Query, QueryData, QueryFilter, QueryMut, ReadOnlyQueryData},
+    query::{Query, QueryData, QueryFilter},
     query_iter::QueryIter,
 };
 use pi_ecs_types::error::EcsError;
-impl<Q: ReadOnlyQueryData, F: QueryFilter> Query<'_, Q, F> {
-    pub(crate) fn iter_inner<'a>(query: &'a Self) -> Result<QueryIter<'a, Q, F>, EcsError> {
-        let mut access = query.access.fetch_access()?;
-        access.window = query.window;
-        Ok(QueryIter::new_bound(query.state, access))
+impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
+    pub(crate) fn iter_inner<'a>(
+        query: &'a Self,
+    ) -> Result<QueryIter<'a, Q, F, Q::ReadOnly>, EcsError> {
+        let access = query.binding.read_access()?;
+        Ok(QueryIter::new_bound(query.binding.state, access))
     }
 }
-impl<Q: QueryData, F: QueryFilter> QueryMut<'_, Q, F> {
+impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
     pub(crate) fn iter_mut_inner<'a>(query: &'a mut Self) -> Result<QueryIter<'a, Q, F>, EcsError> {
-        let mut access = query.access.fetch_access()?;
-        access.world = query.access.world.reborrow();
-        access.window = query.window;
-        access.write_tick = Some(query.write_tick);
-        Ok(QueryIter::new_bound(query.state, access))
+        let access = query.binding.write_access()?;
+        Ok(QueryIter::new_bound(query.binding.state, access))
     }
 }
-impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
+impl<'w, Q: QueryData, F: QueryFilter, D: QueryData<State = Q::State, FetchState = Q::FetchState>>
+    QueryIter<'w, Q, F, D>
+{
     fn new_bound(
         state: &'w crate::query::QueryState<Q, F>,
         access: crate::query_fetch::FetchAccess<'w>,
@@ -32,11 +32,11 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
             variant_cursor: 0,
             member_cursor: 0,
             current: None,
-            row_segment: None,
+            table_members: None,
         }
     }
 
-    pub(crate) fn next_inner(iter: &mut Self) -> Option<Q::Item<'w, 'w>> {
+    pub(crate) fn next_inner(iter: &mut Self) -> Option<D::Item<'w, 'w>> {
         {
             use crate::{
                 query::QueryTable,
@@ -44,6 +44,11 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
             };
             use pi_ecs_types::entity::ArchetypeId;
             let world = iter.access.world.pointer.as_ptr();
+            // SAFETY: the bound query keeps the access state alive.
+            assert!(
+                unsafe { &(*world).access }.mode.get() != crate::world::AccessMode::Stopped,
+                "World 已停止"
+            );
             // SAFETY: only read identity/member metadata under the original authorization.
             let (storage, entities) = unsafe {
                 (
@@ -82,7 +87,7 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                         iter.variant_cursor = 0;
                         iter.member_cursor = 0;
                         iter.current = None;
-                        iter.row_segment = None;
+                        iter.table_members = None;
                         continue;
                     }
                 };
@@ -94,10 +99,14 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                     }
                     iter.member_cursor = 0;
                     iter.current = None;
-                    iter.row_segment = None;
+                    iter.table_members = None;
                     continue;
                 }
                 if iter.current.is_none() {
+                    if let FetchScope::Table { table } = scope {
+                        let table = storage.table(table).expect("查询 Table 缺失");
+                        iter.table_members = Some(Box::new(table.entities_from(0)));
+                    }
                     iter.access.table_scan_end = match scope {
                         FetchScope::Table { .. } => Some(len as usize),
                         FetchScope::Archetype { .. } => None,
@@ -105,7 +114,7 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                     // SAFETY: these typed plans and the leaf authorization came from the same frozen cache.
                     iter.current = Some(unsafe {
                         PreparedFetch {
-                            data: Q::Fetch::prepare(
+                            data: D::Fetch::prepare(
                                 &iter.access,
                                 scope,
                                 &iter.state.data_state,
@@ -126,25 +135,13 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                 iter.member_cursor += 1;
                 let (entity, table_row) = match scope {
                     FetchScope::Table { .. } => {
-                        let index = row as usize;
-                        let entity = match iter
-                            .row_segment
-                            .as_ref()
-                            .and_then(|segment| segment.entity_at(index))
-                        {
-                            Some(entity) => entity,
-                            None => {
-                                let segment = storage
-                                    .table(table)
-                                    .expect("查询 Table 缺失")
-                                    .published_segment_from(index)
-                                    .expect("查询发布行缺失");
-                                let entity = segment.entity_at(index).expect("查询段起点缺失");
-                                iter.row_segment = Some(segment);
-                                entity
-                            }
-                        };
-                        let Some(entity) = entity else {
+                        let Some(entity) = iter
+                            .table_members
+                            .as_mut()
+                            .unwrap()
+                            .next()
+                            .expect("Table 扫描提前结束")
+                        else {
                             continue;
                         };
                         (entity, row)
@@ -156,18 +153,8 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryIter<'w, Q, F> {
                         (member.entity, member.table_row.index())
                     }
                 };
-                let location = entities
-                    .borrow()
-                    .locate(entity)
-                    .expect("发布行的实体位置缺失");
-                assert_eq!(location.archetype().table, table);
-                assert_eq!(location.table_row(), table_row);
-                if let FetchScope::Archetype { archetype } = scope {
-                    assert_eq!(location.archetype(), archetype);
-                    assert_eq!(location.archetype_row().index(), row);
-                }
                 let fetch = iter.current.as_mut().unwrap();
-                let target = FetchEntity { entity, location };
+                let target = FetchEntity::scan(entity, entities, scope, table_row, row);
                 // SAFETY: each live row belongs to exactly one plan range and is visited once;
                 // filter reads complete before the data fetch can create a mutable result.
                 if unsafe { fetch.filter.matches(&target) } {

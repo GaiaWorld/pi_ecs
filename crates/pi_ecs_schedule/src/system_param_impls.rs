@@ -146,7 +146,7 @@ use crate::{
     param_state::*,
     resource_param::*,
     system::SystemRunContext,
-    system_param::{private::Sealed, ParamRegistration, SystemParam},
+    system_param::{ParamRegistration, SystemParam, private::Sealed},
 };
 use pi_ecs_command::command::{CommandRead, CommandSender};
 use pi_ecs_core::{
@@ -154,7 +154,7 @@ use pi_ecs_core::{
     bundle::{Bundle, SystemBundle},
     insert::{Insert, InsertState},
     lookup::Lookup,
-    query::{Query, QueryData, QueryFilter, QueryMut, QueryState, ReadOnlyQueryData},
+    query::{Query, QueryData, QueryFilter, QueryState},
     world::WorldRef,
 };
 use pi_ecs_types::error::EcsError;
@@ -162,10 +162,8 @@ use pi_ecs_types::error::EcsError;
 mod system_param_impls_inner;
 use system_param_impls_inner::{ParamImpl, RebindImpl};
 
-impl<Q: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Sealed for Query<'_, Q, F> {}
-unsafe impl<Q: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> SystemParam
-    for Query<'_, Q, F>
-{
+impl<Q: QueryData + 'static, F: QueryFilter + 'static> Sealed for Query<'_, Q, F> {}
+unsafe impl<Q: QueryData + 'static, F: QueryFilter + 'static> SystemParam for Query<'_, Q, F> {
     type Config = ();
     type State = QueryState<Q, F>;
     type Pending = ();
@@ -237,97 +235,7 @@ unsafe impl<Q: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> SystemPara
     }
 }
 // SAFETY: 结果仅短借成员，重绑不扩权；不保留跨切换物理视图。
-unsafe impl<Q: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> SequentialParam
-    for Query<'_, Q, F>
-{
-    /// # 用途
-    /// 每次成员短借前核对同源并同步当前结构；不重新登记、分配 tick 或扩大声明。
-    /// # Safety
-    /// 旧成员所有结果/视图已结束，context 是该 Exclusive 位置的原授权短借。
-    unsafe fn rebind<'r>(
-        state: &mut Self::State,
-        context: SystemRunContext<'r>,
-    ) -> Result<SystemRunContext<'r>, EcsError> {
-        unsafe { <Self as RebindImpl>::rebind_inner(state, context) }
-    }
-}
-
-impl<Q: QueryData + 'static, F: QueryFilter + 'static> Sealed for QueryMut<'_, Q, F> {}
-unsafe impl<Q: QueryData + 'static, F: QueryFilter + 'static> SystemParam for QueryMut<'_, Q, F> {
-    type Config = ();
-    type State = QueryState<Q, F>;
-    type Pending = ();
-    type Item<'run> = QueryMut<'run, Q, F>;
-    /// 消费每位置配置，解析状态/登记需求；组合部分失败清理本次登记，不修改业务值。
-    /// # 用途
-    /// 消费完整配置并登记本参数责任；失败按参数协议清偿本次部分登记。
-    fn initialize(
-        config: Self::Config,
-        registration: &mut ParamRegistration<'_>,
-    ) -> Result<Self::State, EcsError> {
-        <Self as ParamImpl>::initialize_inner(config, registration)
-    }
-    /// 刷新同 World 计划并保留参数边界；不绑定业务引用、不取得新运行门禁。
-    /// # 用途
-    /// 核对同源 World 并刷新访问计划；失败撤销本次准备，不推进观察点。
-    fn prepare(state: &mut Self::State, world: WorldRef<'_>) -> Result<ParamAccess, EcsError> {
-        <Self as ParamImpl>::prepare_inner(state, world)
-    }
-    /// 创建本次独立工作区；普通参数为单位类型，Alter 无延迟工作区，集合读者保留版本提交记录。
-    /// # 用途
-    /// 保留参数边界并报告完整潜在权限；不构造业务引用或新增运行授权。
-    fn declaration(
-        state: &Self::State,
-        world: WorldRef<'_>,
-    ) -> Result<pi_ecs_core::access::AccessTree, EcsError> {
-        <Self as ParamImpl>::declaration_inner(state, world)
-    }
-    /// # 用途
-    /// 保留真实结构过滤语义，展开潜在原型上的排序权限，不绑定业务引用。
-    fn ordering_access(
-        state: &Self::State,
-        logical: &pi_ecs_core::access::OrderingArchetypes,
-    ) -> Result<Vec<pi_ecs_core::access::OrderingAccess>, EcsError> {
-        <Self as ParamImpl>::ordering_inner(state, logical)
-    }
-    /// # 用途
-    /// 为本参数位置建立本次工作区；不推进观察点，不取得业务引用。
-    fn begin(state: &mut Self::State) -> Self::Pending {
-        <Self as ParamImpl>::begin_inner(state)
-    }
-    /// 借用本次 state/pending/context，复用系统 tick/窗口与授权；不复制长期业务地址。
-    /// # Safety
-    /// 调用者保证全部参数别名/线程能力已校验且授权覆盖所有结果和 finish，不能通过该入口扩大权限。
-    /// # 用途
-    /// 以本次同源授权绑定参数；返回结果仅活到运行借用结束，不新增权限。
-    unsafe fn fetch<'run>(
-        state: &'run mut Self::State,
-        pending: &'run mut Self::Pending,
-        context: SystemRunContext<'run>,
-    ) -> Self::Item<'run> {
-        unsafe { <Self as ParamImpl>::fetch_inner(state, pending, context) }
-    }
-    /// Item 及派生引用结束后完成 pending；Alter 已在每次调用内发布，多例读者提交版本，Reader 不回退已消费游标。
-    /// # 用途
-    /// 结果借用结束后提交本次工作区；仅成功执行提交观察点，不回退已消费通知。
-    fn finish(state: &mut Self::State, pending: Self::Pending, context: &SystemRunContext<'_>) {
-        <Self as ParamImpl>::finish_inner(state, pending, context)
-    }
-    /// 静止点消费 state，使用所属 registration 清偿全部登记；Ok/Err 返回均无残留，不撤销组外参数登记。
-    /// 组合按 SystemParam::unregister 逐位置清理全部成员后报告首错，不能提前返回；不可完成清理则停止。
-    /// # 用途
-    /// 在静止点清偿同源登记责任；全部成员清理后报告诊断，异源拒绝保留责任。
-    fn unregister(
-        state: Self::State,
-        registration: &mut ParamRegistration<'_>,
-    ) -> Result<(), EcsError> {
-        <Self as ParamImpl>::unregister_inner(state, registration)
-    }
-}
-// SAFETY: 结果仅短借成员，重绑不扩权；不保留跨切换物理视图。
-unsafe impl<Q: QueryData + 'static, F: QueryFilter + 'static> SequentialParam
-    for QueryMut<'_, Q, F>
-{
+unsafe impl<Q: QueryData + 'static, F: QueryFilter + 'static> SequentialParam for Query<'_, Q, F> {
     /// # 用途
     /// 每次成员短借前核对同源并同步当前结构；不重新登记、分配 tick 或扩大声明。
     /// # Safety
@@ -1782,23 +1690,23 @@ unsafe impl<P0: SystemParam, P1: SystemParam, P2: SystemParam, P3: SystemParam, 
 }
 
 impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-    > Sealed for (P0, P1, P2, P3, P4, P5)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+> Sealed for (P0, P1, P2, P3, P4, P5)
 {
 }
 unsafe impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-    > SystemParam for (P0, P1, P2, P3, P4, P5)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+> SystemParam for (P0, P1, P2, P3, P4, P5)
 {
     type Config = (
         P0::Config,
@@ -1900,25 +1808,25 @@ unsafe impl<
 }
 
 impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-        P6: SystemParam,
-    > Sealed for (P0, P1, P2, P3, P4, P5, P6)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+    P6: SystemParam,
+> Sealed for (P0, P1, P2, P3, P4, P5, P6)
 {
 }
 unsafe impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-        P6: SystemParam,
-    > SystemParam for (P0, P1, P2, P3, P4, P5, P6)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+    P6: SystemParam,
+> SystemParam for (P0, P1, P2, P3, P4, P5, P6)
 {
     type Config = (
         P0::Config,
@@ -2024,27 +1932,27 @@ unsafe impl<
 }
 
 impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-        P6: SystemParam,
-        P7: SystemParam,
-    > Sealed for (P0, P1, P2, P3, P4, P5, P6, P7)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+    P6: SystemParam,
+    P7: SystemParam,
+> Sealed for (P0, P1, P2, P3, P4, P5, P6, P7)
 {
 }
 unsafe impl<
-        P0: SystemParam,
-        P1: SystemParam,
-        P2: SystemParam,
-        P3: SystemParam,
-        P4: SystemParam,
-        P5: SystemParam,
-        P6: SystemParam,
-        P7: SystemParam,
-    > SystemParam for (P0, P1, P2, P3, P4, P5, P6, P7)
+    P0: SystemParam,
+    P1: SystemParam,
+    P2: SystemParam,
+    P3: SystemParam,
+    P4: SystemParam,
+    P5: SystemParam,
+    P6: SystemParam,
+    P7: SystemParam,
+> SystemParam for (P0, P1, P2, P3, P4, P5, P6, P7)
 {
     type Config = (
         P0::Config,

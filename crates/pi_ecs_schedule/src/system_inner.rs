@@ -281,9 +281,11 @@ mod lifecycle_tests {
                 // SAFETY: the root is unique and each call uses the current prepared layout.
                 unsafe {
                     let tick = world.next_system_tick()?;
-                    assert!(system
-                        .run_with_input(world, tick, SystemInput::Owned(Box::new(5u64)))
-                        .is_err());
+                    assert!(
+                        system
+                            .run_with_input(world, tick, SystemInput::Owned(Box::new(5u64)))
+                            .is_err()
+                    );
                     assert!(log.borrow().is_empty());
                     assert!(system.last_run.is_none());
                     let tick = world.next_system_tick()?;
@@ -323,6 +325,7 @@ mod lifecycle_tests {
             function: ObservedFunction(calls.clone()),
             state: FunctionSystemState::Uninitialized(crate::system_builder::ParamConfig::new(23)),
             last_run: None,
+            last_run_maintenance_epoch: 0,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             world.schedule_scope(|world| {
@@ -333,7 +336,7 @@ mod lifecycle_tests {
                 assert!(system.prepare(world)?.is_empty());
                 assert!(system.prepared_access.is_some());
                 assert!(matches!(system.access_tree()?, pi_ecs_core::access::AccessTree::Together(items) if items.is_empty()));
-                let logical = pi_ecs_core::access::OrderingArchetypes { components: Box::new([]) };
+                let logical = pi_ecs_core::access::OrderingArchetypes { independent_components: None,  tables: Box::new([]),  components: Box::new([]) };
                 assert!(system.ordering_access(&logical)?.is_empty());
                 let revision = system.matched_revision;
                 assert!(system.prepare(&mut other).is_err());
@@ -411,9 +414,10 @@ mod lifecycle_tests {
             function: Function,
             state: FunctionSystemState::Uninitialized(crate::system_builder::ParamConfig::new(19)),
             last_run: None,
+            last_run_maintenance_epoch: 0,
         };
         let mut stage =
-            crate::stage::Stage::new(crate::stage::StageId(1), crate::executor::ExecutorId(0));
+            crate::stage::SystemStage::new(crate::stage::StageId(1), crate::executor::ExecutorId(0));
         stage.add_system(system).unwrap();
         let mut schedule = crate::schedule::Schedule::new();
         schedule
@@ -425,9 +429,11 @@ mod lifecycle_tests {
         schedule.run(&mut world).unwrap();
         let mut other = World::new().unwrap();
         other.finish_registration().unwrap();
-        assert!(schedule
-            .unregister_system(crate::stage::StageId(1), SystemId(2), &mut other)
-            .is_err());
+        assert!(
+            schedule
+                .unregister_system(crate::stage::StageId(1), SystemId(2), &mut other)
+                .is_err()
+        );
         assert!(schedule.unregister(&mut other).is_err());
         assert_eq!(
             world
@@ -438,9 +444,11 @@ mod lifecycle_tests {
         other.close().unwrap();
         schedule.unregister(&mut world).unwrap();
         schedule.unregister(&mut world).unwrap();
-        assert!(world
-            .read_scope(|pin| pin.multi_resource::<u32>().unwrap().is_empty())
-            .unwrap());
+        assert!(
+            world
+                .read_scope(|pin| pin.multi_resource::<u32>().unwrap().is_empty())
+                .unwrap()
+        );
         world.close().unwrap();
     }
     #[test]
@@ -460,6 +468,7 @@ mod lifecycle_tests {
             function: Function,
             state: FunctionSystemState::Uninitialized(crate::system_builder::ParamConfig::new(7)),
             last_run: None,
+            last_run_maintenance_epoch: 0,
         };
         world
             .schedule_scope(|world| {
@@ -470,11 +479,13 @@ mod lifecycle_tests {
                 })
             })
             .unwrap();
-        assert!(other
-            .parameter_unregistration_scope(
-                |access| system.unregister(&mut ParamRegistration::new(access))
-            )
-            .is_err());
+        assert!(
+            other
+                .parameter_unregistration_scope(
+                    |access| system.unregister(&mut ParamRegistration::new(access))
+                )
+                .is_err()
+        );
         assert_eq!(
             world
                 .read_scope(|pin| pin
@@ -496,9 +507,11 @@ mod lifecycle_tests {
                 system.unregister(&mut ParamRegistration::new(access))
             })
             .unwrap();
-        assert!(world
-            .read_scope(|pin| pin.multi_resource::<u32>().unwrap().is_empty())
-            .unwrap());
+        assert!(
+            world
+                .read_scope(|pin| pin.multi_resource::<u32>().unwrap().is_empty())
+                .unwrap()
+        );
         world.close().unwrap();
         other.close().unwrap();
     }
@@ -551,8 +564,11 @@ impl<F: crate::system::SystemFunction<M, Param = P>, P: crate::system_param::Sys
             .prepared_access
             .as_ref()
             .ok_or_else(|| system_error("系统缺少完整声明"))?;
+        let epoch = world.tick_maintenance_epoch();
         let window = pi_ecs_core::change_detection::ChangeWindow {
-            last_run: self.last_run,
+            last_run: self
+                .last_run
+                .filter(|_| epoch.saturating_sub(self.last_run_maintenance_epoch) < 3),
             this_run,
         };
         let function = &mut self.function;
@@ -569,6 +585,7 @@ impl<F: crate::system::SystemFunction<M, Param = P>, P: crate::system_param::Sys
             }
         }
         self.last_run = Some(this_run);
+        self.last_run_maintenance_epoch = epoch;
         Ok(output)
     }
 
@@ -864,10 +881,13 @@ impl<F: SystemFunction<Marker, Param = P>, P: SystemParam, Marker> FunctionSyste
             "系统来自其他 World"
         );
         assert!(system.prepared_access.is_some(), "系统缺少完整声明");
+        let epoch = context.access.world_cell().tick_maintenance_epoch();
         let context = SystemRunContext {
             access: context.access,
             window: pi_ecs_core::change_detection::ChangeWindow {
-                last_run: system.last_run,
+                last_run: system
+                    .last_run
+                    .filter(|_| epoch.saturating_sub(system.last_run_maintenance_epoch) < 3),
                 this_run: context.window.this_run,
             },
         };
@@ -972,7 +992,7 @@ impl<F: SystemFunction<M, Param = P>, P: SystemParam, M> FunctionSystem<F, P, M>
                     Ok(())
                 } else {
                     Err(system_error("系统来自其他 World"))
-                }
+                };
             }
             FunctionSystemState::Uninitialized(_) => {}
             _ => return Err(system_error("系统初始化已失败或已注销")),

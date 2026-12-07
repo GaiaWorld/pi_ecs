@@ -16,6 +16,7 @@ pub struct ResourceTicks {
     pub changed: ChangeTick,
 }
 pub(crate) type ResourceOwner = dyn Any + Send + Sync;
+pub(crate) type AgeResourceTicks = fn(&mut ResourceOwner, ChangeTick);
 
 /// 每种唯一资源一个可缺失实例；与同类型组件及多例资源分开登记。
 pub(crate) struct ResourceStore {
@@ -29,6 +30,7 @@ pub(crate) struct ResourceEntry {
     /// 擦除 Box<ResourceValue<T>>；先 downcast 共享类型化描述，再经字段 UnsafeCell 取得根。
     /// T 仍要求 Send+Sync，但包含 UnsafeCell 的内部包装不要求 Sync，不伪造线程能力。
     pub(crate) value: Box<ResourceOwner>,
+    pub(crate) age_ticks: AgeResourceTicks,
     /// 游戏恢复策略；登记时固定。
     pub(crate) recovery: StateRecovery,
 }
@@ -44,6 +46,7 @@ pub(crate) struct ResourceValue<T> {
 /// 多例紧凑数组；生产者结构变化仅在阶段前静止点执行。
 pub(crate) struct MultiResourceStore {
     pub(crate) entries: Vec<Box<ResourceOwner>>,
+    pub(crate) age_ticks: Vec<AgeResourceTicks>,
     /// 完整 Rust 类型到多例编号；与唯一资源编号空间独立，解析不得查错目录。
     pub(crate) ids: std::collections::HashMap<TypeId, ResourceId>,
 }
@@ -154,24 +157,13 @@ impl crate::world::WorldPin<'_> {
     }
 }
 impl crate::world::WorldWrite<'_> {
-    /// 读取已登记的唯一资源，缺失为 None；借用 self，不越过读写授权，不标变化。
-    pub fn resource<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        Self::write_resource_inner::<T>(self)
-    }
-    /// 返回紧凑物理顺序的多例只读视图；未登记返回 None，已登记无生产者返回空视图。
-    /// 借用 self，期间禁止生产者结构变更；不保证登记顺序，不提供稳定下标身份。
-    pub fn multi_resource<T: Send + Sync + 'static>(&self) -> Option<MultiResourceRead<'_, T>> {
-        Self::write_multi_inner::<T>(self)
-    }
-}
-impl crate::world::WorldWrite<'_> {
     /// 已有资源可写短借用；缺失 None，不插入默认值。可写解引用/显式标记更新 changed，tick 始终启用。
     /// 不开放资源通知流；结果与其他冲突读写不能并存，不得越过写授权。
     pub fn resource_mut<T: Send + Sync + 'static>(&mut self) -> Option<Mut<'_, T>> {
         Self::write_resource_mut_inner::<T>(self)
     }
 }
-/// 宿主只读多例视图，复用 pin/write 授权，不另申请 guard，不提供可变生产槽入口。
+/// 宿主只读多例视图，复用 pin 授权，不另申请 guard，不提供可变生产槽入口。
 pub struct MultiResourceRead<'a, T> {
     /// 当前紧凑数组的共享切片，由所属授权保活，结构变化前必须结束借用。
     pub(crate) values: &'a [T],
@@ -259,5 +251,38 @@ impl<'w> crate::access::RunAccess<'w> {
         tick: ChangeTick,
     ) -> Result<Mut<'w, T>, EcsError> {
         self.producer_mut_inner(registration, binding, tick)
+    }
+}
+
+impl ResourceTicks {
+    fn rebase(&mut self, now: ChangeTick) {
+        now.rebase_expired(&mut self.added);
+        now.rebase_expired(&mut self.changed);
+    }
+}
+
+pub(crate) fn age_resource_ticks<T: Send + Sync + 'static>(
+    value: &mut ResourceOwner,
+    now: ChangeTick,
+) {
+    value
+        .downcast_mut::<ResourceValue<T>>()
+        .expect("资源类型一致")
+        .ticks
+        .get_mut()
+        .rebase(now);
+}
+
+pub(crate) fn age_multi_resource_ticks<T: Send + Sync + 'static>(
+    value: &mut ResourceOwner,
+    now: ChangeTick,
+) {
+    for ticks in value
+        .downcast_mut::<MultiResourceCore<T>>()
+        .expect("多例资源类型一致")
+        .ticks
+        .get_mut()
+    {
+        ticks.rebase(now);
     }
 }

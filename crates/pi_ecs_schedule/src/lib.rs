@@ -1,5 +1,6 @@
 //! 系统运行时：依赖数据内核，不依赖应用与分区扩展。
 mod empty_param;
+pub mod behavior;
 pub mod executor;
 pub mod function_adapter;
 pub mod insert;
@@ -9,10 +10,12 @@ pub mod notification_reader;
 pub mod param_composition;
 pub mod param_state;
 pub mod recovery;
+pub mod render_stage;
 pub mod resource_param;
 pub mod schedule;
 pub mod snapshot;
 pub mod stage;
+pub mod stage_compose;
 pub mod stage_plan;
 pub mod system;
 pub mod system_builder;

@@ -24,7 +24,7 @@ pub mod parameter_registration;
 pub mod partition;
 mod plan_map;
 pub mod query;
-pub mod query_batch;
+mod query_batch;
 pub mod query_data;
 mod query_data_impls;
 pub mod query_fetch;

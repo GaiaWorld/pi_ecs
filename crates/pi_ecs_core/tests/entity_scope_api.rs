@@ -1,4 +1,3 @@
-
 use pi_ecs_core::{
     bundle::ComponentValue,
     component::{Component, PlainAccess, StoragePolicy},
@@ -10,8 +9,8 @@ struct TableValue(u32);
 impl Component for TableValue {
     type Access = PlainAccess;
 }
-struct SparseValue(u32);
-impl Component for SparseValue {
+struct IndependentValue(u32);
+impl Component for IndependentValue {
     type Access = PlainAccess;
 }
 struct Unregistered;
@@ -20,35 +19,88 @@ impl Component for Unregistered {
 }
 
 #[test]
-fn scope_reads_and_writes_table_and_sparse_components() {
+fn prepared_operations_share_one_scope_and_query_rebinds_after_alter() {
+    let mut world = World::new().unwrap();
+    let table = world
+        .register_component::<TableValue>(StoragePolicy::TableEligible)
+        .unwrap();
+    let extra = world
+        .register_component::<IndependentValue>(StoragePolicy::IndependentOnly)
+        .unwrap();
+    world.register_table(&[table]).unwrap();
+    world.finish_registration().unwrap();
+
+    let mut query = world
+        .query_state::<(&mut TableValue, &IndependentValue)>()
+        .unwrap();
+    let mut alter = world.alter_state(&[extra], &[]).unwrap();
+    let plan = world.insert_plan::<ComponentValue<TableValue>>().unwrap();
+    let entity = world
+        .entity_scope(|scope| {
+            let first =
+                scope.insert_with(&plan, AllocationDomain(0), ComponentValue(TableValue(2)))?;
+            let second =
+                scope.insert_with(&plan, AllocationDomain(0), ComponentValue(TableValue(3)))?;
+            assert!(
+                scope
+                    .bind_query(&mut query)?
+                    .get_mut(first.entity())
+                    .is_err()
+            );
+            {
+                let mut edit = scope.bind_alter(&mut alter)?;
+                edit.alter(first.entity(), ComponentValue(IndependentValue(5)))?;
+                edit.alter(second.entity(), ComponentValue(IndependentValue(7)))?;
+            }
+            {
+                let mut query = scope.bind_query(&mut query)?;
+                for entity in [first.entity(), second.entity()] {
+                    let (mut value, extra) = query.get_mut(entity)?;
+                    value.0 += extra.0;
+                }
+            }
+            assert_eq!(scope.get::<TableValue>(first.entity())?.unwrap().0, 7);
+            assert_eq!(scope.get::<TableValue>(second.entity())?.unwrap().0, 10);
+            Ok(first.entity())
+        })
+        .unwrap();
+    world.flush_destruction().unwrap();
+    assert!(world.locate(entity).is_none());
+}
+
+#[test]
+fn scope_reads_and_writes_table_and_independent_components() {
     let mut world = World::new().unwrap();
     let table = world
         .register_component::<TableValue>(StoragePolicy::TableEligible)
         .unwrap();
     world
-        .register_component::<SparseValue>(StoragePolicy::SparseOnly)
+        .register_component::<IndependentValue>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.register_table(&[table]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .insert(
-            AllocationDomain(0),
-            (
-                ComponentValue(TableValue(12)),
-                ComponentValue(SparseValue(23)),
-            ),
-        )
-        .unwrap()
-        .forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(
+                    AllocationDomain(0),
+                    (
+                        ComponentValue(TableValue(12)),
+                        ComponentValue(IndependentValue(23)),
+                    ),
+                )?
+                .forget())
+        })
+        .unwrap();
     let before = world.read_change_tick();
     world
         .entity_scope(|scope| {
             assert_eq!(scope.get::<TableValue>(entity)?.unwrap().0, 12);
-            assert_eq!(scope.get::<SparseValue>(entity)?.unwrap().0, 23);
+            assert_eq!(scope.get::<IndependentValue>(entity)?.unwrap().0, 23);
             assert!(scope.get::<Unregistered>(entity)?.is_none());
             assert!(scope.get_mut::<Unregistered>(entity)?.is_none());
             scope.get_mut::<TableValue>(entity)?.unwrap().0 += 4;
-            scope.get_mut::<SparseValue>(entity)?.unwrap().0 += 9;
+            scope.get_mut::<IndependentValue>(entity)?.unwrap().0 += 9;
             Ok(())
         })
         .unwrap();
@@ -56,7 +108,7 @@ fn scope_reads_and_writes_table_and_sparse_components() {
     world
         .read_scope(|pin| {
             assert_eq!(pin.get::<TableValue>(entity).unwrap().0, 16);
-            assert_eq!(pin.get::<SparseValue>(entity).unwrap().0, 32);
+            assert_eq!(pin.get::<IndependentValue>(entity).unwrap().0, 32);
         })
         .unwrap();
     world.close().unwrap();
@@ -71,10 +123,10 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_insert() {
     };
     let mut world = World::new().unwrap();
     world
-        .register_component::<EntityQueue<()>>(StoragePolicy::SparseOnly)
+        .register_component::<EntityQueue<()>>(StoragePolicy::IndependentOnly)
         .unwrap();
     let strong_array = world
-        .register_component::<StrongEntities<1>>(StoragePolicy::SparseOnly)
+        .register_component::<StrongEntities<1>>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let (target, queue, owner) = world
@@ -94,11 +146,13 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_insert() {
                 .pop_front()?
                 .unwrap();
             assert_eq!(popped.entity(), id);
-            assert!(scope
-                .get_mut::<EntityQueue<()>>(queue_id)?
-                .unwrap()
-                .pop_front()?
-                .is_none());
+            assert!(
+                scope
+                    .get_mut::<EntityQueue<()>>(queue_id)?
+                    .unwrap()
+                    .pop_front()?
+                    .is_none()
+            );
             let bundle =
                 StrongArrayInput::<1, ()>::new([popped]).map_err(|rejected| rejected.error)?;
             let owner = scope.insert(AllocationDomain(0), bundle)?;
@@ -122,30 +176,35 @@ fn scope_transfers_queue_ownership_across_a_short_borrow_into_insert() {
 
 #[test]
 fn scope_changes_archetype_without_leaving_maintenance_on_success_or_error() {
-    use pi_ecs_types::error::{classified_error, EcsError, ErrorKind};
+    use pi_ecs_types::error::{EcsError, ErrorKind, classified_error};
     let mut world = World::new().unwrap();
     let table = world
         .register_component::<TableValue>(StoragePolicy::TableEligible)
         .unwrap();
     world
-        .register_component::<SparseValue>(StoragePolicy::SparseOnly)
+        .register_component::<IndependentValue>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.register_table(&[table]).unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .insert(AllocationDomain(0), ComponentValue(TableValue(8)))
-        .unwrap()
-        .forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(TableValue(8)))?
+                .forget())
+        })
+        .unwrap();
     let before = world.read_change_tick();
     let result: Result<(), EcsError> = world.entity_scope(|scope| {
         let held = scope.try_acquire(entity)?;
-        assert!(scope
-            .change_archetype(entity, ComponentValue(TableValue(99)), &[])
-            .is_err());
+        assert!(
+            scope
+                .change_archetype(entity, ComponentValue(TableValue(99)), &[])
+                .is_err()
+        );
         scope.change_archetype(entity, (), &[])?;
-        scope.change_archetype(entity, ComponentValue(SparseValue(31)), &[table])?;
+        scope.change_archetype(entity, ComponentValue(IndependentValue(31)), &[table])?;
         assert!(scope.get::<TableValue>(entity)?.is_none());
-        assert_eq!(scope.get::<SparseValue>(entity)?.unwrap().0, 31);
+        assert_eq!(scope.get::<IndependentValue>(entity)?.unwrap().0, 31);
         drop(held);
         Err(classified_error(
             ErrorKind::InvalidInput,
@@ -159,7 +218,7 @@ fn scope_changes_archetype_without_leaving_maintenance_on_success_or_error() {
     );
     assert_eq!(world.read_change_tick().get(), before.get() + 1);
     world
-        .read_scope(|pin| assert_eq!(pin.get::<SparseValue>(entity).unwrap().0, 31))
+        .read_scope(|pin| assert_eq!(pin.get::<IndependentValue>(entity).unwrap().0, 31))
         .unwrap();
     world.close().unwrap();
 }

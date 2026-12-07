@@ -1,6 +1,6 @@
-//! Stage 是完整收束的动作节点，独占其 System 实例及运行状态。
-//! 已确认不做跨 Stage System 实例共享；函数可复用，实例状态独立。
-//! 当前由 Schedule 拥有并按登记顺序运行，Stage 自行计算冲突与顺序，再交绑定 Executor 执行。
+//! SystemStage 是完整收束的动作节点，独占其 System 实例及运行状态。
+//! 已确认不做跨 SystemStage System 实例共享；函数可复用，实例状态独立。
+//! 当前由 Schedule 拥有并按登记顺序运行，SystemStage 自行计算冲突与顺序，再交绑定 Executor 执行。
 #[path = "stage_inner.rs"]
 mod stage_inner;
 use crate::executor::{Executor, ExecutorId};
@@ -30,6 +30,117 @@ pub struct StageId(
     /// 本调度局部编号。
     pub u32,
 );
+
+/// # 用途
+/// 定义异构阶段的安装、执行与注销。一次进入须同步收束所有任务和参数。
+pub trait Stage: std::any::Any {
+    /// # 用途
+    /// 检查阶段配置，不运行 System 或获取 World 参数。
+    fn validate_configuration(&self) -> Result<(), EcsError>;
+    /// # 用途
+    /// 确认阶段的登记责任可由新 Schedule 接管。
+    fn validate_install(&self) -> Result<(), EcsError>;
+    /// # 用途
+    /// 在父会话内执行一次阶段。
+    fn run(&mut self, cx: &mut StageRun<'_>) -> Result<(), EcsError>;
+    /// # 用途
+    /// 在 World 静止时清偿阶段持有的登记责任。
+    fn release_world(&mut self, cx: &mut StageTeardown<'_>) -> Result<(), EcsError>;
+}
+
+/// # 用途
+/// 在 Schedule 的根运行授权下借出阶段所需能力；不能由外部构造。
+pub struct StageRun<'a> {
+    pub(crate) world: WorldRef<'a>,
+    pub(crate) executor: Option<&'a mut Executor>,
+}
+
+impl StageRun<'_> {
+    /// # 用途
+    /// 在派发前登记本阶段拥有的 System 参数。
+    pub fn register_parameters<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::system_param::ParamRegistration<'_>) -> Result<R, EcsError>,
+    ) -> Result<R, EcsError> {
+        self.world.parameter_registration_scope(|access| {
+            f(&mut crate::system_param::ParamRegistration::new(access))
+        })
+    }
+
+    /// # 用途
+    /// 发布新登记的追踪需求，然后再开始派发。
+    pub fn apply_tracking(&mut self) -> Result<(), EcsError> {
+        self.world.apply_tracking()
+    }
+
+    /// # 用途
+    /// 同步执行一个已初始化的 System，参数收束后交回拥有型输出。
+    pub fn run_system(
+        &mut self,
+        system: &mut dyn System,
+        input: crate::system::SystemInput<'_>,
+    ) -> Result<Option<Box<dyn std::any::Any>>, EcsError> {
+        crate::behavior::run_system(system, self.world, input)
+    }
+}
+
+/// # 用途
+/// 由 Schedule 在静止点发放的 World 清偿上下文。
+pub struct StageTeardown<'a> {
+    pub(crate) world: &'a mut World,
+}
+
+impl StageTeardown<'_> {
+    /// # 用途
+    /// 使用原 World 的参数注销作用域清偿本阶段的长期登记。
+    pub fn unregister_parameters<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::system_param::ParamRegistration<'_>) -> Result<R, EcsError>,
+    ) -> Result<R, EcsError> {
+        self.world.parameter_unregistration_scope(|access| {
+            f(&mut crate::system_param::ParamRegistration::new(access))
+        })
+    }
+}
+
+/// # 用途
+/// 旧构造器的安装默认值；自定义阶段可直接使用 Schedule::install_stage。
+pub trait StageRegistration: Stage {
+    fn registration(&self) -> (StageId, Option<ExecutorId>);
+}
+
+impl StageRegistration for SystemStage {
+    fn registration(&self) -> (StageId, Option<ExecutorId>) {
+        (self.id, Some(self.executor))
+    }
+}
+
+impl Stage for SystemStage {
+    fn validate_configuration(&self) -> Result<(), EcsError> {
+        SystemStage::validate_configuration(self)
+    }
+    fn validate_install(&self) -> Result<(), EcsError> {
+        SystemStage::validate_install(self)
+    }
+    fn run(&mut self, cx: &mut StageRun<'_>) -> Result<(), EcsError> {
+        if self.graph.is_some() {
+            if let Some(flow) = &mut self.entry_flow {
+                flow.run_stage_entry(cx.world)?;
+            }
+            return self.graph.as_mut().expect("graph mode selected").run(cx);
+        }
+        let executor = cx.executor.as_deref_mut().ok_or_else(|| {
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "SystemStage requires an executor",
+            )
+        })?;
+        SystemStage::run(self, &mut *cx.world, executor)
+    }
+    fn release_world(&mut self, cx: &mut StageTeardown<'_>) -> Result<(), EcsError> {
+        SystemStage::unregister(self, cx.world)
+    }
+}
 /// 安装拒绝时归还原图，已绑定的图仍可在原 World 上清偿。
 pub struct StageFlowInstallError {
     /// 安装拒绝的原因。
@@ -37,16 +148,33 @@ pub struct StageFlowInstallError {
     /// 未被阶段接管的原图及登记责任。
     pub flow: crate::inter_frame::SystemFlow,
 }
+/// # 用途
+/// 控制同一阶段内安全但有共享发布顺序的写者如何排序。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StageWritePolicy {
+    /// 同流发布者、触及同表的结构写及共享出生域的 Insert 按登记顺序；业务依赖优先。
+    Ordered,
+    /// 已证明兼容的写者可同波次规划。
+    #[default]
+    Concurrent,
+}
+
 /// 一组系统、先后依赖及访问关系；Schedule 顺序执行，阶段之间不重叠。
-pub struct Stage {
+pub struct SystemStage {
     /// 所属调度内唯一标识。
     pub(crate) id: StageId,
     /// 运行本阶段的执行器；多个阶段允许复用同一编号。
     pub(crate) executor: ExecutorId,
+    /// 本阶段共享写的排序策略。
+    pub(crate) write_policy: StageWritePolicy,
     /// 系统槽按登记顺序排列；下标即执行计划中的系统序号，运行期不重排或移除。
     pub(crate) systems: Vec<StageSystem>,
     /// 本阶段专用数据流：每次进入先派发，不与其他阶段或帧间图匹配。
     pub(crate) entry_flow: Option<crate::inter_frame::SystemFlow>,
+    /// # 用途
+    /// 显式图模式；普通波次与图模式不混用系统登记槽。
+    pub(crate) graph: Option<crate::behavior::GraphStage>,
+    pub(crate) composition: crate::stage_compose::Composition,
     /// 排序缓存所属 (World 身份, 布局替换代次, 已发布原型总量)，与系统匹配扫描进度职责不同。
     /// 首次/登记变化/注销时 None；仅潜在权限展开及排序全部成功才更新，运行中不推进。
     pub(crate) ordering_snapshot: Option<(pi_ecs_core::world::WorldBinding, u64, usize)>,
@@ -56,7 +184,7 @@ pub struct Stage {
 }
 /// 单线程构建的系统对象：不要求 Send；Parallel 已在 Executor::new 拒绝。
 pub(crate) type SystemObject = Box<dyn System>;
-/// 可登记到 Stage 的系统的编译期门槛，随构建模式统一，不由调用者逐系统选择。
+/// 可登记到 SystemStage 的系统的编译期门槛，随构建模式统一，不由调用者逐系统选择。
 /// 单线程构建不附加 Send；并行与否由阶段准备的计划决定。
 pub trait StageSystemBound: System {}
 impl<T: System> StageSystemBound for T {}
@@ -79,10 +207,105 @@ impl StageSystem {
 /// 阶段入口准备完成后的借用，不能跨本阶段执行保存或移作另一 World 使用。
 pub(crate) struct PreparedStage<'s> {
     /// 独占本阶段系统和长期状态，保证独占本次执行；启动前可增量刷新已初始化系统，不重复初始化或重排。
-    pub(crate) stage: &'s mut Stage,
+    pub(crate) stage: &'s mut SystemStage,
     // 计划单源保存在 stage.ordering，不另存副本；有效性由入口准备保证。
 }
-impl Stage {
+impl SystemStage {
+    /// # 用途
+    /// 声明一个公共组；允许组暂时为空，供其他插件引用。
+    pub fn declare_group(&mut self, group: crate::stage_compose::SystemGroup) {
+        self.composition.groups.entry(group).or_default();
+    }
+
+    /// # 用途
+    /// 把已登记的 System 加入公共组，不改变其分支激活规则。
+    pub fn in_group(
+        &mut self,
+        system: usize,
+        group: crate::stage_compose::SystemGroup,
+    ) -> Result<(), EcsError> {
+        if self
+            .systems
+            .get(system)
+            .is_none_or(|slot| slot.system.is_none())
+        {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
+                "System slot is not active",
+            ));
+        }
+        let members = self.composition.groups.entry(group).or_default();
+        if !members.contains(&system) {
+            members.push(system);
+        }
+        Ok(())
+    }
+
+    /// # 用途
+    /// 等 first 的活跃成员收束后才执行 second 的活跃成员。组可稍后登记。
+    pub fn group_before(
+        &mut self,
+        first: crate::stage_compose::SystemGroup,
+        second: crate::stage_compose::SystemGroup,
+    ) {
+        self.composition.group_edges.push((first, second));
+    }
+
+    /// # 用途
+    /// 将 group 排在 predecessor 之后。
+    pub fn group_after(
+        &mut self,
+        group: crate::stage_compose::SystemGroup,
+        predecessor: crate::stage_compose::SystemGroup,
+    ) {
+        self.group_before(predecessor, group);
+    }
+    /// # 用途
+    /// 登记单位输入、bool 输出的条件 System，随后用组合将其绑定到分支。
+    pub fn add_condition<S: StageSystemBound + 'static>(
+        &mut self,
+        system: S,
+    ) -> Result<usize, InstallError<S>> {
+        Self::add_system_slot(self, system, true)
+    }
+
+    /// # 用途
+    /// 追加一个控制流组合；没有被组合引用的普通 System 仍自动排序。
+    pub fn compose(&mut self, step: crate::stage_compose::Step) {
+        self.composition.roots.push(step);
+    }
+
+    /// # 用途
+    /// 用登记槽添加顺序约束；顺序边不激活系统。
+    pub fn before(&mut self, first: usize, second: usize) {
+        self.composition.before.push((first, second));
+    }
+
+    /// # 用途
+    /// 让 system 在 predecessor 之后执行；等价于 before(predecessor, system)。
+    /// 只增加顺序约束，不激活未选中的分支。
+    pub fn after(&mut self, system: usize, predecessor: usize) {
+        self.before(predecessor, system);
+    }
+    /// # 用途
+    /// 采用显式控制图编排普通 System、条件和分支。
+    pub fn new_graph(id: StageId, executor: ExecutorId) -> Self {
+        let mut stage = Self::new(id, executor);
+        stage.graph = Some(crate::behavior::GraphStage::new(id, executor));
+        stage
+    }
+
+    /// # 用途
+    /// 装配本阶段的图模式。阶段安装后不交出图的所有权。
+    pub fn graph_config(&mut self) -> Option<&mut crate::behavior::GraphStage> {
+        self.graph.as_mut()
+    }
+    /// # 用途
+    /// 设置共享写的排序策略并使旧执行计划失效；在两次阶段运行之间调用。
+    pub fn set_write_policy(&mut self, policy: StageWritePolicy) {
+        self.set_write_policy_inner(policy)
+    }
+
     /// # 用途
     /// 在组装期安装一个阶段入口图；已有图时拒绝，不替换实例或清偿已发布状态。
     /// 入口图不得绑定帧间就绪队列；单位根可以从应用定时器取本次到期整批。
@@ -133,7 +356,7 @@ impl Stage {
     /// 是否实际并行由阶段准备基于真实原型与 Alter 目标计算的计划决定，不在此登记。
     /// 系统身份曾在本阶段使用（包括已注销）即返回错误且不加入；只追加，不复用空槽或热替换。
     /// 登记成功撤销排序缓存，前置拒绝不改变缓存；宿主仅在两次运行之间调用，不提供运行中请求队列。
-    /// 注销由 Stage 在静止点管理，先撤销缓存再消费状态；正常诊断也代表状态已消费。
+    /// 注销由 SystemStage 在静止点管理，先撤销缓存再消费状态；正常诊断也代表状态已消费。
     /// 注销槽仍占位但不再参与准备/排序/运行。
     pub fn add_system<S: StageSystemBound + 'static>(
         &mut self,

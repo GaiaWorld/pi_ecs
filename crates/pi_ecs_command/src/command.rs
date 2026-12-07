@@ -1,23 +1,8 @@
-//! World 拥有的类型化命令服务；后台结果、外部输入及定时命令共用入口。
+//! World 拥有的类型化即时命令队列。
 #[path = "command_inner.rs"]
 mod command_inner;
 use pi_ecs_types::error::EcsError;
 use std::sync::{Arc, Mutex, RwLock};
-/// 模拟时间，宿主推进；不是组件变化 ChangeTick。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct SimulationTick(
-    /// 非递减模拟步计数；定时轮精度为 1，一个单位映射一个模拟步，不读墙钟。
-    /// 库不隐式加一或回绕，调用者计算下一步时处理 u64 溢出。
-    pub u64,
-);
-/// 非拥有的延迟项取消凭据；到期变可见、取消或关闭后失效。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct TimerKey {
-    /// 所属服务/队列的校验身份，不允许外部构造。
-    pub(crate) owner: u128,
-    /// 队列内单调不复用的命令身份，耗尽拒绝接收，不借依赖槽代际回绕延长旧键有效性。
-    pub(crate) slot: u64,
-}
 /// 提交失败交还 payload，不静默丢失调用方所有权。
 pub struct CommandSendError<C> {
     /// 未登记/已关闭/容量或期限校验错误。
@@ -31,8 +16,6 @@ pub(crate) struct CommandEndpoint {
     pub(crate) control: Arc<CommandControl>,
     /// 仅创建句柄和登记时查目录；各类型队列独立锁定。
     pub(crate) queues: std::collections::HashMap<std::any::TypeId, QueueEntry>,
-    /// 新队列身份，单调不复用，耗尽拒绝登记。
-    pub(crate) next_queue: u64,
 }
 /// World 拥有的命令服务，具体存储可由资源承载，不让插件重复实现生命周期协议。
 pub struct CommandHub {
@@ -90,13 +73,6 @@ impl CommandHub {
     pub fn receiver<C: Send + 'static>(&mut self) -> Result<CommandReceiver<C>, EcsError> {
         self.receiver_inner::<C>()
     }
-    /// now 不得倒退；静止点推进每类型定时轮（精度 1，直接映射模拟步），直到 pop(now) 返回 None。
-    /// 不额外排序，不执行处理器；只移动槽键到就绪尾，不复制 payload，不再次检查队列满。
-    /// 就绪所需索引空间在接收命令时预留，库滚动可能逐步推进且内部仍可分配，OOM/panic 不承诺恢复。
-    /// 前置错误不改状态；开始跨队列推进后内部 panic 不回滚，Hub 可用性必须永久撤销。
-    pub fn advance(&mut self, now: SimulationTick) -> Result<(), EcsError> {
-        self.advance_inner(now)
-    }
 }
 /// 多生产者提交句柄。
 pub struct CommandSender<C: Send + 'static> {
@@ -111,23 +87,6 @@ impl<C: Send + 'static> CommandSender<C> {
         // 为全部未消费项预留就绪索引，再发布唯一 payload 与即时索引。
         // 正常拒绝不发布状态，解除短借后交还原输入；分配失败不保证恢复。
         self.send_inner(command)
-    }
-    /// command 从现在起由同一队列拥有，deadline 前不可消费；返回 TimerKey。
-    /// 到期只更新就绪状态/索引，不复制或重新入队，不再产生第二次入队容量失败。
-    /// 即时项不被未来定时项阻塞；deadline<=now 立即就绪，返回键不可再取消。
-    /// 未来项直接按 pi_cancel_timer::Timer::pop 顺序追加就绪尾，不额外排序，不承诺同截止接收顺序。
-    pub fn schedule_at(
-        &self,
-        deadline: SimulationTick,
-        command: C,
-    ) -> Result<TimerKey, CommandSendError<C>> {
-        self.schedule_inner(deadline, command)
-    }
-    /// key 必须属本队列；成功取消尚未可见项并普通 Drop payload。
-    /// 在队列锁内移出并释放名额；解除借用后才析构。
-    /// 已经可见/无效键返回 false，不撤回就绪命令；关闭返回错误。
-    pub fn cancel(&self, key: TimerKey) -> Result<bool, EcsError> {
-        self.cancel_inner(key)
     }
 }
 /// 唯一消费资格，不 Clone；注销只交还资格，不自动清空队列。
@@ -176,7 +135,7 @@ pub struct CommandBatch<'a, C: Send + 'static> {
 impl<C: Send + 'static> Iterator for CommandBatch<'_, C> {
     type Item = C;
     /// 返回即转移所有权并释放容量；后续处理失败不自动重新入队。
-    /// 关闭后返回 None；每次只在短借内移出一个值，新到期/发送项不越过本批上界。
+    /// 关闭后返回 None；每次只在短借内移出一个值，新发送项不越过本批上界。
     fn next(&mut self) -> Option<C> {
         self.next_inner()
     }
@@ -188,7 +147,7 @@ impl<C: Send + 'static> Drop for CommandReceiver<C> {
     }
 }
 // 广播订阅：多个独立游标读取 &C，全部消费且无借用后回收，需 C:Send+Sync。
-// 快照保存未消费游戏项及模拟定时项：独立 payload、顺序、deadline、就绪/取消状态与键分配状态。
+// 快照规划保存未消费的即时命令与顺序；应用定时状态独立保存。
 // 快照复制/恢复、消费资格重绑与广播接口延期；本轮不提供对应能力。
 // fory 为计划编解码选择，未引入依赖或验证版本；本地类型化命令不强制编解码。
 // 任意结构修改由普通命令处理系统在专门阶段执行，队列不授予 World 写权限，不设特殊结构命令队列。
@@ -197,7 +156,7 @@ impl<C: Send + 'static> Drop for CommandReceiver<C> {
 /// 每类型未消费 payload 的总数上限；不是字节预算，不包括 next 已转给用户的值。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommandCapacity {
-    /// 限制就绪+延迟命令总条数；满时立即交还输入，不阻塞或覆盖。
+    /// 限制未消费命令总条数；满时立即交还输入，不阻塞或覆盖。
     Bounded(
         /// 非零最大条数。
         std::num::NonZeroUsize,
@@ -206,16 +165,13 @@ pub enum CommandCapacity {
     Unbounded,
 }
 /// # 用途
-/// 生命周期读锁可共享；宿主独占推进时间或关闭。
+/// 生命周期读锁可共享；宿主独占关闭。
 pub(crate) struct CommandControl {
-    /// 服务非复用身份，与队列身份组合进 TimerKey.owner；不是内存地址。
-    pub(crate) identity: u64,
     pub(crate) lifecycle: RwLock<CommandLifecycle>,
 }
 
 pub(crate) struct CommandLifecycle {
     pub(crate) closed: bool,
-    pub(crate) now: SimulationTick,
 }
 /// # 用途
 /// 目录中的一个类型化队列及只处理索引/清理的擦除操作；不逐命令 Box<dyn Any>。
@@ -224,49 +180,30 @@ pub(crate) struct QueueEntry {
     pub(crate) receiver_claimed: fn(&dyn std::any::Any) -> bool,
     /// 唯一保存 Arc<CommandQueue<C>>，创建句柄时校验真实 C 后克隆该 Share。
     pub(crate) typed: Box<dyn std::any::Any + Send + Sync>,
-    /// 对 typed 执行已登记类型的到期索引迁移，不调用用户代码，不复制 payload。
-    pub(crate) advance: fn(&dyn std::any::Any, SimulationTick),
     /// 从 typed 移出并清空全部 payload，解除短借后才析构；禁止在借用中调用 C::drop。
     pub(crate) detach: fn(&dyn std::any::Any) -> Box<dyn std::any::Any + Send>,
 }
 /// # 用途
 /// 单类型队列句柄；固定控制与身份在短借外，payload 状态按操作短借。
 pub(crate) struct CommandQueue<C> {
-    /// 关闭/时钟与服务身份，晚存活句柄只保活它，不保活 World。
+    /// 关闭门禁，晚存活句柄只保活它，不保活 World。
     pub(crate) control: Arc<CommandControl>,
-    /// 服务内单调队列编号，组合形成 owner，拒绝跨类型/跨 Hub 取消键。
-    pub(crate) identity: u64,
     /// 固定容量策略，不因克隆 Sender 或更换 Receiver 改变。
     pub(crate) capacity: CommandCapacity,
     /// 每次操作短借；转交或析构 payload 前必须释放 guard，不持借用跨批次用户代码。
     pub(crate) state: Mutex<CommandQueueState<C>>,
 }
 /// # 用途
-/// payload 与两个索引；一份 payload 仅归 pending，ready/timer 只保存命令编号。
+/// 保存已接收的命令和批次边界。
 pub(crate) struct CommandQueueState<C> {
-    /// 命令编号不复用，取消/next 从此移出后释放容量；绝不留一份定时 payload 副本。
-    pub(crate) pending: std::collections::HashMap<u64, CommandEntry<C>>,
-    /// 按成为可见的顺序保存 (就绪序号,命令编号)，不被未来定时项阻塞。
-    pub(crate) ready: std::collections::VecDeque<(u64, u64)>,
-    /// 只保存命令编号，精度固定 1；256 首层槽、64 高层槽、3 高层，配置为内部索引选择。
-    /// 到期使用 pop 原顺序，无排序工作区；库内远期键迁移沿用依赖实现。
-    pub(crate) timer: pi_cancel_timer::Timer<u64, 256, 64, 3, 1>,
-    /// 下一命令编号，checked 分配，耗尽拒绝接收并交还输入，不回绕复用旧取消键。
-    pub(crate) next_command: u64,
-    /// 下一就绪序号；接收时检查未来全部 pending 显现仍可表示，advance 不二次耗尽。
+    /// FIFO；每个值与提交序号一起保存。
+    pub(crate) ready: std::collections::VecDeque<(u64, C)>,
+    /// 下一提交序号，同时是新批次的排他上界。
     pub(crate) next_ready: u64,
-    /// 一个 Receiver 独占资格，Drop 归还，不清空 pending；forget 只泄漏资格。
+    /// 一个 Receiver 独占资格，Drop 归还，不清空队列；forget 只泄漏资格。
     pub(crate) occupied: bool,
     /// 最近发行的接收编号；释放不倒退，耗尽拒绝新领取。
     pub(crate) last_receiver_claim: u64,
-}
-/// # 用途
-/// 唯一拥有 C 的未消费命令；到期只清 timer_key 并追加 ready，不再次接收或申请名额。
-pub(crate) struct CommandEntry<C> {
-    /// 接收后唯一 payload，移出前不能在索引回调复制或析构。
-    pub(crate) value: C,
-    /// 延迟且未可见时的依赖取消键；即时/已到期为 None，外部取消返回 false。
-    pub(crate) timer_key: Option<pi_slot_wheel::TimerKey>,
 }
 impl<C: Send + 'static> Clone for CommandSender<C> {
     /// # 用途

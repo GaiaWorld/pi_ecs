@@ -30,7 +30,6 @@ fn resolved() -> ResolvedAccess {
     }
 }
 
-
 fn value(component: u32, mode: AccessMode, variants: &[u16]) -> ResolvedValueAccess {
     ResolvedValueAccess {
         component: ComponentId(component),
@@ -191,8 +190,8 @@ fn resolved_conflicts_cover_ticks_global_streams_and_structure() {
     assert!(!writer.conflicts(&reader));
     reader.values = Box::new([value(1, AccessMode::Write, &[1])]);
     assert!(
-        writer.conflicts(&reader),
-        "potential Changed writes share one stream despite disjoint values"
+        !writer.conflicts(&reader),
+        "potential Changed writers can publish to one stream from disjoint values"
     );
     reader.values = Box::new([]);
     reader.observations = Box::new([(ComponentId(1), NoticeKind::Added)]);

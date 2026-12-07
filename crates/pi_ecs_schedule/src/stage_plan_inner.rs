@@ -24,7 +24,7 @@ impl StagePlan {
     ) -> super::OrderingRelation {
         let (forward, backward, excludes, both_structural) =
             Self::relation_flags(logical, _earlier, _later);
-        if both_structural || forward {
+        if (both_structural && excludes) || forward {
             super::OrderingRelation::EarlierFirst
         } else if backward {
             super::OrderingRelation::LaterFirst
@@ -33,6 +33,68 @@ impl StagePlan {
         } else {
             super::OrderingRelation::Independent
         }
+    }
+
+    fn structure_overlaps(
+        logical: &pi_ecs_core::access::OrderingArchetypes,
+        writer: &pi_ecs_core::access::OrderingAccess,
+        other: &pi_ecs_core::access::OrderingAccess,
+    ) -> bool {
+        use pi_ecs_core::access::StructuralAccess::{Alter, None};
+        let other_has_structure = !matches!(other.declaration.structure, None);
+        if !other_has_structure && other.sources.is_empty() && other.entities.is_empty() {
+            return other.declaration.reads_entities;
+        }
+        if logical.tables.len() != logical.components.len()
+            || (writer.sources.is_empty() && writer.targets.is_empty())
+        {
+            return true;
+        }
+        // A scan must see stable membership in its matching archetypes. A
+        // point lookup can observe a fresh target after location publication;
+        // only the source of a move can invalidate an outstanding reference.
+        if writer
+            .sources
+            .iter()
+            .chain(writer.targets.iter())
+            .any(|id| other.entities.contains(id))
+        {
+            return true;
+        }
+        if matches!(writer.declaration.structure, Alter { .. })
+            && writer.sources.iter().any(|id| other.sources.contains(id))
+        {
+            return true;
+        }
+        // Synthetic callers without physical layout metadata keep the old
+        // conservative fallbacks.
+        if logical.independent_components.is_none() {
+            return writer
+                .sources
+                .iter()
+                .chain(writer.targets.iter())
+                .any(|&a| {
+                    other
+                        .sources
+                        .iter()
+                        .chain(other.targets.iter())
+                        .chain(other.entities.iter())
+                        .any(|&b| {
+                            logical.tables[a] == logical.tables[b]
+                                || logical.components[a].iter().any(|id| {
+                                    logical.components[b].binary_search(id).is_ok()
+                                        && (other_has_structure
+                                            || other
+                                                .declaration
+                                                .components
+                                                .iter()
+                                                .any(|(component, _)| component == id)
+                                            || other.declaration.tick_reads.contains(id))
+                                })
+                        })
+                });
+        }
+        false
     }
 
     fn relation_flags(
@@ -103,7 +165,9 @@ impl StagePlan {
                 return true;
             }
             if matches!(w.structure, StructuralAccess::Insert { .. }) {
-                return StagePlan::insert_target_precedes_inner(writer, reader);
+                return overlaps(&writer.targets, &reader.entities)
+                    || (Self::structure_overlaps(logical, writer, reader)
+                        && StagePlan::insert_target_precedes_inner(writer, reader));
             }
             if let StructuralAccess::Alter { added, removed } = &w.structure {
                 let affected = |range: &[usize]| {
@@ -112,7 +176,7 @@ impl StagePlan {
                 if affected(&reader.entities) {
                     return true;
                 }
-                if affected(&reader.sources)
+                if overlaps(&writer.sources, &reader.sources)
                     && (r
                         .scope
                         .with
@@ -135,7 +199,9 @@ impl StagePlan {
         let excludes = |left: &OrderingAccess, right: &OrderingAccess| {
             let a = &left.declaration;
             let b = &right.declaration;
-            if writes_structure(left) || writes_structure(right) {
+            if (writes_structure(left) && Self::structure_overlaps(logical, left, right))
+                || (writes_structure(right) && Self::structure_overlaps(logical, right, left))
+            {
                 return true;
             }
             if a.resources.iter().any(|(id, mode)| {
@@ -186,9 +252,7 @@ impl StagePlan {
             let mut conflict = false;
             a.visit_notice_access(|x| {
                 b.visit_notice_access(|y| {
-                    conflict |= x.component == y.component
-                        && x.kind == y.kind
-                        && (x.mode == AccessMode::Write || y.mode == AccessMode::Write);
+                    conflict |= x.component == y.component && x.kind == y.kind && x.mode != y.mode;
                 })
             });
             conflict
@@ -201,11 +265,9 @@ impl StagePlan {
         let backward = _later
             .iter()
             .any(|b| _earlier.iter().any(|a| precedes(b, a)));
-        let excludes = _earlier.iter().any(writes_structure)
-            || _later.iter().any(writes_structure)
-            || _earlier
-                .iter()
-                .any(|a| _later.iter().any(|b| excludes(a, b)));
+        let excludes = _earlier
+            .iter()
+            .any(|a| _later.iter().any(|b| excludes(a, b)));
         (forward, backward, excludes, both_structural)
     }
 }
@@ -264,6 +326,40 @@ mod relation_tests {
     }
 
     #[test]
+    fn disjoint_publishers_share_a_wave_before_their_reader() {
+        use pi_ecs_core::access::{ResolvedAccess, ResolvedValueAccess};
+        use pi_ecs_types::entity::{ArchetypeId, TableId, VariantId};
+        let empty = || ResolvedAccess {
+            resources: Box::new([]),
+            multi_resources: Box::new([]),
+            observations: Box::new([]),
+            values: Box::new([]),
+            tick_reads: Box::new([]),
+            entities: Box::new([]),
+            structure: None,
+        };
+        let publisher = |variant| ResolvedAccess {
+            values: Box::new([ResolvedValueAccess {
+                component: ComponentId(1),
+                mode: AccessMode::Write,
+                archetypes: Box::new([ArchetypeId {
+                    table: TableId(0),
+                    variant: VariantId(variant),
+                }]),
+            }]),
+            ..empty()
+        };
+        let reader = ResolvedAccess {
+            observations: Box::new([(ComponentId(1), NoticeKind::Changed)]),
+            ..empty()
+        };
+        let plan = StagePlan::build(&[vec![publisher(0)], vec![publisher(1)], vec![reader]]);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(&*plan.waves[0].systems, &[0, 1]);
+        assert_eq!(&*plan.waves[1].systems, &[2]);
+    }
+
+    #[test]
     fn logical_alter_closure_revisits_earlier_rule_without_publishing_variants() {
         use pi_ecs_core::{
             component::{Component, PlainAccess, StoragePolicy},
@@ -279,10 +375,10 @@ mod relation_tests {
         }
         let mut world = World::new().unwrap();
         let a = world
-            .register_component::<A>(StoragePolicy::SparseOnly)
+            .register_component::<A>(StoragePolicy::IndependentOnly)
             .unwrap();
         let b = world
-            .register_component::<B>(StoragePolicy::SparseOnly)
+            .register_component::<B>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let add = |required: Box<[ComponentId]>, component| {
@@ -310,6 +406,8 @@ mod relation_tests {
 
     fn logical() -> OrderingArchetypes {
         OrderingArchetypes {
+            independent_components: None,
+            tables: Box::new([]),
             components: Box::new([
                 Box::new([ComponentId(1)]),
                 Box::new([ComponentId(1), ComponentId(2)]),
@@ -348,16 +446,18 @@ mod relation_tests {
         };
         let mut world = World::new().unwrap();
         let list = world
-            .register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+            .register_component::<EntityList<()>>(StoragePolicy::IndependentOnly)
             .unwrap();
         let other_list = world
-            .register_component::<EntityList<u32>>(StoragePolicy::SparseOnly)
+            .register_component::<EntityList<u32>>(StoragePolicy::IndependentOnly)
             .unwrap();
         let queue = world
-            .register_component::<EntityQueue<()>>(StoragePolicy::SparseOnly)
+            .register_component::<EntityQueue<()>>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let logical = OrderingArchetypes {
+            independent_components: None,
+            tables: Box::new([]),
             components: Box::new([Box::new([list, other_list, queue])]),
         };
         let mut writer = access();
@@ -474,6 +574,289 @@ mod relation_tests {
     }
 
     #[test]
+    fn append_only_insert_shares_table_with_lookup_but_not_scan() {
+        use pi_ecs_types::entity::{PartitionId, TableId};
+        let logical = OrderingArchetypes {
+            tables: Box::new([TableId(0)]),
+            independent_components: Some(Box::new([])),
+            components: Box::new([Box::new([ComponentId(1)])]),
+        };
+        let insert = || {
+            let mut entry = access();
+            entry.sources = Box::new([]);
+            entry.targets = Box::new([0]);
+            entry.declaration.structure = StructuralAccess::Insert {
+                components: Box::new([ComponentId(1)]),
+                partition: PartitionId(0),
+            };
+            entry
+        };
+        let mut lookup = access();
+        lookup.declaration.components = Box::new([(ComponentId(1), AccessMode::Read)]);
+        assert!(matches!(
+            StagePlan::relation(&logical, &[insert()], &[lookup]),
+            OrderingRelation::Independent
+        ));
+        assert!(matches!(
+            StagePlan::relation(&logical, &[insert()], &[insert()]),
+            OrderingRelation::Independent
+        ));
+        let mut scan = access();
+        scan.entities = Box::new([0]);
+        assert!(matches!(
+            StagePlan::relation(&logical, &[scan], &[insert()]),
+            OrderingRelation::LaterFirst
+        ));
+        let ordered = StagePlan::build_ordering_with_policy(
+            &logical,
+            &[vec![insert()], vec![insert()]],
+            &[0, 1],
+            crate::stage::StageWritePolicy::Ordered,
+        );
+        assert_eq!(ordered.waves.len(), 2);
+    }
+
+    #[test]
+    fn stage_prepares_same_table_inserts_and_lookup_before_member_scan() {
+        use crate::{
+            executor::ExecutorId,
+            insert::Insert,
+            stage::{StageId, StageWritePolicy, SystemStage},
+            system::SystemId,
+            system_builder::SystemBuilder,
+        };
+        use pi_ecs_core::{
+            bundle::ComponentValue,
+            component::{Component, PlainAccess, StoragePolicy},
+            lookup::Lookup,
+            query::Query,
+            world::World,
+        };
+
+        struct Tag;
+        impl Component for Tag {
+            type Access = PlainAccess;
+        }
+
+        for (storage, physical_column) in [
+            (StoragePolicy::TableEligible, true),
+            (StoragePolicy::TableEligible, false),
+            (StoragePolicy::IndependentOnly, false),
+        ] {
+            let mut world = World::new().unwrap();
+            let tag = world.register_component::<Tag>(storage).unwrap();
+            if physical_column {
+                world.register_table(&[tag]).unwrap();
+            }
+            world.finish_registration().unwrap();
+
+            let mut stage = SystemStage::new(StageId(0), ExecutorId(0));
+            stage
+                .add_system(
+                    SystemBuilder::new(|_: Query<'_, &Tag>| {})
+                        .build(SystemId(0))
+                        .unwrap(),
+                )
+                .unwrap();
+            stage
+                .add_system(
+                    SystemBuilder::new(|_: Lookup<'_, &Tag>| {})
+                        .build(SystemId(1))
+                        .unwrap(),
+                )
+                .unwrap();
+            for id in [2, 3] {
+                stage
+                    .add_system(
+                        SystemBuilder::new(|_: Insert<'_, ComponentValue<Tag>>| {})
+                            .build(SystemId(id))
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+
+            let mut waves = |policy| {
+                stage.set_write_policy(policy);
+                world
+                    .schedule_scope(|world| {
+                        let prepared = stage.prepare(world)?;
+                        Ok(prepared
+                            .stage
+                            .ordering
+                            .as_ref()
+                            .unwrap()
+                            .waves
+                            .iter()
+                            .map(|wave| wave.systems.to_vec())
+                            .collect::<Vec<_>>())
+                    })
+                    .unwrap()
+            };
+            assert_eq!(
+                waves(StageWritePolicy::Concurrent),
+                [vec![1, 2, 3], vec![0]]
+            );
+            assert_eq!(
+                waves(StageWritePolicy::Ordered),
+                [vec![1, 2], vec![3], vec![0]]
+            );
+            for id in 0..4 {
+                stage.unregister_system(SystemId(id), &mut world).unwrap();
+            }
+            world.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn alter_shares_a_wave_with_target_lookup_but_not_source_lookup() {
+        use crate::{
+            executor::ExecutorId,
+            stage::{StageId, StageWritePolicy, SystemStage},
+            system::SystemId,
+            system_builder::SystemBuilder,
+        };
+        use pi_ecs_core::{
+            alter::QueryAlter,
+            bundle::ComponentValue,
+            component::{Component, PlainAccess, StoragePolicy},
+            lookup::Lookup,
+            query_filter::{With, Without},
+            world::World,
+        };
+        use pi_ecs_types::entity::Entity;
+        struct Added;
+        impl Component for Added {
+            type Access = PlainAccess;
+        }
+        let mut world = World::new().unwrap();
+        world
+            .register_component::<Added>(StoragePolicy::TableEligible)
+            .unwrap();
+        world.finish_registration().unwrap();
+        let mut stage = SystemStage::new(StageId(0), ExecutorId(0));
+        stage.set_write_policy(StageWritePolicy::Concurrent);
+        stage
+            .add_system(
+                SystemBuilder::new(|_: Lookup<'_, &Added>| {})
+                    .build(SystemId(0))
+                    .unwrap(),
+            )
+            .unwrap();
+        for id in [1, 2] {
+            stage
+                .add_system(
+                    SystemBuilder::new(
+                        |_: QueryAlter<'_, Entity, Without<Added>, ComponentValue<Added>>| {},
+                    )
+                    .build(SystemId(id))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        stage
+            .add_system(
+                SystemBuilder::new(|_: Lookup<'_, Entity, Without<Added>>| {})
+                    .build(SystemId(3))
+                    .unwrap(),
+            )
+            .unwrap();
+        stage
+            .add_system(
+                SystemBuilder::new(|_: pi_ecs_core::query::Query<'_, Entity, With<Added>>| {})
+                    .build(SystemId(4))
+                    .unwrap(),
+            )
+            .unwrap();
+        world
+            .schedule_scope(|world| {
+                let prepared = stage.prepare(world)?;
+                let waves = &prepared.stage.ordering.as_ref().unwrap().waves;
+                let wave = |id| {
+                    waves
+                        .iter()
+                        .position(|wave| wave.systems.contains(&id))
+                        .unwrap()
+                };
+                assert_eq!(wave(0), wave(1));
+                assert!(wave(1) < wave(2));
+                assert!(wave(2) < wave(4));
+                assert_ne!(wave(1), wave(3));
+                assert_ne!(wave(2), wave(3));
+                Ok(())
+            })
+            .unwrap();
+        for id in 0..5 {
+            stage.unregister_system(SystemId(id), &mut world).unwrap();
+        }
+        world.close().unwrap();
+    }
+
+    #[test]
+    fn structure_plan_excludes_shared_tables_and_backends_only() {
+        use pi_ecs_types::entity::TableId;
+        let logical = OrderingArchetypes {
+            independent_components: None,
+            tables: Box::new([TableId(0), TableId(1), TableId(0), TableId(2)]),
+            components: Box::new([
+                Box::new([ComponentId(1)]),
+                Box::new([ComponentId(2)]),
+                Box::new([ComponentId(1), ComponentId(3)]),
+                Box::new([ComponentId(1)]),
+            ]),
+        };
+        let insert = || {
+            let mut entry = access();
+            entry.sources = Box::new([]);
+            entry.targets = Box::new([0]);
+            entry.declaration.structure = StructuralAccess::Insert {
+                components: Box::new([ComponentId(1)]),
+                partition: pi_ecs_types::entity::PartitionId(0),
+            };
+            entry
+        };
+        let lookup = |source, component| {
+            let mut entry = access();
+            entry.sources = Box::new([source]);
+            entry.declaration.components = Box::new([(ComponentId(component), AccessMode::Read)]);
+            entry
+        };
+        for (source, component, independent) in [(1, 2, true), (2, 3, false), (3, 1, false)] {
+            let relation = StagePlan::relation(&logical, &[insert()], &[lookup(source, component)]);
+            assert_eq!(
+                matches!(relation, OrderingRelation::Independent),
+                independent
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_stage_serializes_disjoint_publishers_to_the_same_stream() {
+        use crate::stage::StageWritePolicy;
+        let publisher = |source| {
+            let mut entry = access();
+            entry.sources = Box::new([source]);
+            entry.declaration.components = Box::new([(ComponentId(1), AccessMode::Write)]);
+            vec![entry]
+        };
+        let access = [publisher(0), publisher(1)];
+        let concurrent = StagePlan::build_ordering_with_policy(
+            &logical(),
+            &access,
+            &[0, 1],
+            StageWritePolicy::Concurrent,
+        );
+        let ordered = StagePlan::build_ordering_with_policy(
+            &logical(),
+            &access,
+            &[0, 1],
+            StageWritePolicy::Ordered,
+        );
+        assert_eq!(&*concurrent.waves[0].systems, &[0, 1]);
+        assert_eq!(&*ordered.waves[0].systems, &[0]);
+        assert_eq!(&*ordered.waves[1].systems, &[1]);
+    }
+
+    #[test]
     fn ordering_relation_disjoint_ticks_slots_and_notice_streams() {
         let mut reader = access();
         let mut writer = access();
@@ -509,7 +892,7 @@ mod relation_tests {
             vec![(ComponentId(1), AccessMode::Write)].into_boxed_slice();
         assert!(matches!(
             StagePlan::relation(&logical(), &[first], &[second]),
-            OrderingRelation::EarlierFirst
+            OrderingRelation::Independent
         ));
         let mut reader = access();
         let mut writer = access();
@@ -716,17 +1099,16 @@ impl StagePlan {
         }
         let tables = world.table_layouts()?;
         let mut counts = vec![0usize; tables.len()];
-        let mut known = BTreeSet::new();
+        let mut known = vec![BTreeSet::new(); tables.len()];
         let mut combinations: Vec<Box<[ComponentId]>> = Vec::new();
+        let mut physical_tables = Vec::new();
         for archetype in world.archetypes()? {
-            counts[usize::from(archetype.table().table)] += 1;
-            let components: Box<[_]> = archetype
-                .components()
-                .iter()
-                .map(|entry| entry.component())
-                .collect();
-            known.insert(components.clone());
+            let table = usize::from(archetype.id().table);
+            counts[table] += 1;
+            let components: Box<[_]> = archetype.layout().component_ids().collect();
+            known[table].insert(components.clone());
             combinations.push(components);
+            physical_tables.push(archetype.id().table);
         }
         let mut alters = Vec::new();
         let mut inserts = Vec::new();
@@ -740,6 +1122,7 @@ impl StagePlan {
                 &mut counts,
                 &mut known,
                 &mut combinations,
+                &mut physical_tables,
             )?;
         }
         for declaration in &alters {
@@ -784,12 +1167,25 @@ impl StagePlan {
                     &mut counts,
                     &mut known,
                     &mut combinations,
+                    &mut physical_tables,
                 )?;
             }
             cursor += 1;
         }
+        let independent: BTreeSet<_> = combinations
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| {
+                world.component_info(id).is_some_and(|info| {
+                    info.storage_policy() == pi_ecs_core::component::StoragePolicy::IndependentOnly
+                })
+            })
+            .collect();
         Ok(OrderingArchetypes {
             components: combinations.into_boxed_slice(),
+            tables: physical_tables.into_boxed_slice(),
+            independent_components: Some(independent.into_iter().collect()),
         })
     }
 }
@@ -818,11 +1214,19 @@ impl StagePlan {
         _tables: &[pi_ecs_storage::table::TableLayout],
         _inserts: &[&[pi_ecs_core::component::ComponentId]],
         _counts: &mut [usize],
-        _known: &mut std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>,
+        _known: &mut [std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>],
         _combinations: &mut Vec<Box<[pi_ecs_core::component::ComponentId]>>,
+        physical_tables: &mut Vec<pi_ecs_types::entity::TableId>,
     ) -> Result<(), pi_ecs_types::error::EcsError> {
         for target in _inserts {
-            Self::insert_ordering_target(_tables, target, _counts, _known, _combinations)?;
+            Self::insert_ordering_target(
+                _tables,
+                target,
+                _counts,
+                _known,
+                _combinations,
+                physical_tables,
+            )?;
         }
         Ok(())
     }
@@ -831,24 +1235,25 @@ impl StagePlan {
         tables: &[pi_ecs_storage::table::TableLayout],
         target: &[pi_ecs_core::component::ComponentId],
         counts: &mut [usize],
-        known: &mut std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>,
+        known: &mut [std::collections::BTreeSet<Box<[pi_ecs_core::component::ComponentId]>>],
         combinations: &mut Vec<Box<[pi_ecs_core::component::ComponentId]>>,
+        physical_tables: &mut Vec<pi_ecs_types::entity::TableId>,
     ) -> Result<(), pi_ecs_types::error::EcsError> {
         use pi_ecs_types::error::{classified_error, ErrorKind};
-        if known.contains(target) {
-            return Ok(());
-        }
         let mut best = None;
         for table in tables {
             let columns = table.columns();
             if columns.iter().all(|id| target.binary_search(id).is_ok())
                 && best.is_none_or(|(_, size)| columns.len() > size)
             {
-                best = Some((usize::from(table.id().table), columns.len()));
+                best = Some((usize::from(table.id()), columns.len()));
             }
         }
         let (table, _) = best
             .ok_or_else(|| classified_error(ErrorKind::NotFound, "结构写潜在目标缺少基础 Table"))?;
+        if known[table].contains(target) {
+            return Ok(());
+        }
         if counts[table] >= usize::from(u16::MAX) {
             return Err(classified_error(
                 ErrorKind::ResourceExhausted,
@@ -857,18 +1262,88 @@ impl StagePlan {
         }
         counts[table] += 1;
         let target: Box<[_]> = target.into();
-        known.insert(target.clone());
+        known[table].insert(target.clone());
         combinations.push(target);
+        physical_tables.push(tables[table].id());
         Ok(())
     }
 
-    pub(super) fn build_ordering_inner(
+    pub(super) fn build_ordering_with_policy_inner(
         logical: &pi_ecs_core::access::OrderingArchetypes,
         _access: &[Vec<pi_ecs_core::access::OrderingAccess>],
         _slots: &[usize],
+        policy: crate::stage::StageWritePolicy,
     ) -> StagePlan {
         Self::graph_ordering(_slots, |earlier, later| {
-            Self::relation(logical, &_access[earlier], &_access[later])
+            Self::relation_with_policy_inner(logical, &_access[earlier], &_access[later], policy)
+        })
+    }
+
+    pub(super) fn relation_with_policy_inner(
+        logical: &pi_ecs_core::access::OrderingArchetypes,
+        left: &[pi_ecs_core::access::OrderingAccess],
+        right: &[pi_ecs_core::access::OrderingAccess],
+        policy: crate::stage::StageWritePolicy,
+    ) -> super::OrderingRelation {
+        let relation = Self::relation(logical, left, right);
+        if matches!(relation, super::OrderingRelation::Independent)
+            && policy == crate::stage::StageWritePolicy::Ordered
+            && (Self::shares_notice_publishers(left, right)
+                || Self::shares_structure_order(logical, left, right))
+        {
+            super::OrderingRelation::EarlierFirst
+        } else {
+            relation
+        }
+    }
+
+    fn shares_structure_order(
+        logical: &pi_ecs_core::access::OrderingArchetypes,
+        left: &[pi_ecs_core::access::OrderingAccess],
+        right: &[pi_ecs_core::access::OrderingAccess],
+    ) -> bool {
+        use pi_ecs_core::access::StructuralAccess::{Insert, None};
+        left.iter().any(|left| {
+            right.iter().any(|right| {
+                match (&left.declaration.structure, &right.declaration.structure) {
+                    (None, _) | (_, None) => return false,
+                    (Insert { partition: a, .. }, Insert { partition: b, .. }) if a == b => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                left.sources.iter().chain(left.targets.iter()).any(|&a| {
+                    logical.tables.get(a).is_some_and(|table| {
+                        right
+                            .sources
+                            .iter()
+                            .chain(right.targets.iter())
+                            .any(|&b| logical.tables.get(b) == Some(table))
+                    })
+                })
+            })
+        })
+    }
+
+    fn shares_notice_publishers(
+        left: &[pi_ecs_core::access::OrderingAccess],
+        right: &[pi_ecs_core::access::OrderingAccess],
+    ) -> bool {
+        use pi_ecs_core::access::AccessMode;
+        left.iter().any(|left| {
+            right.iter().any(|right| {
+                let mut shared = false;
+                left.declaration.visit_notice_access(|a| {
+                    if a.mode == AccessMode::Write {
+                        right.declaration.visit_notice_access(|b| {
+                            shared |= b.mode == AccessMode::Write
+                                && a.component == b.component
+                                && a.kind == b.kind;
+                        });
+                    }
+                });
+                shared
+            })
         })
     }
 

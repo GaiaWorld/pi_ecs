@@ -43,11 +43,11 @@ pub struct ComponentQueryState {
     /// 可选默认来源类型；OrDefault 系列声明组件 T 的可选读，不额外登记默认值访问权限。
     pub(crate) default_type: Option<TypeId>,
 }
-/// 单组件长期 fetch 状态；直接保存列/稀疏容器地址，不经统一缓存表、槽号或包装往返。
+/// 单组件长期 fetch 状态；直接保存列/独立存储容器地址，不经统一缓存表、槽号或包装往返。
 pub struct ComponentQueryFetchState {
     /// 本原型组件来源，None 表示可选缺失。
-    pub(crate) source: Option<crate::archetype::ComponentSource>,
-    /// 直接区分缺失、列地址和稀疏地址；World 身份由所属 QueryState 核对。
+    pub(crate) source: Option<crate::archetype::ComponentStorage>,
+    /// 直接区分缺失、列地址和独立存储地址；World 身份由所属 QueryState 核对。
     pub(crate) storage: ComponentStorageBinding,
 }
 /// # 用途
@@ -79,6 +79,7 @@ pub struct ComponentFetch<'w, Q, C: Component> {
 /// 本次后端视图；可重复共享描述，不可重复兑现同一个值的写引用。
 /// 生命周期来源于原授权保护的后端；self 短借或 Drop 不改变派生单槽结果寿命。
 pub(crate) enum ComponentView<'w> {
+    ArchetypeColumn(pi_ecs_storage::column::ColumnView<'w>),
     /// 当前范围无该组件；Option 返回 None，默认查询使用已绑定 default。
     Missing,
     /// 表列内部可变后端，仅按目标 table_row 形成引用。
@@ -86,10 +87,10 @@ pub(crate) enum ComponentView<'w> {
         /// 与原授权等长的后端共享描述，不重借整个列为 &mut。
         pi_ecs_storage::column::ColumnView<'w>,
     ),
-    /// 稀疏后端，按完整 Entity 校验 owner 后定位单槽。
-    Sparse(
+    /// 独立存储后端，按完整 Entity 校验 owner 后定位单槽。
+    Independent(
         /// 域目录/owner 冻结，值和 tick 经单槽内部可变入口访问。
-        pi_ecs_storage::sparse_set::SparseView<'w>,
+        pi_ecs_storage::independent_storage::IndependentView<'w>,
     ),
 }
 /// # 用途
@@ -99,7 +100,7 @@ pub struct PresenceFetch<'w, C: Component> {
     pub(crate) access: crate::query_fetch::FetchAccess<'w>,
     /// Uniform 必须对所有变体有相同存在性，其他情况为单原型范围。
     pub(crate) scope: crate::query_fetch::FetchScope,
-    /// 由已绑定长期来源判定，不按实体搜索稀疏存储。
+    /// 由已绑定长期来源判定，不按实体搜索独立存储。
     pub(crate) present: bool,
     /// 已登记真实组件类型；不持 C 值。
     pub(crate) marker: PhantomData<fn() -> C>,
@@ -113,7 +114,7 @@ pub struct MetadataFetch<'w, Q> {
     /// 真实匹配范围，不以基础原型代表全表。
     pub(crate) scope: crate::query_fetch::FetchScope,
     /// 仅原型声明结果需要，按实际实体原型身份读取冻结声明；其他项为 None。
-    pub(crate) archetypes: Option<&'w [crate::archetype::Archetype]>,
+    pub(crate) archetypes: Option<&'w pi_ecs_storage::storage::WorldStorage>,
     /// 结果形状标记，不保存临时结果。
     pub(crate) marker: PhantomData<fn() -> Q>,
 }
@@ -156,6 +157,7 @@ impl crate::world::World {
 /// # 用途
 /// 单组件 fetch 字段的直接存储来源；非拥有地址不保活 World，不缓存值/tick 缓冲。
 pub(crate) enum ComponentStorageBinding {
+    ArchetypeColumn(std::ptr::NonNull<pi_ecs_storage::column::Column>),
     /// 已绑定且本原型不含组件，可选取值 None；默认项另用已校验默认来源。
     Missing,
     /// 直接指向固定列容器；所属 Table 由获取计划的范围核验。
@@ -163,10 +165,10 @@ pub(crate) enum ComponentStorageBinding {
         /// 从存储后端稳定根导出的 Column 地址，不从临时 &mut 派生。
         std::ptr::NonNull<pi_ecs_storage::column::Column>,
     ),
-    /// 直接指向全 World 单组件稀疏容器，按完整 Entity 校验 owner。
-    Sparse(
-        /// 固定 SparseSetStorage 地址，不指向可增长缓冲。
-        std::ptr::NonNull<pi_ecs_storage::sparse_set::SparseSetStorage>,
+    /// 直接指向全 World 单组件独立存储容器，按完整 Entity 校验 owner。
+    Independent(
+        /// 固定 IndependentStorage 地址，不指向可增长缓冲。
+        std::ptr::NonNull<pi_ecs_storage::independent_storage::IndependentStorage>,
     ),
 }
 
@@ -178,11 +180,14 @@ impl<'w, Q, C: Component> ComponentFetch<'w, Q, C> {
     /// 包装本身不标记、不取新 tick、不改 added；实际变化沿普通 Mut/内置对象既有标记规则发生。
     /// # Safety
     /// ticks 的唯一性覆盖 'w，不能在此前保留同槽 tick 读引用；调用方只对唯一活写结果消费一次。
-    pub(crate) unsafe fn change_marker(
+    pub(crate) unsafe fn change_marker<'a>(
         &self,
         entity: &crate::query_fetch::FetchEntity,
-        ticks: pi_ecs_types::change_detection::ComponentTicksMut<'w>,
-    ) -> crate::change_detection::ChangeMarker<'w> {
+        ticks: pi_ecs_types::change_detection::ComponentTicksMut<'a>,
+    ) -> crate::change_detection::ChangeMarker<'a>
+    where
+        'w: 'a,
+    {
         self.change_marker_inner(entity, ticks)
     }
 }

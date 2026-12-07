@@ -5,7 +5,7 @@ use pi_ecs_schedule::{
     inter_frame::SystemFlow,
     resource_param::{Res, ResMut},
     schedule::Schedule,
-    stage::{Stage, StageId},
+    stage::{SystemStage, StageId},
     system::{PortFunction, PortSignature, SharedInput, SystemId, UnitInput},
     system_builder::SystemBuilder,
 };
@@ -58,7 +58,7 @@ fn schedule_runs_whole_due_batch_before_its_stage_and_reuses_entry_on_repeat() {
     let executor = schedule
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
-    let mut stage = Stage::new(StageId(1), executor);
+    let mut stage = SystemStage::new(StageId(1), executor);
     let mut flow = SystemFlow::new();
     flow.register::<(), _, _>(
         SystemBuilder::<_, PortSignature<ResMut<'static, Timers>>>::new(PortFunction::<
@@ -169,10 +169,10 @@ fn dispatch_barrier_routes_removed_then_propagates_output_and_added() {
     }
     let mut world = World::new().unwrap();
     let first_id = world
-        .register_component::<First>(StoragePolicy::SparseOnly)
+        .register_component::<First>(StoragePolicy::IndependentOnly)
         .unwrap();
     let second_id = world
-        .register_component::<Second>(StoragePolicy::SparseOnly)
+        .register_component::<Second>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let mut flow = SystemFlow::new();

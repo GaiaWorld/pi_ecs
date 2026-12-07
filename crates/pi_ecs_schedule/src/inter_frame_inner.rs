@@ -14,7 +14,7 @@ fn schedule_unregister_stops_world_on_entry_configuration_drop_panic() {
     use crate::{
         executor::{ExecutionMode, Executor},
         schedule::Schedule,
-        stage::{Stage, StageId},
+        stage::{SystemStage, StageId},
         system_builder::SystemBuilder,
     };
     use std::{cell::Cell, rc::Rc};
@@ -36,7 +36,7 @@ fn schedule_unregister_stops_world_on_entry_configuration_drop_panic() {
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
     schedule
-        .add_stage(Stage::new(StageId(0), executor))
+        .add_stage(SystemStage::new(StageId(0), executor))
         .unwrap();
     let drops = Rc::new(Cell::new(0));
     let mut flow = SystemFlow::new();
@@ -53,7 +53,7 @@ fn schedule_unregister_stops_world_on_entry_configuration_drop_panic() {
             system: Box::new(system),
         });
     }
-    schedule.stages[0].entry_flow = Some(flow);
+    schedule.stages[0].system_stage_mut().unwrap().entry_flow = Some(flow);
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         schedule.unregister(&mut world)
     }))
@@ -64,8 +64,8 @@ fn schedule_unregister_stops_world_on_entry_configuration_drop_panic() {
     );
     assert!(world.is_stopped());
     assert_eq!(drops.get(), 1);
-    assert!(schedule.stages[0].entry_flow.is_some());
-    let flow = schedule.stages[0].entry_flow.as_ref().unwrap();
+    assert!(schedule.stages[0].system_stage_mut().unwrap().entry_flow.is_some());
+    let flow = schedule.stages[0].system_stage_mut().unwrap().entry_flow.as_ref().unwrap();
     assert!(flow.validate_stage_install().is_err());
     let mut other = World::new().unwrap();
     other.finish_registration().unwrap();
@@ -75,13 +75,13 @@ fn schedule_unregister_stops_world_on_entry_configuration_drop_panic() {
     other.close().unwrap();
     schedule.unregister(&mut world).unwrap();
     assert_eq!(drops.get(), 2);
-    assert!(schedule.stages[0].entry_flow.is_none());
+    assert!(schedule.stages[0].system_stage_mut().unwrap().entry_flow.is_none());
     world.close().unwrap();
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
-fn check_stage_batch_registration(stage: &mut crate::stage::Stage) -> Result<(), EcsError> {
+fn check_stage_batch_registration(stage: &mut crate::stage::SystemStage) -> Result<(), EcsError> {
     use crate::{
         resource_param::ResMut,
         system::{PortFunction, PortSignature, SharedInput, UnitInput},

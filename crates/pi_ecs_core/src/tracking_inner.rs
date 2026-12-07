@@ -16,10 +16,10 @@ mod rc_tracking_tests {
     }
 
     #[test]
-    fn rc_tracking_exhaustion_stops_a_running_world_and_keeps_the_diagnostic() {
+    fn rc_tracking_enable_wraps_in_running_world() {
         let mut world = World::new().unwrap();
         let component = world
-            .register_component::<First>(StoragePolicy::SparseOnly)
+            .register_component::<First>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let _ = world.tracking.queries.insert(
@@ -30,19 +30,18 @@ mod rc_tracking_tests {
             }]
             .into_boxed_slice(),
         );
-        world.change_tick = u32::MAX;
-        let result = world.schedule_scope(World::apply_tracking);
-        assert!(world.is_stopped());
-        assert_eq!(world.read_change_tick().get(), u32::MAX);
+        world.change_tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MAX);
+        world.schedule_scope(World::apply_tracking).unwrap();
+        assert!(!world.is_stopped());
+        assert_eq!(world.read_change_tick().get(), 1);
         assert!(
-            !world
+            world
                 .registry
                 .component(component)
                 .unwrap()
                 .tracking
                 .added_tick
         );
-        assert!(format!("{:?}", result.unwrap_err()).contains("追踪维护时钟耗尽"));
         world.close().unwrap();
     }
 
@@ -52,7 +51,7 @@ mod rc_tracking_tests {
         let mut world = World::new().unwrap();
         assert!(world.apply_tracking().is_err());
         let component = world
-            .register_component::<First>(StoragePolicy::SparseOnly)
+            .register_component::<First>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let registration = world.tracking.queries.insert(
@@ -63,23 +62,12 @@ mod rc_tracking_tests {
             }]
             .into_boxed_slice(),
         );
-        world.change_tick = u32::MAX;
-        assert!(world.apply_tracking().is_err());
-        assert_eq!(world.change_tick, u32::MAX);
-        assert!(
-            !world
-                .registry
-                .component(component)
-                .unwrap()
-                .tracking
-                .added_tick
-        );
-        world.change_tick = 1;
+        world.change_tick = crate::change_detection::ChangeTick::INITIAL;
         let storage = world.storage.take().unwrap();
         world.storage =
             Some(pi_ecs_storage::storage::WorldStorage::new(Box::new([]), Box::new([])).unwrap());
         assert!(world.apply_tracking().is_err());
-        assert_eq!(world.change_tick, 1);
+        assert_eq!(world.change_tick.get(), 1);
         assert!(
             !world
                 .registry
@@ -91,11 +79,11 @@ mod rc_tracking_tests {
         world.storage = Some(storage);
         world.apply_tracking().unwrap();
         let enabled = world.read_change_tick();
-        world.change_tick = u32::MAX;
+        world.change_tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MAX);
         world.apply_tracking().unwrap();
         world.tracking.queries.remove(registration).unwrap();
         world.apply_tracking().unwrap();
-        assert_eq!(world.change_tick, u32::MAX);
+        assert_eq!(world.change_tick.get(), u32::MAX);
         assert!(
             !world
                 .registry
@@ -123,7 +111,7 @@ mod rc_tracking_tests {
     fn rc_tracking_unions_independent_demands_and_restarts_without_notices_enabling_ticks() {
         let mut world = World::new().unwrap();
         let first = world
-            .register_component::<First>(StoragePolicy::SparseOnly)
+            .register_component::<First>(StoragePolicy::IndependentOnly)
             .unwrap();
         let second = world
             .register_component::<Second>(StoragePolicy::TableEligible)
@@ -220,7 +208,13 @@ impl crate::world::World {
         {
             return Err(invalid());
         }
-        if !self.access.mode.transition(previous, AccessMode::Maintaining) { return Err(invalid()); }
+        if !self
+            .access
+            .mode
+            .transition(previous, AccessMode::Maintaining)
+        {
+            return Err(invalid());
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut demands = vec![TrackingDemand::default(); self.registry.components.len()];
             for (_, query) in self.tracking.queries.iter() {
@@ -234,7 +228,7 @@ impl crate::world::World {
             }
             for (_, subscription) in self.notifications.subscriptions.iter() {
                 let target = demands
-                    .get_mut(subscription.stream.0 .0 as usize)
+                    .get_mut(subscription.stream.0.0 as usize)
                     .ok_or_else(invalid)?;
                 match subscription.stream.1 {
                     crate::notification::NoticeKind::Added => target.added_notice = true,
@@ -256,22 +250,15 @@ impl crate::world::World {
                     });
                 }
             }
+            if enabling {
+                unsafe { Self::maintain_change_ticks(self) };
+            }
             let next = if enabling {
-                self.change_tick.checked_add(1).ok_or_else(|| {
-                    if matches!(previous, AccessMode::Running) {
-                        self.access.mode.set(AccessMode::Stopped);
-                    }
-                    pi_ecs_types::error::classified_error(
-                        pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                        "追踪维护时钟耗尽",
-                    )
-                })?
+                self.change_tick.next()
             } else {
                 self.change_tick
             };
-            let tick = crate::change_detection::ChangeTick::new(
-                std::num::NonZeroU32::new(next).expect("World 时钟非零"),
-            );
+            let tick = next;
             if !targets.is_empty() {
                 self.storage
                     .as_mut()

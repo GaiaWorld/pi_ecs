@@ -31,10 +31,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
                 ));
             }
             let acquired = {
-                let mut store = _value
-                    .entities
-                    .try_borrow_mut()
-                    .unwrap_or_else(|_| invariant_failure(_value.access));
+                let store = _value.entities;
                 if !matches!(store.counts(_target.entity), Some((strong, _)) if strong > 0) {
                     invariant_failure(_value.access);
                 }
@@ -48,11 +45,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesMut<'_, 'w, N, T> {
             }
             let old = std::mem::replace(&mut _value.value.entities[_index], _target.entity);
             if old != Entity::default() {
-                let released = _value
-                    .entities
-                    .try_borrow_mut()
-                    .unwrap_or_else(|_| invariant_failure(_value.access))
-                    .release_weak(old);
+                let released = _value.entities.release_weak(old);
                 match released {
                     Ok(true) => {
                         _value.pending_destruction.reclamation.push(old);
@@ -138,10 +131,7 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T> {
                 return Ok(None);
             }
             let acquired = {
-                let mut store = _v
-                    .entities
-                    .try_borrow_mut()
-                    .unwrap_or_else(|_| invariant_failure(_v.access));
+                let store = _v.entities;
                 match store.counts(entity) {
                     Some((_, 0)) | None => invariant_failure(_v.access),
                     Some((0, _)) => return Ok(None),
@@ -149,10 +139,11 @@ impl<'w, const N: usize, T> crate::owned_entity::WeakEntitiesRef<'_, 'w, N, T> {
                 }
             };
             if let Err(error) = acquired {
-                if *error.current_context() == pi_ecs_types::error::ErrorKind::ResourceExhausted {
-                    return Err(error);
+                match *error.current_context() {
+                    pi_ecs_types::error::ErrorKind::InvalidState => return Ok(None),
+                    pi_ecs_types::error::ErrorKind::ResourceExhausted => return Err(error),
+                    _ => invariant_failure(_v.access),
                 }
-                invariant_failure(_v.access);
             }
             Ok(Some(OwnedEntity {
                 entity,
@@ -205,11 +196,8 @@ impl<'w> OwnedEntity<'w> {
 impl<'w> OwnedEntity<'w> {
     pub(crate) fn drop_inner(value: &mut OwnedEntity<'w>) {
         {
-            let released = match value.entities.try_borrow_mut() {
-                Ok(mut entities) => entities.release_strong(value.entity),
-                Err(_) => invariant_failure(value.access),
-            };
-            // RefMut 已退出；仅归零转换负责登记，不在此物理销毁。
+            let released = value.entities.release_strong(value.entity);
+            // 仅完成归零转换的调用负责登记，不在此物理销毁。
             match released {
                 Ok(true) => value.pending_destruction.enqueue(value.entity),
                 Ok(false) => {}
@@ -223,14 +211,11 @@ impl<'w> OwnedEntity<'w> {
         value: &OwnedEntity<'w>,
     ) -> Result<OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
         {
-            use pi_ecs_types::error::{classified_error, ErrorKind};
+            use pi_ecs_types::error::{ErrorKind, classified_error};
             if value.access.is_stopped() {
                 return Err(classified_error(ErrorKind::InvalidState, "World 已停止"));
             }
-            let acquired = match value.entities.try_borrow_mut() {
-                Ok(mut entities) => entities.acquire_strong(value.entity),
-                Err(_) => invariant_failure(value.access),
-            };
+            let acquired = value.entities.acquire_strong(value.entity);
             if let Err(error) = acquired {
                 if *error.current_context() == ErrorKind::ResourceExhausted {
                     return Err(error);
@@ -279,7 +264,7 @@ mod owned_entity_batch {
     use super::*;
     use crate::{
         destruction::PendingDestruction,
-        entity_store::{EntityIdentityStore, EntityStore},
+        entity_store::EntityStore,
         world::{AccessMode, AccessState},
     };
     use pi_ecs_types::entity::{AllocationDomain, EntityLocation};
@@ -288,14 +273,14 @@ mod owned_entity_batch {
     // 字段级合法夹具：分配产生初始 strong=1，该责任直接交给 OwnedEntity。
     // 无组件/节点/业务值；所有字段正常析构，不进入尚未实现的 World::Drop。
     struct Fields {
-        entities: EntityIdentityStore,
+        entities: EntityStore,
         pending: PendingDestruction,
         access: AccessState,
     }
     impl Fields {
         fn new() -> Self {
             Self {
-                entities: EntityStore::new(1).unwrap().into(),
+                entities: EntityStore::new(1).unwrap(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
@@ -306,7 +291,6 @@ mod owned_entity_batch {
         fn allocate(&self) -> OwnedEntity<'_> {
             let entity = self
                 .entities
-                .borrow_mut()
                 .allocate(
                     AllocationDomain(0),
                     EntityLocation::from_parts(
@@ -397,13 +381,15 @@ mod owned_entity_batch {
         };
         let input = target.try_clone().unwrap();
         let rejected = view.replace(3, input).err().unwrap();
-        assert!(notices.components[0]
-            .changed
-            .as_ref()
-            .unwrap()
-            .borrow()
-            .headers
-            .is_empty());
+        assert!(
+            notices.components[0]
+                .changed
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .headers
+                .is_empty()
+        );
         let old = view.replace(0, rejected.value).ok().unwrap();
         let old = view.replace(0, old).ok().unwrap();
         drop(old);
@@ -454,11 +440,7 @@ mod owned_entity_batch {
             assert_eq!(header.tick, tick);
         }
         drop(stream);
-        assert!(!fields
-            .entities
-            .borrow_mut()
-            .release_weak(weak.entities[0])
-            .unwrap());
+        assert!(!fields.entities.release_weak(weak.entities[0]).unwrap());
         drop(OwnedEntity {
             entity: strong.entities[0],
             entities: &fields.entities,
@@ -482,7 +464,7 @@ mod owned_entity_batch {
             marker: std::marker::PhantomData,
         };
         if case.ends_with("zero") {
-            fields.entities.borrow_mut().release_strong(entity).unwrap();
+            fields.entities.release_strong(entity).unwrap();
         }
         if case.ends_with("invalid") {
             use pi_ecs_types::entity::{Key, KeyData};
@@ -508,11 +490,6 @@ mod owned_entity_batch {
             marked: false,
         };
         let input = fields.allocate();
-        let borrow = if case.ends_with("borrow") {
-            Some(fields.entities.borrow_mut())
-        } else {
-            None
-        };
         eprintln!("owned-array-ready:{case}");
         if case.starts_with("replace") {
             let _result = std::mem::ManuallyDrop::new(view.replace(0, input));
@@ -532,7 +509,6 @@ mod owned_entity_batch {
             std::process::exit(92);
         } else {
             let _result = std::mem::ManuallyDrop::new(view.get_owned(0));
-            let _ = borrow;
             std::process::exit(92);
         }
     }
@@ -543,12 +519,9 @@ mod owned_entity_batch {
         for case in [
             "read-zero",
             "read-invalid",
-            "read-borrow",
             "replace-zero",
             "replace-invalid",
-            "replace-borrow",
             "weak-missing",
-            "weak-borrow",
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact","owned_entity::owned_entity_inner::owned_entity_batch::owned_array_batch_invariant_abort_child","--nocapture"])
@@ -600,28 +573,20 @@ mod owned_entity_batch {
             marked: false,
         };
         assert!(view.replace_from(0, &foreign).is_err());
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .weak = u32::MAX;
+        unsafe { fields.entities.set_weak_for_test(entity, u32::MAX) };
         let error = view.replace_from(0, &owner).unwrap_err();
         assert_eq!(
             *error.current_context(),
             pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
         assert_eq!(view.get(0).unwrap(), Entity::default());
-        assert_eq!(fields.entities.borrow().counts(entity), Some((1, u32::MAX)));
+        assert_eq!(fields.entities.counts(entity), Some((1, u32::MAX)));
         assert!(!view.marked);
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .weak = 0;
+        unsafe { fields.entities.set_weak_for_test(entity, 0) };
         fields.access.mode.set(AccessMode::Stopped);
-        let borrow = fields.entities.borrow_mut();
         assert!(view.replace_from(0, &owner).is_err());
         assert!(view.upgrade(0).is_err());
         assert!(!view.marked);
-        drop(borrow);
         drop(view);
         assert_eq!(ticks.changed, tick);
         assert_eq!(ticks.added, tick);
@@ -644,26 +609,18 @@ mod owned_entity_batch {
         let rejected = view.replace(0, foreign).err().unwrap();
         assert!(!view.marked);
         drop(rejected);
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .strong = u32::MAX;
+        unsafe { fields.entities.set_strong_for_test(entity, u32::MAX) };
         let error = view.get_owned(0).err().unwrap();
         assert_eq!(
             *error.current_context(),
             pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
-        assert_eq!(fields.entities.borrow().counts(entity), Some((u32::MAX, 0)));
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .strong = 1;
+        assert_eq!(fields.entities.counts(entity), Some((u32::MAX, 0)));
+        unsafe { fields.entities.set_strong_for_test(entity, 1) };
         fields.access.mode.set(AccessMode::Stopped);
         let input = foreign_fields.allocate();
-        let borrow = fields.entities.borrow_mut();
         assert!(view.get_owned(0).is_err());
         let rejected = view.replace(0, input).err().unwrap();
-        drop(borrow);
         drop(rejected);
         assert!(!view.marked);
         drop(view);
@@ -674,7 +631,7 @@ mod owned_entity_batch {
             pending_destruction: &fields.pending,
             access: &fields.access,
         });
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
     }
 
     #[test]
@@ -712,18 +669,17 @@ mod owned_entity_batch {
         view.replace_from(0, &first).unwrap();
         assert_eq!(view.get(0).unwrap(), entity);
         let extra = view.upgrade(0).unwrap().unwrap();
-        assert_eq!(fields.entities.borrow().counts(entity), Some((2, 2)));
+        assert_eq!(fields.entities.counts(entity), Some((2, 2)));
         drop((first, extra));
         assert!(view.upgrade(0).unwrap().is_none());
-        fields.entities.borrow_mut().begin_destroy(entity).unwrap();
-        assert!(!fields.entities.borrow_mut().finish_destroy(entity).unwrap());
+        fields.entities.begin_destroy(entity).unwrap();
+        assert!(!fields.entities.finish_destroy(entity).unwrap());
         let next = fields.allocate();
         view.replace_from(0, &next).unwrap();
         assert!(fields.pending.reclamation.is_empty());
         view.replace_from(1, &next).unwrap();
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
         assert_eq!(fields.pending.reclamation.get(0), Some(&entity));
-        assert!(fields.entities.borrow_mut().remove(entity));
         drop(view);
         let shared = WeakEntitiesRef {
             value: &head,
@@ -734,7 +690,7 @@ mod owned_entity_batch {
         assert_eq!(shared.get(1).unwrap(), next.entity());
         drop(shared.upgrade(1).unwrap());
         for entity in head.entities {
-            assert!(!fields.entities.borrow_mut().release_weak(entity).unwrap());
+            assert!(!fields.entities.release_weak(entity).unwrap());
         }
         drop(next);
     }
@@ -774,14 +730,14 @@ mod owned_entity_batch {
         assert_eq!(returned.entity(), entity);
         assert_eq!(view.get(0).unwrap(), entity);
         let extra = view.get_owned(0).unwrap();
-        assert_eq!(fields.entities.borrow().counts(entity), Some((3, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((3, 0)));
         assert!(view.marked);
         assert!(fields.pending.pending.is_empty());
         drop(view);
         assert_eq!(ticks.added, original);
         assert_eq!(ticks.changed, changed);
         drop((returned, extra));
-        assert_eq!(fields.entities.borrow().counts(entity), Some((1, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((1, 0)));
         drop(OwnedEntity {
             entity: head.entities[0],
             entities: &fields.entities,
@@ -814,7 +770,7 @@ mod owned_entity_batch {
             assert!(view.get_owned(2).is_err());
             view.get_owned(0).unwrap()
         };
-        assert_eq!(fields.entities.borrow().counts(entity), Some((2, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((2, 0)));
         for entity in head.entities {
             drop(OwnedEntity {
                 entity,
@@ -823,9 +779,9 @@ mod owned_entity_batch {
                 access: &fields.access,
             });
         }
-        assert_eq!(fields.entities.borrow().counts(entity), Some((1, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((1, 0)));
         drop(acquired);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
         assert_eq!(fields.pending.pending.len(), 2);
     }
 
@@ -835,14 +791,12 @@ mod owned_entity_batch {
         let owned = fields.allocate();
         let entity = owned.entity();
         fields.access.mode.set(AccessMode::Stopped);
-        let borrow = fields.entities.borrow_mut();
         let error = owned.try_clone().err().expect("停止态须拒绝");
         assert_eq!(
             *error.current_context(),
             pi_ecs_types::error::ErrorKind::InvalidState
         );
-        assert_eq!(borrow.counts(entity), Some((1, 0)));
-        drop(borrow);
+        assert_eq!(fields.entities.counts(entity), Some((1, 0)));
         drop(owned);
         assert_eq!(fields.pending.pending.len(), 1);
     }
@@ -853,25 +807,16 @@ mod owned_entity_batch {
         let owned = fields.allocate();
         let entity = owned.entity();
         // 边界注入，避免执行 u32::MAX 次增持；测试结束还原注入的计数。
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .strong = u32::MAX;
+        unsafe { fields.entities.set_strong_for_test(entity, u32::MAX) };
         let error = owned.try_clone().err().expect("满额须拒绝");
         assert_eq!(
             *error.current_context(),
             pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
-        assert_eq!(fields.entities.borrow().counts(entity), Some((u32::MAX, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((u32::MAX, 0)));
         assert!(fields.pending.pending.is_empty());
-        assert!(matches!(
-            fields.access.mode.get(),
-            AccessMode::Idle
-        ));
-        fields.entities.borrow_mut().slots[0]
-            .get_mut(entity)
-            .unwrap()
-            .strong = 1;
+        assert!(matches!(fields.access.mode.get(), AccessMode::Idle));
+        unsafe { fields.entities.set_strong_for_test(entity, 1) };
         drop(owned);
         assert_eq!(fields.pending.pending.len(), 1);
     }
@@ -882,7 +827,7 @@ mod owned_entity_batch {
         let owned = fields.allocate();
         let entity = owned.entity();
         assert_eq!(owned.forget(), entity);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((1, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((1, 0)));
         assert!(fields.pending.pending.is_empty());
         // 接收 forget 交出的唯一责任，构造同域拥有值清偿；不是新增责任。
         let transferred = OwnedEntity {
@@ -892,7 +837,7 @@ mod owned_entity_batch {
             access: &fields.access,
         };
         drop(transferred);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
         assert_eq!(fields.pending.pending.len(), 1);
     }
 
@@ -925,11 +870,7 @@ mod owned_entity_batch {
         let fields = Fields::new();
         let mut owned = fields.allocate();
         if case.ends_with("zero") {
-            assert!(fields
-                .entities
-                .borrow_mut()
-                .release_strong(owned.entity())
-                .unwrap());
+            assert!(fields.entities.release_strong(owned.entity()).unwrap());
         } else if case.ends_with("invalid") {
             use pi_ecs_types::entity::{Key, KeyData};
             let data = owned.entity.data();
@@ -939,14 +880,7 @@ mod owned_entity_batch {
         if case == "clone-return" {
             clone_or_exit(&owned);
         }
-        if case.ends_with("borrow") {
-            let _borrow = fields.entities.borrow_mut();
-            if case.starts_with("clone") {
-                clone_or_exit(&owned);
-            } else {
-                drop(owned);
-            }
-        } else if case.starts_with("clone") {
+        if case.starts_with("clone") {
             clone_or_exit(&owned);
         } else {
             drop(owned);
@@ -1021,14 +955,7 @@ mod owned_entity_batch {
                 "{case}: 非目标退出不可代替 abort"
             );
         }
-        for case in [
-            "clone-zero",
-            "clone-invalid",
-            "clone-borrow",
-            "drop-zero",
-            "drop-invalid",
-            "drop-borrow",
-        ] {
+        for case in ["clone-zero", "clone-invalid", "drop-zero", "drop-invalid"] {
             let output = abort_child(case);
             assert!(
                 is_target_abort(output.status, control),
@@ -1051,12 +978,12 @@ mod owned_entity_batch {
             owned.pending_destruction
         ));
         assert!(std::ptr::eq(cloned.access, owned.access));
-        assert_eq!(fields.entities.borrow().counts(entity), Some((2, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((2, 0)));
         drop(owned);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((1, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((1, 0)));
         assert!(fields.pending.pending.is_empty());
         drop(cloned);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
         assert_eq!(fields.pending.pending.len(), 1);
     }
 
@@ -1067,12 +994,11 @@ mod owned_entity_batch {
         let entity = owned.entity();
         fields.access.mode.set(AccessMode::Stopped);
         drop(owned);
-        assert_eq!(fields.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(fields.entities.counts(entity), Some((0, 0)));
         assert_eq!(fields.pending.pending.len(), 1);
         assert_eq!(fields.pending.pending.get(0), Some(&entity));
         assert!(fields.pending.reclamation.is_empty());
-        assert!(fields.entities.borrow().locate(entity).is_some());
-        assert!(fields.entities.try_borrow_mut().is_ok());
+        assert!(fields.entities.locate(entity).is_some());
     }
 }
 
@@ -1096,10 +1022,7 @@ impl<'w, const N: usize, T> crate::owned_entity::StrongEntitiesMut<'_, 'w, N, T>
                 });
             }
             {
-                let store = _target
-                    .entities
-                    .try_borrow()
-                    .unwrap_or_else(|_| invariant_failure(_target.access));
+                let store = _target.entities;
                 for entity in [_target.value.entities[_index], _value.entity] {
                     if !matches!(store.counts(entity), Some((strong, _)) if strong > 0)
                         || store.locate(entity).is_none()

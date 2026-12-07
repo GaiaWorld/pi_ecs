@@ -54,7 +54,7 @@ fn release_members(
             continue;
         }
         let released = {
-            let mut store = entities.try_borrow_mut().unwrap_or_else(|_| failure());
+            let mut store = entities;
             if weak {
                 store.release_weak(entity)
             } else {

@@ -30,8 +30,8 @@ fn prepare_preserves_raw_allocation_error() {
     let mut column = Column::new(ComponentId(0), Layout::new::<u64>()).unwrap();
     let error = column.prepare(usize::MAX).unwrap_err();
     assert_eq!(
-        error.downcast_ref::<pi_arr::RawArrError>(),
-        Some(&pi_arr::RawArrError::IndexOverflow)
+        error.downcast_ref::<pi_ecs_storage::raw_arr::RawArrError>(),
+        Some(&pi_ecs_storage::raw_arr::RawArrError::IndexOverflow)
     );
     column.prepare(1).unwrap();
     let mut value = 73u64;

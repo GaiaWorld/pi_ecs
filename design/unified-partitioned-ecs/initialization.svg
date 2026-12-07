@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="780" height="610" viewBox="0 0 780 610" role="img" aria-labelledby="title desc">
   <title id="title">01　初始化：把应用装配到 Ready</title>
-  <desc id="desc">App::finish 是配置收束点；系统参数在首次阶段准备时初始化。 World::new → App::new(world)。默认单分区，App 持有这个 World。 登记组件与基础 Table。Position → TableEligible，并登记 [Position] 基础表。Velocity → SparseOnly；不需要预登记 [Position, Velocity] 原型。 Serial Executor → Stage → Schedule。可选插件即时 build；示例直接配置。登记 read_motion、seed_stationary、seed_moving，绑定 Frame 标签。 App::finish。执行插件 finish（如有），验证调度配置，冻结 World 登记。 Ready：等待宿主调用 App::run(frame)。此时没有执行系统，也没有发放系统 tick。</desc>
+  <desc id="desc">App::finish 是配置收束点；系统参数在首次阶段准备时初始化。 World::new → App::new(world)。默认单分区，App 持有这个 World。 登记组件与基础 Table。Position → TableEligible，并登记 [Position] 基础表。Velocity → IndependentOnly；不需要预登记 [Position, Velocity] 原型。 Serial Executor → Stage → Schedule。可选插件即时 build；示例直接配置。登记 read_motion、seed_stationary、seed_moving，绑定 Frame 标签。 App::finish。执行插件 finish（如有），验证调度配置，冻结 World 登记。 Ready：等待宿主调用 App::run(frame)。此时没有执行系统，也没有发放系统 tick。</desc>
   <defs>
     <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="strokeWidth"><path d="M0 0 L7 3.5 L0 7 Z" fill="#155e75"/></marker>
   </defs>
@@ -27,7 +27,7 @@
   <text x="61" y="266" text-anchor="middle" class="label">配置</text>
   <text x="113" y="248" class="heading">登记组件与基础 Table</text>
   <text x="113" y="270" class="detail">Position → TableEligible，并登记 [Position] 基础表。</text>
-  <text x="113" y="290" class="detail">Velocity → SparseOnly；不需要预登记 [Position, Velocity] 原型。</text>
+  <text x="113" y="290" class="detail">Velocity → IndependentOnly；不需要预登记 [Position, Velocity] 原型。</text>
   <path d="M61 373 V403" fill="none" stroke="#155e75" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="94" y="316" width="654" height="80" rx="12" fill="#ecfeff" stroke="#cbd5e1"/>
   <rect x="36" y="336" width="50" height="35" rx="10" fill="#155e75"/>

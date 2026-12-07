@@ -1,5 +1,25 @@
 //! 按流直接发布通知；旧值由调用方在静止点统一释放。
 
+impl<T> super::NoticeLock<T> {
+    pub(super) fn borrow_for_publish_inner(
+        &self,
+    ) -> (
+        std::sync::MutexGuard<'_, ()>,
+        std::sync::RwLockWriteGuard<'_, T>,
+    ) {
+        // The gate contains no data. Only the stream lock protects publication state.
+        let publisher = self
+            .publishers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = self
+            .stream
+            .try_write()
+            .unwrap_or_else(|_| std::panic::panic_any(super::NoticeWriteConflict));
+        (publisher, stream)
+    }
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
 fn notifications_allow_same_stream_readers_and_publish_to_other_streams() {
@@ -32,12 +52,11 @@ fn notifications_allow_same_stream_readers_and_publish_to_other_streams() {
                         .0,
                     0
                 );
-                assert!(notices.components[0]
-                    .changed
-                    .as_ref()
-                    .unwrap()
-                    .try_borrow_mut()
-                    .is_err());
+                let conflict = std::panic::catch_unwind(|| {
+                    notices.append_change(id, NoticeKind::Changed, Entity::default(), tick);
+                })
+                .unwrap_err();
+                assert!(conflict.is::<super::NoticeWriteConflict>());
                 notices.append_change(id, NoticeKind::Added, Entity::default(), tick);
             })
             .join()
@@ -49,6 +68,44 @@ fn notifications_allow_same_stream_readers_and_publish_to_other_streams() {
         );
     });
 }
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn concurrent_publishers_keep_every_notification_in_sequence() {
+    use pi_ecs_types::{
+        change_detection::ChangeTick,
+        entity::{Entity, KeyData},
+    };
+    use std::sync::Barrier;
+
+    let mut notices = Notifications {
+        subscriptions: pi_slotmap::SlotMap::with_key(),
+        components: Vec::new(),
+        layouts: vec![Some(std::alloc::Layout::new::<u32>())],
+        type_ids: vec![Some(std::any::TypeId::of::<u32>())],
+    };
+    let id = ComponentId(0);
+    let mut reader = notices.subscribe(id, NoticeKind::Changed).unwrap();
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for publisher in 0..4 {
+            let (notices, start) = (&notices, &start);
+            scope.spawn(move || {
+                start.wait();
+                for item in 0..256 {
+                    let entity = Entity::from(KeyData::new(publisher * 256 + item, 1));
+                    notices.append_change(id, NoticeKind::Changed, entity, ChangeTick::INITIAL);
+                }
+            });
+        }
+    });
+    let mut seen = std::collections::HashSet::new();
+    for (index, header) in notices.read(&mut reader).unwrap().enumerate() {
+        assert_eq!(header.sequence.0, index as u64);
+        assert!(seen.insert(header.entity));
+    }
+    assert_eq!(seen.len(), 1024);
+}
+
 #[cfg(test)]
 mod removed_lifecycle_batch {
     use super::*;
@@ -70,7 +127,7 @@ mod removed_lifecycle_batch {
                 binding,
                 entities,
                 commands,
-                simulation_tick,
+
                 resources,
                 query_defaults,
                 multi_resources,
@@ -103,7 +160,7 @@ mod removed_lifecycle_batch {
         let id = world
             .0
             .registry
-            .register_component::<Counted>(crate::component::StoragePolicy::SparseOnly)
+            .register_component::<Counted>(crate::component::StoragePolicy::IndependentOnly)
             .unwrap();
         let info = world.0.registry.component(id).unwrap();
         let mut notices = Notifications {
@@ -115,11 +172,13 @@ mod removed_lifecycle_batch {
         let mut reader = notices.subscribe(id, NoticeKind::Removed).unwrap();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut source = ManuallyDrop::new(Counted(83, count.clone()));
-        assert!(notices
-            .append_removed(id, Default::default(), tick(), unsafe {
-                pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
-            })
-            .is_ok());
+        assert!(
+            notices
+                .append_removed(id, Default::default(), tick(), unsafe {
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                })
+                .is_ok()
+        );
         assert!(notices.read(&mut reader).is_err());
         assert!(!notices.is_empty(&reader).unwrap());
         {
@@ -212,7 +271,7 @@ mod removed_lifecycle_batch {
         let mut world = EmptyWorld::new();
         let id = world
             .0
-            .register_component::<EntityList<String>>(StoragePolicy::SparseOnly)
+            .register_component::<EntityList<String>>(StoragePolicy::IndependentOnly)
             .unwrap();
         let info = world.0.registry.component(id).unwrap();
         let mut notices = Notifications {
@@ -226,7 +285,6 @@ mod removed_lifecycle_batch {
         let entity = world
             .0
             .entities
-            .borrow_mut()
             .allocate(
                 pi_ecs_types::entity::AllocationDomain(0),
                 pi_ecs_types::entity::EntityLocation::from_parts(
@@ -268,14 +326,18 @@ mod removed_lifecycle_batch {
         .push_front(owner)
         .ok()
         .unwrap();
-        assert!(notices
-            .append_removed(id, entity, tick(), unsafe {
-                pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
-            })
-            .is_ok());
-        assert!(notices
-            .read_removed::<Counted>(&world.0, &mut first)
-            .is_err());
+        assert!(
+            notices
+                .append_removed(id, entity, tick(), unsafe {
+                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                })
+                .is_ok()
+        );
+        assert!(
+            notices
+                .read_removed::<Counted>(&world.0, &mut first)
+                .is_err()
+        );
         {
             let mut a = notices
                 .read_removed::<EntityList<String>>(&world.0, &mut first)
@@ -287,7 +349,7 @@ mod removed_lifecycle_batch {
                 .unwrap();
             let other = b.next().unwrap();
             assert_eq!(other.value.len(), 1);
-            assert_eq!(world.0.entities.borrow().counts(entity), Some((1, 0)));
+            assert_eq!(world.0.entities.counts(entity), Some((1, 0)));
             // 两个批次共享同一旧头；不制造无有效责任的 OwningPtr 来测试冲突。
         }
         let released = unsafe { notices.reclaim_removed_raw() };
@@ -304,9 +366,19 @@ mod removed_lifecycle_batch {
                 )
             };
         }
-        assert_eq!(world.0.entities.borrow().counts(entity), Some((0, 0)));
+        assert_eq!(world.0.entities.counts(entity), Some((0, 0)));
         assert_eq!(world.0.pending_destruction.pending.len(), 1);
-        assert_eq!(world.0.entity_nodes.get::<EntityList<String>>().links.borrow().slots.len(), 0);
+        assert_eq!(
+            world
+                .0
+                .entity_nodes
+                .get::<EntityList<String>>()
+                .links
+                .borrow()
+                .slots
+                .len(),
+            0
+        );
         assert!(unsafe { notices.reclaim_removed_raw() }.is_empty());
         let stale = NoticeSubscription { id: first.id };
         notices.unsubscribe(first).unwrap();
@@ -339,7 +411,7 @@ mod removed_lifecycle_batch {
         let id = world
             .0
             .registry
-            .register_component::<PanicValue>(crate::component::StoragePolicy::SparseOnly)
+            .register_component::<PanicValue>(crate::component::StoragePolicy::IndependentOnly)
             .unwrap();
         let info = world.0.registry.component(id).unwrap();
         let mut notices = Notifications {
@@ -356,11 +428,13 @@ mod removed_lifecycle_batch {
                 fail,
                 calls: calls.clone(),
             });
-            assert!(notices
-                .append_removed(id, Default::default(), tick(), unsafe {
-                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
-                })
-                .is_ok());
+            assert!(
+                notices
+                    .append_removed(id, Default::default(), tick(), unsafe {
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                    })
+                    .is_ok()
+            );
         }
         notices.unsubscribe(reader).unwrap();
         let released = unsafe { notices.reclaim_removed_raw() };
@@ -414,11 +488,13 @@ mod removed_lifecycle_batch {
             .unwrap();
         for n in [17u64, 29] {
             let mut source = ManuallyDrop::new(n);
-            assert!(notices
-                .append_removed(ComponentId(0), Default::default(), tick(), unsafe {
-                    pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
-                })
-                .is_ok());
+            assert!(
+                notices
+                    .append_removed(ComponentId(0), Default::default(), tick(), unsafe {
+                        pi_ecs_storage::ptr::OwningPtr::from_raw(NonNull::from(&mut *source).cast())
+                    })
+                    .is_ok()
+            );
         }
         // 未读订阅各自保留责任，注销其中一个不替另一个消费。
         assert!(unsafe { notices.reclaim_removed_raw() }.is_empty());
@@ -541,9 +617,7 @@ impl Notifications {
         let Some(stream) = stream else {
             return;
         };
-        let mut stream = stream
-            .try_borrow_mut()
-            .unwrap_or_else(|_| std::panic::panic_any(super::NoticeWriteConflict));
+        let (_publisher, mut stream) = stream.borrow_for_publish();
         if stream.range.end.0 == u64::MAX {
             drop(stream);
             panic!("通知序号耗尽");
@@ -573,9 +647,7 @@ impl Notifications {
             .removed
             .as_ref()
             .expect("Removed 订阅必须有流");
-        let mut stream = stream
-            .try_borrow_mut()
-            .unwrap_or_else(|_| std::panic::panic_any(super::NoticeWriteConflict));
+        let (_publisher, mut stream) = stream.borrow_for_publish();
         // Exhaustion leaves the stream untouched and must not poison its lock.
         if stream.end().0 == u64::MAX {
             drop(stream);
@@ -669,7 +741,7 @@ impl Notifications {
                 "通知订阅已失效",
             )
         })?;
-        let streams = &notifications.components[state.stream.0 .0 as usize];
+        let streams = &notifications.components[state.stream.0.0 as usize];
         let stream = match state.stream.1 {
             NoticeKind::Added => streams.added.as_ref(),
             NoticeKind::Changed => streams.changed.as_ref(),
@@ -677,7 +749,7 @@ impl Notifications {
                 return Err(error(
                     pi_ecs_types::error::ErrorKind::InvalidInput,
                     "Removed 必须类型化读取",
-                ))
+                ));
             }
         }
         .expect("订阅必须有流")
@@ -749,7 +821,7 @@ impl Notifications {
                 "通知订阅已失效",
             )
         })?;
-        let index = state.stream.0 .0 as usize;
+        let index = state.stream.0.0 as usize;
         if state.stream.1 != NoticeKind::Removed
             || notifications.type_ids.get(index).copied().flatten()
                 != Some(std::any::TypeId::of::<T>())
@@ -873,7 +945,7 @@ impl Notifications {
                 "通知订阅已失效",
             )
         })?;
-        let streams = &self.components[state.stream.0 .0 as usize];
+        let streams = &self.components[state.stream.0.0 as usize];
         let end = match state.stream.1 {
             NoticeKind::Added => streams
                 .added

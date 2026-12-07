@@ -157,7 +157,7 @@ where
     type Param = P;
 
     /// # 用途
-    /// 旧的单位调用入口不接受带端口适配器；登记在普通无数据流的 Stage 时须提前拒绝。
+    /// 旧的单位调用入口不接受带端口适配器；登记在普通无数据流的 SystemStage 时须提前拒绝。
     fn call<'run>(&mut self, item: P::Item<'run>) {
         Self::reject_legacy_call_inner(item)
     }
@@ -178,7 +178,7 @@ where
         self.call_with_ports_inner::<P>(input, item)
     }
 }
-/// 所属 Stage 内稳定系统身份，不使用函数地址作为身份；跨 Stage 定位需同时带阶段身份。
+/// 所属 SystemStage 内稳定系统身份，不使用函数地址作为身份；跨 SystemStage 定位需同时带阶段身份。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SystemId(
     /// 阶段局部编号；曾登记即永久保留历史记录，注销后不复用，不另设代际。
@@ -331,7 +331,7 @@ pub trait System: private::Sealed {
     /// registration 是所属 World 的阶段入口登记上下文，无系统参数或任务借用。
     /// 未初始化时消费配置并调用参数 initialize，一次成功后重复调用仅确认同一 World，不重复登记。
     /// 失败清理本实例本次部分登记并进入 InitializationFailed，不回滚其他成功系统；失败/注销实例拒绝。
-    /// 不绑定运行地址、不分配系统 tick、不执行用户函数；Stage 全部初始化成功后才开始 prepare。
+    /// 不绑定运行地址、不分配系统 tick、不执行用户函数；SystemStage 全部初始化成功后才开始 prepare。
     fn initialize(&mut self, registration: &mut ParamRegistration<'_>) -> Result<(), EcsError>;
     /// # 用途
     /// 阶段登记屏障之后刷新参数计划；world 属于已绑定 World，当前没有登记变更，不交付登记能力。
@@ -383,10 +383,10 @@ pub(crate) enum FunctionSystemState<P: SystemParam> {
 }
 /// 函数及参数长期状态；不保存本次 Query/Reader、组件引用或授权。
 pub struct FunctionSystem<F, P: SystemParam, Marker = P> {
-    /// 构造时冻结的唯一端口声明，用于组图、Stage 门禁与取参前检查。
+    /// 构造时冻结的唯一端口声明，用于组图、SystemStage 门禁与取参前检查。
     pub(crate) ports: SystemPorts,
     /// 最近全部参数同步成功的 (布局替换代次, World 原型总量)，None 为首次，失败不推进。
-    /// 启动前直接比较 World；与 Stage 排序快照职责独立，匹配同步不推进 last_run。
+    /// 启动前直接比较 World；与 SystemStage 排序快照职责独立，匹配同步不推进 last_run。
     pub(crate) matched_revision: Option<(u64, usize)>,
     /// 最近准备成功的完整声明；准备开始置 None，错误不保留旧授权，展开列表仅供排序。
     pub(crate) prepared_access: Option<pi_ecs_core::access::AccessTree>,
@@ -400,6 +400,7 @@ pub struct FunctionSystem<F, P: SystemParam, Marker = P> {
     pub(crate) state: FunctionSystemState<P>,
     /// 仅成功执行及完成提交后推进；None 表示尚未成功运行。
     pub(crate) last_run: Option<ChangeTick>,
+    pub(crate) last_run_maintenance_epoch: u64,
     // 使用 core::unsafe_world_cell 的统一句柄与 SystemSession；普通参数不持独立字段能力包。
     // panic 按 Rust 展开释放拥有型工作区；擦除存储仍须记录初始化责任，不另造通用恢复状态机。
 }

@@ -1,0 +1,12 @@
+[book]
+title = "pi_ecs 中文使用指南"
+language = "zh-CN"
+src = "src"
+
+[build]
+build-dir = "html"
+
+[output.html]
+
+[rust]
+edition = "2021"

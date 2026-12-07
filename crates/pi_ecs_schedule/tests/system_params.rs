@@ -3,7 +3,7 @@ use pi_ecs_schedule::{
     executor::{ExecutionMode, Executor},
     local::{Local, LocalConfig},
     schedule::Schedule,
-    stage::{Stage, StageId},
+    stage::{SystemStage, StageId},
     system::SystemId,
     system_builder::SystemBuilder,
 };
@@ -116,7 +116,7 @@ fn schedule_for(system: impl pi_ecs_schedule::stage::StageSystemBound + 'static)
     let executor = schedule
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
-    let mut stage = Stage::new(StageId(1), executor);
+    let mut stage = SystemStage::new(StageId(1), executor);
     stage.add_system(system).unwrap();
     schedule.add_stage(stage).unwrap();
     schedule
@@ -147,21 +147,29 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
     }
     let mut world = World::new().unwrap();
     world
-        .register_component::<Tag>(StoragePolicy::SparseOnly)
+        .register_component::<Tag>(StoragePolicy::IndependentOnly)
         .unwrap();
     world
-        .register_component::<Other>(StoragePolicy::SparseOnly)
+        .register_component::<Other>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let tagged = world
-        .insert(AllocationDomain(0), ComponentValue(Tag))
-        .unwrap()
-        .forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(Tag))?
+                .forget())
+        })
+        .unwrap();
     let valued = world
-        .insert(AllocationDomain(0), ComponentValue(Other(19)))
-        .unwrap()
-        .forget();
-    let excluded = world.insert(AllocationDomain(0), ()).unwrap().forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(Other(19)))?
+                .forget())
+        })
+        .unwrap();
+    let excluded = world
+        .entity_scope(|scope| Ok(scope.insert(AllocationDomain(0), ())?.forget()))
+        .unwrap();
     let called = Rc::new(RefCell::new(0));
     let seen = called.clone();
     let system = SystemBuilder::new(
@@ -185,7 +193,7 @@ fn query_tuple_runs_with_optional_data_and_or_filter() {
     // SAFETY: each successful insert explicitly transferred one release responsibility.
     unsafe {
         for entity in [tagged, valued, excluded] {
-            world.delete(entity).unwrap();
+            world.entity_scope(|scope| scope.delete(entity)).unwrap();
         }
     }
     world.close().unwrap();
@@ -272,8 +280,7 @@ fn param_set_query_and_lookup_share_a_value_without_sharing_a_live_borrow() {
     use pi_ecs_core::{
         bundle::ComponentValue,
         component::{Component, PlainAccess, StoragePolicy},
-        lookup::Lookup,
-        query::QueryMut,
+        query::{BatchQueryContext, Lookup, Query, QueryEntityContext},
     };
     use pi_ecs_schedule::{
         param_composition::{ParamSet, ParamSetItem},
@@ -284,34 +291,81 @@ fn param_set_query_and_lookup_share_a_value_without_sharing_a_live_borrow() {
     impl Component for Value {
         type Access = PlainAccess;
     }
-    type Write = QueryMut<'static, &'static mut Value>;
+    type Write = Query<'static, &'static mut Value>;
     type Read = Lookup<'static, &'static Value>;
     struct Step(Entity);
     impl SystemFunction<()> for Step {
         type Param = ParamSet<(Write, Read)>;
         fn call<'r>(&mut self, mut set: ParamSetItem<'r, 'r, Write, Read>) {
+            {
+                let write = set.p0();
+                let value: &Value = write.get(self.0).unwrap();
+                let [first, second] = write.get_many([self.0, self.0]).unwrap();
+                assert_eq!((value.0, first.0, second.0), (7, 7, 7));
+                assert_eq!(
+                    write
+                        .iter()
+                        .unwrap()
+                        .map(|value| value.0)
+                        .collect::<Vec<_>>(),
+                    [7]
+                );
+                assert_eq!(write.iter_many([self.0]).next().unwrap().unwrap().0, 7);
+            }
             set.p0().get_mut(self.0).unwrap().0 += 2;
             assert_eq!(set.p1().get(self.0).unwrap().0, 9);
             set.p0().get_mut(self.0).unwrap().0 *= 2;
             assert_eq!(set.p1().get(self.0).unwrap().0, 18);
+            let read = set.p1();
+            let [a, b] = read.get_many([self.0, self.0]).unwrap();
+            assert_eq!((a.0, b.0), (18, 18));
         }
     }
     let mut world = World::new().unwrap();
     world
-        .register_component::<Value>(StoragePolicy::SparseOnly)
+        .register_component::<Value>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let entity = world
-        .insert(AllocationDomain(0), ComponentValue(Value(7)))
-        .unwrap()
-        .forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(Value(7)))?
+                .forget())
+        })
+        .unwrap();
     run_once(
         &mut world,
         SystemBuilder::new(Step(entity)).build(SystemId(1)).unwrap(),
     );
+    struct WriteMany(Entity);
+    impl SystemFunction<()> for WriteMany {
+        type Param = Lookup<'static, &'static mut Value>;
+        fn call<'r>(&mut self, mut point: Lookup<'r, &'static mut Value>) {
+            let entity = self.0;
+            let duplicate = point.get_many_mut([entity, entity]).err().unwrap();
+            let context = duplicate.downcast_ref::<BatchQueryContext>().unwrap();
+            assert_eq!(context.index, 1);
+            assert!(
+                matches!(context.cause, QueryEntityContext::AliasedEntity(key) if key == entity)
+            );
+            {
+                let mut stream = point.iter_many_mut([entity, entity]);
+                stream.fetch_next().unwrap().unwrap().0 += 1;
+                stream.fetch_next().unwrap().unwrap().0 += 2;
+                assert!(stream.fetch_next().is_none());
+            }
+            assert_eq!(point.get_many_mut([entity]).unwrap()[0].0, 21);
+        }
+    }
+    run_once(
+        &mut world,
+        SystemBuilder::new(WriteMany(entity))
+            .build(SystemId(2))
+            .unwrap(),
+    );
     // SAFETY: insert transferred one release responsibility to this test.
     unsafe {
-        world.delete(entity).unwrap();
+        world.entity_scope(|scope| scope.delete(entity)).unwrap();
     }
     world.close().unwrap();
 }
@@ -382,7 +436,7 @@ fn scheduled_readers_keep_independent_cursors_for_the_same_stream() {
     }
     let mut world = World::new().unwrap();
     world
-        .register_component::<Tag>(StoragePolicy::SparseOnly)
+        .register_component::<Tag>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -400,16 +454,19 @@ fn scheduled_readers_keep_independent_cursors_for_the_same_stream() {
     );
     schedule.run(&mut world).unwrap();
     let entity = world
-        .insert(AllocationDomain(0), ComponentValue(Tag))
-        .unwrap()
-        .forget();
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(Tag))?
+                .forget())
+        })
+        .unwrap();
     schedule.run(&mut world).unwrap();
     schedule.run(&mut world).unwrap();
     schedule.unregister(&mut world).unwrap();
     assert_eq!(*seen.borrow(), [(0, 0), (1, 1), (0, 0)]);
     // SAFETY: insert transferred one release responsibility to this test.
     unsafe {
-        world.delete(entity).unwrap();
+        world.entity_scope(|scope| scope.delete(entity)).unwrap();
     }
     world.close().unwrap();
 }

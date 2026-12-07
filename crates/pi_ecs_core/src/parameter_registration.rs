@@ -24,8 +24,6 @@ pub struct ParameterRegistration<'a> {
 /// 可在不复制错误报告的情况下还原的登记故障。
 #[derive(Clone, Copy)]
 pub(crate) enum RegistrationFault {
-    /// 新生产者未发布，因为变化时钟耗尽。
-    ClockExhausted,
     /// 生产者已撤销，结构版本不能继续增长。
     StructureVersionExhausted,
 }
@@ -228,8 +226,8 @@ impl World {
     /// 唯一根 Running 的阶段首遍入口，须冻结、无活系统参数/通知批次，前置拒绝不调用 initialize。
     /// 保持 Running，不切 Idle/Maintaining；栈上能力覆盖全部活动系统初始化及本次失败清理。
     /// initialize 正常 Err 保留此前成功登记，不应用追踪/不派发；panic 由根守卫标停并传播。
-    /// 生产者时钟耗尽或回滚结构版本耗尽，使作用域退出时标停；回滚期间仍保持原授权。
-    /// 首个故障为时钟耗尽时优先报告该原因；若只在回滚时耗尽结构版本，保留 initialize 已返回的原错。
+    /// 回滚结构版本耗尽，使作用域退出时标停；回滚期间仍保持原授权。
+    /// 回滚结构版本耗尽时保留 initialize 已返回的原错误。
     /// initialize 不得吞掉错误后交出新责任；即使误报成功，仍返回记录的致命诊断。
     /// 返回不携带能力借用；全部成功后调用者结束作用域，再 apply_tracking 和 prepare。
     pub fn parameter_registration_scope<R>(

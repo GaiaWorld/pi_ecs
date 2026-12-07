@@ -57,9 +57,10 @@ impl<A: SequentialParam, B: SequentialParam> ParamSetItem<'_, '_, A, B> {
     /// 每次派生 Exclusive 子描述后调用 SequentialParam::rebind，再以短借 fetch。
     /// Alter 每次操作返回前已发布，切换/Drop/finish 不补提交；旧结果结束即释放物理视图。
     /// 仅长期稳定容器地址与已扫描结构进度可留存；新成员必须观察先前已发布的结构和通知。
-    /// rebind/fetch 失败直接 panic，由系统会话标停，不调用用户代码或继续切换。
+    /// rebind/fetch 发生在用户调用 p0/p1 时。失败直接 panic，不交付该成员，
+    /// 由系统会话标停；不继续切换或补跑 finish，也不回滚此前已发布的操作。
     ///
-    /// 先结束第一项结果，才可切换第二项；样例仅编译，不调用设计桩。
+    /// 先结束第一项结果，才可切换第二项；样例仅验证编译期短借用。
     /// ```no_run
     /// use pi_ecs_schedule::{param_composition::ParamSetItem, resource_param::ResMut};
     /// fn sequential(set: &mut ParamSetItem<'_, '_, ResMut<'static, u32>, ResMut<'static, u32>>) {
@@ -112,7 +113,7 @@ pub struct NamedParam<P: SystemParam, M: ParamView<P>>(
     std::marker::PhantomData<fn() -> (P, M)>,
 );
 // ParamSet/NamedParam 与元组的关联 Item、配置/状态/工作区及生命周期委托见 system_param_impls.rs。
-// p0/p1 的短借用约束由上述声明及文档编译检查表达，实际组合与清偿芯仍待实现。
+// p0/p1 由配对芯实现分时重绑；生命周期和清偿复用 system_param_impls_inner.rs 的组合协议。
 // 参数集不提高跨系统并行度；对外仍占用全部成员权限，不允许跳过组外冲突检查。
 
 #[cfg(test)]

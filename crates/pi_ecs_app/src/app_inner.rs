@@ -41,7 +41,7 @@ mod close_tests {
         }
         let mut world = World::new().unwrap();
         let component = world
-            .register_component::<Tag>(StoragePolicy::SparseOnly)
+            .register_component::<Tag>(StoragePolicy::IndependentOnly)
             .unwrap();
         let subscription = world
             .subscribe_notice(component, NoticeKind::Changed)
@@ -61,7 +61,7 @@ mod close_tests {
         use pi_ecs_schedule::{
             executor::{ExecutionMode, Executor},
             schedule::Schedule,
-            stage::{Stage, StageId},
+            stage::{SystemStage, StageId},
             system::SystemId,
             system_builder::SystemBuilder,
         };
@@ -74,7 +74,7 @@ mod close_tests {
         let executor = schedule
             .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
             .unwrap();
-        let mut stage = Stage::new(StageId(0), executor);
+        let mut stage = SystemStage::new(StageId(0), executor);
         stage
             .add_system(
                 SystemBuilder::new(|_: CommandRead<'_, u32>| {})
@@ -113,7 +113,7 @@ mod close_tests {
         use pi_ecs_schedule::{
             executor::{ExecutionMode, Executor},
             schedule::Schedule,
-            stage::{Stage, StageId},
+            stage::{SystemStage, StageId},
             system::SystemId,
             system_builder::SystemBuilder,
         };
@@ -130,7 +130,7 @@ mod close_tests {
         app.add_schedule(label, schedule).unwrap();
         app.schedule_mut(label)
             .unwrap()
-            .add_stage(Stage::new(stage, executor))
+            .add_stage(SystemStage::new(stage, executor))
             .unwrap();
         app.finish().unwrap();
         app.finish().unwrap();
@@ -165,7 +165,7 @@ mod close_tests {
         use pi_ecs_schedule::{
             executor::{ExecutionMode, Executor},
             schedule::Schedule,
-            stage::{Stage, StageId},
+            stage::{SystemStage, StageId},
             system::SystemId,
             system_builder::SystemBuilder,
         };
@@ -175,7 +175,7 @@ mod close_tests {
         let executor = schedule
             .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
             .unwrap();
-        let mut stage = Stage::new(StageId(0), executor);
+        let mut stage = SystemStage::new(StageId(0), executor);
         stage
             .add_system(
                 SystemBuilder::new(|| panic!("system panic"))
@@ -218,7 +218,7 @@ mod close_tests {
                 )
                 .unwrap();
             schedule
-                .add_stage(pi_ecs_schedule::stage::Stage::new(
+                .add_stage(pi_ecs_schedule::stage::SystemStage::new(
                     pi_ecs_schedule::stage::StageId(1),
                     executor,
                 ))
@@ -372,7 +372,7 @@ impl App {
     pub(crate) fn capture_game_inner(
         _app: &mut crate::app::App,
     ) -> Result<pi_ecs_schedule::snapshot::GameSnapshot, pi_ecs_types::error::EcsError> {
-        todo!("编号：T1，尚未实现， ：全 Stage 状态协调与维护授权接线")
+        todo!("编号：T1，尚未实现， ：全 SystemStage 状态协调与维护授权接线")
     }
 }
 impl App {
@@ -380,7 +380,7 @@ impl App {
         _app: &mut crate::app::App,
         _snapshot: &pi_ecs_schedule::snapshot::GameSnapshot,
     ) -> Result<(), pi_ecs_types::error::EcsError> {
-        todo!("编号：T2，尚未实现， ：全 Stage 恢复与内部存储排他入口")
+        todo!("编号：T2，尚未实现， ：全 SystemStage 恢复与内部存储排他入口")
     }
 }
 
@@ -482,7 +482,7 @@ impl App {
         self.run_guarded(|world, _, schedules| schedules[index].1.run_stages(world, _stages))
     }
 
-    fn run_guarded<R>(
+    pub(super) fn run_guarded<R>(
         &mut self,
         run: impl FnOnce(
             &mut World,

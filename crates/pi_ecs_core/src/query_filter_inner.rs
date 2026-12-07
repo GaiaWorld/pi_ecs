@@ -4,7 +4,7 @@ use crate::{
     query_data::{ComponentStorageBinding, ComponentView},
     tracking::ComponentTickDemand,
 };
-use pi_ecs_types::error::{classified_error, ErrorKind};
+use pi_ecs_types::error::{ErrorKind, classified_error};
 
 pub(crate) trait FilterParts: QueryFilter {
     fn init(world: &World) -> Result<Self::State, EcsError>;
@@ -24,7 +24,7 @@ pub(crate) trait FilterParts: QueryFilter {
 
 #[cfg(test)]
 #[test]
-fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
+fn typed_filter_binding_keeps_independent_membership_variant_specific() {
     use crate::{
         component::{Component, PlainAccess, StoragePolicy},
         query::FetchStateResult::*,
@@ -35,12 +35,11 @@ fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
     }
     let mut world = World::new().unwrap();
     world
-        .register_component::<Tagged>(StoragePolicy::SparseOnly)
+        .register_component::<Tagged>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let binding = crate::query_fetch::FetchBinding {
         storage: world.storage.as_ref().unwrap(),
-        archetypes: &world.registry.archetypes,
     };
     let state = With::<Tagged>::init_state(&world).unwrap();
     assert!(matches!(
@@ -57,7 +56,11 @@ fn typed_filter_binding_keeps_sparse_membership_variant_specific() {
     assert!(matches!(
         <With<Tagged> as FilterParts>::bind(
             &state,
-            FetchScope::new(&binding.archetypes[0]),
+            FetchScope::new(
+                crate::archetype::ArchetypeIter::new(binding.storage)
+                    .get(0)
+                    .unwrap()
+            ),
             &binding
         )
         .unwrap(),
@@ -71,30 +74,6 @@ fn no_demands(expression: FilterExpression) -> QueryFilterDeclaration {
         expression,
         tracking: Box::new([]),
         tick_reads: Box::new([]),
-    }
-}
-
-impl FilterParts for crate::query::NoFilter {
-    fn init(_: &World) -> Result<(), EcsError> {
-        Ok(())
-    }
-    fn bind(
-        _: &(),
-        _: FetchScope,
-        _: &crate::query_fetch::FetchBinding<'_>,
-    ) -> Result<crate::query::FetchStateResult<()>, EcsError> {
-        Ok(crate::query::FetchStateResult::Ready(()))
-    }
-    fn declaration(_: &()) -> Result<QueryFilterDeclaration, EcsError> {
-        Ok(no_demands(FilterExpression::All))
-    }
-    unsafe fn run<'a>(
-        _: &FetchAccess<'a>,
-        _: FetchScope,
-        _: &(),
-        _: &(),
-    ) -> Result<Self::Fetch<'a>, EcsError> {
-        Ok(crate::query::NoFilterFetch)
     }
 }
 
@@ -125,7 +104,7 @@ fn bind_leaf(
     scope: FetchScope,
     binding: &crate::query_fetch::FetchBinding<'_>,
 ) -> Result<crate::query::FetchStateResult<CompositeFilterState>, EcsError> {
-    use crate::{archetype::ComponentSource, query::FetchStateResult::*};
+    use crate::{archetype::ComponentStorage, query::FetchStateResult::*};
     use FilterExpression::*;
     let id = match state.expression {
         None => return Ok(NotMatched),
@@ -133,7 +112,7 @@ fn bind_leaf(
             return Ok(Ready(CompositeFilterState {
                 expression: All,
                 tick_storages: Some(Box::new([])),
-            }))
+            }));
         }
         With(id) | Without(id) | Added(id) | Changed(id) => id,
         And(_) | Or(_) => unreachable!("组合过滤不使用叶子绑定"),
@@ -149,16 +128,11 @@ fn bind_leaf(
         FetchScope::Archetype { archetype } => (archetype, false),
     };
     let archetype = binding
-        .archetypes
-        .iter()
-        .find(|entry| entry.id() == archetype_id)
+        .storage
+        .archetype(archetype_id)
         .ok_or_else(|| classified_error(ErrorKind::NotFound, "过滤范围不存在"))?;
-    let entries = archetype.components();
-    let source = entries
-        .binary_search_by_key(&id, |entry| entry.component())
-        .ok()
-        .map(|index| entries[index].source());
-    if uniform && !matches!(source, Some(ComponentSource::Table(_))) {
+    let source = archetype.layout().storage_of(id);
+    if uniform && !matches!(source, Some(ComponentStorage::TableColumn(_))) {
         return Ok(NeedsVariants);
     }
     if source.is_some() == matches!(state.expression, Without(_)) {
@@ -167,10 +141,15 @@ fn bind_leaf(
     let mut tick_storages = Vec::new();
     if matches!(state.expression, Added(_) | Changed(_)) {
         let storage = match source.expect("变化过滤只匹配含该组件的原型") {
-            ComponentSource::Table(column) => {
+            ComponentStorage::TableColumn(column) => {
                 ComponentStorageBinding::Column(binding.column_address(archetype_id.table, column)?)
             }
-            ComponentSource::Sparse => ComponentStorageBinding::Sparse(binding.sparse_address(id)?),
+            ComponentStorage::LocalColumn(column) => ComponentStorageBinding::ArchetypeColumn(
+                binding.archetype_column_address(archetype_id, column)?,
+            ),
+            ComponentStorage::Independent => {
+                ComponentStorageBinding::Independent(binding.independent_address(id)?)
+            }
         };
         tick_storages.push(storage);
     }
@@ -212,8 +191,11 @@ unsafe fn run_leaf<'a>(
             ComponentStorageBinding::Column(pointer) => {
                 ComponentView::Column(unsafe { pointer.as_ref().bind_view() })
             }
-            ComponentStorageBinding::Sparse(pointer) => {
-                ComponentView::Sparse(unsafe { pointer.as_ref().bind_view() })
+            ComponentStorageBinding::ArchetypeColumn(pointer) => {
+                ComponentView::ArchetypeColumn(unsafe { pointer.as_ref().bind_view() })
+            }
+            ComponentStorageBinding::Independent(pointer) => {
+                ComponentView::Independent(unsafe { pointer.as_ref().bind_view() })
             }
         })
         .collect();
@@ -225,8 +207,77 @@ unsafe fn run_leaf<'a>(
     })
 }
 
+macro_rules! filter_protocol {
+    () => {
+        fn init_state(world: &World) -> Result<Self::State, EcsError> {
+            <Self as FilterParts>::init(world)
+        }
+        fn declare_access(state: &Self::State) -> Result<QueryFilterDeclaration, EcsError> {
+            <Self as FilterParts>::declaration(state)
+        }
+        fn init_fetch_state(
+            state: &Self::State,
+            scope: FetchScope,
+            binding: &crate::query_fetch::FetchBinding<'_>,
+        ) -> Result<crate::query::FetchStateResult<Self::FetchState>, EcsError> {
+            <Self as FilterParts>::bind(state, scope, binding)
+        }
+        unsafe fn prepare<'a>(
+            access: &FetchAccess<'a>,
+            scope: FetchScope,
+            state: &Self::State,
+            fetch_state: &Self::FetchState,
+        ) -> Result<Self::Fetch<'a>, EcsError> {
+            unsafe { <Self as FilterParts>::run(access, scope, state, fetch_state) }
+        }
+    };
+}
+
+use crate::query::{NoFilter, NoFilterFetch};
+
+unsafe impl FilterFetch<'_> for NoFilterFetch {
+    unsafe fn matches(&mut self, _: &FetchEntity) -> bool {
+        true
+    }
+}
+
+unsafe impl QueryFilter for NoFilter {
+    const IS_ARCHETYPAL: bool = true;
+    type State = ();
+    type FetchState = ();
+    type Fetch<'a> = NoFilterFetch;
+    fn init_state(_: &World) -> Result<(), EcsError> {
+        Ok(())
+    }
+    fn declare_access(_: &()) -> Result<QueryFilterDeclaration, EcsError> {
+        Ok(no_demands(FilterExpression::All))
+    }
+    fn init_fetch_state(
+        _: &(),
+        _: FetchScope,
+        _: &crate::query_fetch::FetchBinding<'_>,
+    ) -> Result<crate::query::FetchStateResult<()>, EcsError> {
+        Ok(crate::query::FetchStateResult::Ready(()))
+    }
+    unsafe fn prepare<'a>(
+        _: &FetchAccess<'a>,
+        _: FetchScope,
+        _: &(),
+        _: &(),
+    ) -> Result<NoFilterFetch, EcsError> {
+        Ok(NoFilterFetch)
+    }
+}
+
 macro_rules! filter_leaf {
-    ($filter:ty, [$($generic:tt)*], $init:expr) => {
+    ($filter:ty, [$($generic:tt)*], $archetypal:literal, $init:expr) => {
+        unsafe impl<$($generic)*> QueryFilter for $filter {
+            const IS_ARCHETYPAL: bool = $archetypal;
+            type State = CompositeFilterState;
+            type FetchState = CompositeFilterState;
+            type Fetch<'a> = CompositeFilterFetch<'a>;
+            filter_protocol!();
+        }
         impl<$($generic)*> FilterParts for $filter {
             fn init(world: &World) -> Result<Self::State, EcsError> {
                 Ok(CompositeFilterState { expression: ($init)(world)?, tick_storages: None })
@@ -246,24 +297,26 @@ macro_rules! filter_leaf {
         }
     };
 }
-filter_leaf!((), [], |_: &World| Ok::<_, EcsError>(FilterExpression::All));
-filter_leaf!(Or<()>, [], |_: &World| Ok::<_, EcsError>(
+filter_leaf!((), [], true, |_: &World| Ok::<_, EcsError>(
+    FilterExpression::All
+));
+filter_leaf!(Or<()>, [], true, |_: &World| Ok::<_, EcsError>(
     FilterExpression::None
 ));
-filter_leaf!(With<T>, [T: 'static], |world: &World| resolve::<T>(world).map(FilterExpression::With));
-filter_leaf!(Without<T>, [T: 'static], |world: &World| resolve::<T>(world).map(FilterExpression::Without));
-filter_leaf!(Added<T>, [T: 'static], |world: &World| resolve::<T>(world).map(FilterExpression::Added));
-filter_leaf!(Changed<T>, [T: 'static], |world: &World| resolve::<T>(world).map(FilterExpression::Changed));
+filter_leaf!(With<T>, [T: 'static], true, |world: &World| resolve::<T>(world).map(FilterExpression::With));
+filter_leaf!(Without<T>, [T: 'static], true, |world: &World| resolve::<T>(world).map(FilterExpression::Without));
+filter_leaf!(Added<T>, [T: 'static], false, |world: &World| resolve::<T>(world).map(FilterExpression::Added));
+filter_leaf!(Changed<T>, [T: 'static], false, |world: &World| resolve::<T>(world).map(FilterExpression::Changed));
 
 macro_rules! filter_tuple {
     ($($F:ident:$i:tt),+) => {
         filter_tuple!(@impl false, And, ($($F,)+), $($F:$i),+);
         filter_tuple!(@impl true, Or, Or<($($F,)+)>, $($F:$i),+);
-        impl<'a, $($F: FilterFetch<'a>,)+ const ANY: bool> FilterTupleFetch<($(Option<$F>,)+), ANY> {
-            pub(super) fn matches_inner(fetch: &mut Self, entity: &FetchEntity) -> bool {
+        unsafe impl<'a, $($F: FilterFetch<'a>,)+ const ANY: bool> FilterFetch<'a> for FilterTupleFetch<($(Option<$F>,)+), ANY> {
+            unsafe fn matches(&mut self, entity: &FetchEntity) -> bool {
                 let mut result = !ANY;
                 $(if result != ANY {
-                    let matched = fetch.children.$i.as_mut().is_some_and(|child| unsafe { child.matches(entity) });
+                    let matched = self.children.$i.as_mut().is_some_and(|child| unsafe { child.matches(entity) });
                     result = matched;
                 })+
                 result
@@ -271,6 +324,13 @@ macro_rules! filter_tuple {
         }
     };
     (@impl $any:literal, $expr:ident, $ty:ty, $($F:ident:$i:tt),+) => {
+        unsafe impl<$($F: QueryFilter),+> QueryFilter for $ty {
+            const IS_ARCHETYPAL: bool = true $(&& $F::IS_ARCHETYPAL)+;
+            type State = FilterTupleState<($($F::State,)+)>;
+            type FetchState = FilterTupleFetchState<($(Option<$F::FetchState>,)+)>;
+            type Fetch<'a> = FilterTupleFetch<($(Option<$F::Fetch<'a>>,)+), $any>;
+            filter_protocol!();
+        }
         impl<$($F: QueryFilter),+> FilterParts for $ty {
             fn init(world: &World) -> Result<Self::State, EcsError> {
                 Ok(FilterTupleState { children: ($($F::init_state(world)?,)+) })
@@ -325,28 +385,6 @@ filter_tuple!(F0:0, F1:1, F2:2, F3:3, F4:4, F5:5);
 filter_tuple!(F0:0, F1:1, F2:2, F3:3, F4:4, F5:5, F6:6);
 filter_tuple!(F0:0, F1:1, F2:2, F3:3, F4:4, F5:5, F6:6, F7:7);
 
-impl CompositeFilterState {
-    pub(crate) fn init_inner<F: FilterParts>(_world: &World) -> Result<F::State, EcsError> {
-        F::init(_world)
-    }
-}
-impl CompositeFilterState {
-    pub(crate) fn declare_inner<F: FilterParts>(
-        _state: &F::State,
-    ) -> Result<QueryFilterDeclaration, EcsError> {
-        F::declaration(_state)
-    }
-}
-impl CompositeFilterState {
-    pub(crate) fn prepare_inner<'a, F: FilterParts>(
-        _access: &FetchAccess<'a>,
-        _plan: FetchScope,
-        _state: &F::State,
-        _fetch: &F::FetchState,
-    ) -> Result<F::Fetch<'a>, EcsError> {
-        unsafe { F::run(_access, _plan, _state, _fetch) }
-    }
-}
 impl CompositeFilterFetch<'_> {
     pub(crate) fn matches_inner(
         _fetch: &mut CompositeFilterFetch<'_>,
@@ -360,26 +398,17 @@ impl CompositeFilterFetch<'_> {
         };
         let ticks = match &_fetch.ticks[0] {
             ComponentView::Missing => return false,
-            ComponentView::Column(view) => unsafe {
-                view.ticks(_entity.location.table_row() as usize)
+            ComponentView::Column(view) => unsafe { view.ticks(_entity.table_row() as usize) },
+            ComponentView::ArchetypeColumn(view) => unsafe {
+                view.ticks(_entity.archetype_row() as usize)
             },
-            ComponentView::Sparse(view) => {
-                unsafe { view.ticks(_entity.entity) }.expect("已匹配的稀疏 tick 缺失")
+            ComponentView::Independent(view) => {
+                unsafe { view.ticks(_entity.entity) }.expect("已匹配的独立存储 tick 缺失")
             }
         };
         let window = _fetch.window.expect("变化过滤未绑定窗口");
         let tick =
             if added { ticks.added } else { ticks.changed }.expect("变化过滤所需 tick 未启用");
-        tick <= window.this_run && window.last_run.is_none_or(|last| last < tick)
-    }
-}
-
-impl CompositeFilterState {
-    pub(super) fn init_fetch_inner<F: FilterParts>(
-        state: &F::State,
-        scope: FetchScope,
-        binding: &crate::query_fetch::FetchBinding<'_>,
-    ) -> Result<crate::query::FetchStateResult<F::FetchState>, EcsError> {
-        F::bind(state, scope, binding)
+        window.contains(Some(tick))
     }
 }

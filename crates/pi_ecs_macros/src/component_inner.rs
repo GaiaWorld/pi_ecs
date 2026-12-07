@@ -100,6 +100,4 @@ fn fields(data: &syn::Data) -> Box<dyn Iterator<Item = &syn::Field> + '_> {
     }
 }
 
-#[path = "derive_path_inner.rs"]
-mod derive_path;
-use derive_path::{crate_path, reject_attributes};
+use crate::derive_path::{crate_path, reject_attributes};

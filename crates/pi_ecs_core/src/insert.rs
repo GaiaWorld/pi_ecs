@@ -67,3 +67,18 @@ impl<'run, B: SystemBundle<Shape = B> + 'static> Insert<'run, B> {
         self.insert_inner(values)
     }
 }
+
+/// # 用途
+/// 宿主重复创建同一完整 Bundle 形状的计划；只缓存已发布原型，不拥有实体或值。
+pub struct InsertPlan<B: SystemBundle<Shape = B> + 'static> {
+    /// 所属 World，跨 World 拒绝执行。
+    pub(crate) world_binding: crate::world::WorldBinding,
+    /// 目标原型所在的布局代次；布局替换后计划失效。
+    pub(crate) layout_epoch: u64,
+    /// 已发布的完整目标原型。
+    pub(crate) target: pi_ecs_types::entity::ArchetypeId,
+    /// 已解析的组件编号，保持 Bundle 写入顺序。
+    pub(crate) ordered_components: Box<[ComponentId]>,
+    /// 静态形状；运行输入允许带短寿命。
+    pub(crate) shape: PhantomData<fn() -> B>,
+}

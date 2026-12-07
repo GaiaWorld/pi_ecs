@@ -1,5 +1,7 @@
 //! 登记配对芯；负责类型/Table/基础原型的元数据冻结。
 
+use pi_ecs_types::entity::{TableId, VariantId};
+
 #[cfg(test)]
 mod registry_tests {
     use super::*;
@@ -9,6 +11,63 @@ mod registry_tests {
     struct Aligned([u8; 65]);
     impl Component for Aligned {
         type Access = PlainAccess;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn concurrent_archetype_publication_rechecks_previews_and_preserves_readers() {
+        use crate::component::StoragePolicy::IndependentOnly;
+        use crate::world::World;
+        use std::sync::Barrier;
+
+        let mut world = World::new().unwrap();
+        let a = world
+            .register_component::<Aligned>(IndependentOnly)
+            .unwrap();
+        let b = world
+            .register_component::<External>(IndependentOnly)
+            .unwrap();
+        world.finish_registration().unwrap();
+        let registry = &world.registry;
+        let storage = world.storage.as_ref().unwrap();
+        let before = crate::archetype::ArchetypeIter::new(storage);
+        let base = before.get(0).unwrap();
+        let first = registry.plan_archetype(storage, &[a]).unwrap();
+        let duplicate = registry.plan_archetype(storage, &[a]).unwrap();
+        let other = registry.plan_archetype(storage, &[b]).unwrap();
+        assert_eq!(first.id, other.id);
+
+        let start = Barrier::new(3);
+        let publish = |plan| {
+            start.wait();
+            let id = registry.publish_archetype(storage, plan).unwrap();
+            assert_eq!(storage.member_len(id).unwrap(), 0);
+            assert_eq!(storage.archetype(id).unwrap().id(), id);
+            id
+        };
+        let (a_id, duplicate_id, b_id) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| publish(first));
+            let duplicate = scope.spawn(|| publish(duplicate));
+            let b = scope.spawn(|| publish(other));
+            (
+                a.join().unwrap(),
+                duplicate.join().unwrap(),
+                b.join().unwrap(),
+            )
+        });
+        assert_eq!(a_id, duplicate_id);
+        assert_ne!(a_id, b_id);
+        assert_eq!(registry.find_archetype_id(a_id.table, &[a]), Some(a_id));
+        assert_eq!(registry.find_archetype_id(b_id.table, &[b]), Some(b_id));
+        assert_eq!(before.count(), 1);
+        assert_eq!(crate::archetype::ArchetypeIter::new(storage).len(), 3);
+        assert!(std::ptr::eq(
+            base,
+            crate::archetype::ArchetypeIter::new(storage)
+                .get(0)
+                .unwrap()
+        ));
+        world.close().unwrap();
     }
 
     struct External;
@@ -52,7 +111,7 @@ mod registry_tests {
     fn registry_accepts_external_policy_and_interleaves_stable_ids_with_zst() {
         let mut registry = TypeRegistry::new();
         let external = registry
-            .register_component::<External>(StoragePolicy::SparseOnly)
+            .register_component::<External>(StoragePolicy::IndependentOnly)
             .unwrap();
         let plain = registry
             .register_component::<Aligned>(StoragePolicy::TableEligible)
@@ -63,7 +122,7 @@ mod registry_tests {
         assert_eq!(info.type_id, TypeId::of::<External>());
         assert_eq!(info.layout.size(), 0);
         assert_eq!(info.layout.align(), 1);
-        assert_eq!(info.storage, StoragePolicy::SparseOnly);
+        assert_eq!(info.storage, StoragePolicy::IndependentOnly);
         // 仅验证登记的擦除入口身份，不能代替真实 World 下的释放调用验收。
         let expected: crate::component::ComponentRelease = release_component::<External>;
         assert!(std::ptr::fn_addr_eq(info.release, expected));
@@ -83,9 +142,11 @@ mod registry_tests {
                 .unwrap(),
             id
         );
-        assert!(registry
-            .register_component::<Aligned>(StoragePolicy::SparseOnly)
-            .is_err());
+        assert!(
+            registry
+                .register_component::<Aligned>(StoragePolicy::IndependentOnly)
+                .is_err()
+        );
         let info = registry.component(id).unwrap();
         assert_eq!(info.storage, StoragePolicy::TableEligible);
         assert!(info.tracking.changed_notice);
@@ -98,7 +159,7 @@ mod registry_tests {
         );
         assert_eq!(
             registry
-                .register_component::<External>(StoragePolicy::SparseOnly)
+                .register_component::<External>(StoragePolicy::IndependentOnly)
                 .unwrap(),
             ComponentId(1)
         );
@@ -108,29 +169,35 @@ mod registry_tests {
     fn registry_freeze_allows_repeat_but_rejects_new_type_and_conflict() {
         let mut registry = TypeRegistry::new();
         let id = registry
-            .register_component::<External>(StoragePolicy::SparseOnly)
+            .register_component::<External>(StoragePolicy::IndependentOnly)
             .unwrap();
         registry.freeze(1).unwrap();
         assert_eq!(
             registry
-                .register_component::<External>(StoragePolicy::SparseOnly)
+                .register_component::<External>(StoragePolicy::IndependentOnly)
                 .unwrap(),
             id
         );
-        assert!(registry
-            .register_component::<External>(StoragePolicy::TableEligible)
-            .is_err());
-        assert!(registry
-            .register_component::<Aligned>(StoragePolicy::TableEligible)
-            .is_err());
+        assert!(
+            registry
+                .register_component::<External>(StoragePolicy::TableEligible)
+                .is_err()
+        );
+        assert!(
+            registry
+                .register_component::<Aligned>(StoragePolicy::TableEligible)
+                .is_err()
+        );
         assert_eq!(registry.components.len(), 1);
         assert_eq!(registry.component_ids.len(), 1);
-        assert!(!registry
-            .component_ids
-            .contains_key(&TypeId::of::<Aligned>()));
+        assert!(
+            !registry
+                .component_ids
+                .contains_key(&TypeId::of::<Aligned>())
+        );
         let info = registry.component(id).unwrap();
         assert_eq!(info.type_id, TypeId::of::<External>());
-        assert_eq!(info.storage, StoragePolicy::SparseOnly);
+        assert_eq!(info.storage, StoragePolicy::IndependentOnly);
         assert_eq!(info.layout.size(), 0);
     }
 
@@ -155,11 +222,11 @@ mod registry_tests {
     }
 }
 use crate::{
-    archetype::{Archetype, ArchetypeComponent, ComponentSource},
+    archetype::ArchetypeLayout,
     component::{ComponentId, ComponentInfo, StoragePolicy},
     registry::TypeRegistry,
 };
-use pi_ecs_storage::table::{ColumnId, TableLayout};
+use pi_ecs_storage::table::TableLayout;
 use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
 use std::{alloc::Layout, any::TypeId, collections::HashMap};
 
@@ -185,10 +252,7 @@ fn error(kind: pi_ecs_types::error::ErrorKind, message: &str) -> EcsError {
 
 impl TypeRegistry {
     pub(crate) fn new_inner() -> TypeRegistry {
-        let empty_id = ArchetypeId {
-            table: pi_ecs_types::entity::TableId(0),
-            variant: pi_ecs_types::entity::VariantId(0),
-        };
+        let empty_id = TableId(0);
         let empty = TableLayout::new(empty_id, Box::new([])).expect("empty table layout is valid");
         let mut table_ids = HashMap::new();
         table_ids.insert(Box::<[ComponentId]>::from([]), empty_id);
@@ -197,8 +261,7 @@ impl TypeRegistry {
             component_ids: HashMap::new(),
             tables: vec![empty],
             table_ids,
-            archetypes: Vec::new(),
-            archetype_ids: HashMap::new(),
+            ids_by_table: Vec::new(),
             frozen: false,
         }
     }
@@ -269,10 +332,10 @@ impl TypeRegistry {
                         "Table 引用了未登记组件",
                     )
                 })?;
-            if info.storage == StoragePolicy::SparseOnly {
+            if info.storage == StoragePolicy::IndependentOnly {
                 return Err(error(
                     pi_ecs_types::error::ErrorKind::InvalidInput,
-                    "SparseOnly 组件不能进入 Table",
+                    "IndependentOnly 组件不能进入 Table",
                 ));
             }
             canonical.push(component);
@@ -286,7 +349,7 @@ impl TypeRegistry {
         }
         let canonical = canonical.into_boxed_slice();
         if let Some(id) = registry.table_ids.get(&canonical) {
-            return Ok(*id);
+            return Ok(base_archetype(*id));
         }
         if registry.tables.len() >= usize::from(u16::MAX) {
             return Err(error(
@@ -294,14 +357,11 @@ impl TypeRegistry {
                 "Table 数量超出 16 位编号容量",
             ));
         }
-        let id = ArchetypeId {
-            table: pi_ecs_types::entity::TableId(registry.tables.len() as u16),
-            variant: pi_ecs_types::entity::VariantId(0),
-        };
+        let id = TableId(registry.tables.len() as u16);
         let layout = TableLayout::new(id, canonical.clone())?;
         registry.tables.push(layout);
         registry.table_ids.insert(canonical, id);
-        Ok(id)
+        Ok(base_archetype(id))
     }
 }
 
@@ -325,29 +385,13 @@ impl TypeRegistry {
                 "Table 数量超出 16 位编号容量",
             ));
         }
-        if registry.archetypes.is_empty() {
-            for layout in &registry.tables {
-                let columns = layout.columns();
-                let mut components = Vec::with_capacity(columns.len());
-                for (index, &component) in columns.iter().enumerate() {
-                    components.push(ArchetypeComponent {
-                        component,
-                        source: ComponentSource::Table(ColumnId(index as u32)),
-                    });
-                }
-                let id = layout.id();
-                let archetype = Archetype {
-                    id,
-                    table: id,
-                    components: components.into_boxed_slice(),
-                    sparse_components: Box::new([]),
-                };
-                registry
-                    .archetype_ids
-                    .insert(columns.to_vec().into_boxed_slice(), id);
-                registry.archetypes.push(archetype);
-            }
-        }
+        registry.ids_by_table = registry
+            .tables
+            .iter()
+            .map(|layout| {
+                std::sync::Mutex::new(HashMap::from([(layout.columns().into(), VariantId(0))]))
+            })
+            .collect();
         registry.frozen = true;
         Ok(())
     }
@@ -356,6 +400,7 @@ impl TypeRegistry {
 impl TypeRegistry {
     pub(crate) fn plan_archetype_inner(
         registry: &TypeRegistry,
+        storage: &pi_ecs_storage::storage::WorldStorage,
         components: &[ComponentId],
     ) -> Result<crate::registry::ArchetypePlan, EcsError> {
         if !registry.frozen {
@@ -365,14 +410,6 @@ impl TypeRegistry {
             ));
         }
         let canonical = normalize(registry, components)?;
-        if let Some(id) = registry.archetype_ids.get(&canonical) {
-            return Ok(crate::registry::ArchetypePlan {
-                id: *id,
-                canonical,
-                archetype: None,
-                is_new: false,
-            });
-        }
         let mut base: Option<&TableLayout> = None;
         for table in &registry.tables {
             if table
@@ -392,13 +429,14 @@ impl TypeRegistry {
                 "没有可绑定的基础 Table",
             )
         })?;
-        build_plan(registry, base, canonical)
+        build_plan(registry, storage, base, canonical)
     }
 }
 
 impl TypeRegistry {
     pub(crate) fn plan_archetype_on_inner(
         registry: &TypeRegistry,
+        storage: &pi_ecs_storage::storage::WorldStorage,
         base: ArchetypeId,
         components: &[ComponentId],
     ) -> Result<crate::registry::ArchetypePlan, EcsError> {
@@ -434,15 +472,7 @@ impl TypeRegistry {
                 "register_archetype_on 的 components 必须包含 base 全部列",
             ));
         }
-        if let Some(id) = registry.archetype_ids.get(&canonical) {
-            return Ok(crate::registry::ArchetypePlan {
-                id: *id,
-                canonical,
-                archetype: None,
-                is_new: false,
-            });
-        }
-        build_plan(registry, table, canonical)
+        build_plan(registry, storage, table, canonical)
     }
 }
 
@@ -472,47 +502,36 @@ fn normalize(
 
 fn build_plan(
     registry: &TypeRegistry,
+    storage: &pi_ecs_storage::storage::WorldStorage,
     base: &TableLayout,
     canonical: Box<[ComponentId]>,
 ) -> Result<crate::registry::ArchetypePlan, EcsError> {
-    let base_id = base.id();
-    let variant = registry
-        .archetypes
-        .iter()
-        .filter(|archetype| archetype.table == base_id)
-        .count();
-    if variant >= usize::from(u16::MAX) {
-        return Err(error(
-            pi_ecs_types::error::ErrorKind::ResourceExhausted,
-            "原型变体数量超出 16 位编号容量",
-        ));
-    }
-    let id = ArchetypeId {
-        table: base_id.table,
-        variant: pi_ecs_types::entity::VariantId(variant as u16),
-    };
-    let mut mapped = Vec::with_capacity(canonical.len());
-    let mut sparse = Vec::new();
-    for &component in canonical.iter() {
-        if let Some(column) = base.columns().iter().position(|value| *value == component) {
-            mapped.push(ArchetypeComponent {
-                component,
-                source: ComponentSource::Table(ColumnId(column as u32)),
+    let table = base.id();
+    let id = {
+        let ids = registry.lock_archetype_ids(table);
+        if let Some(&variant) = ids.get(canonical.as_ref()) {
+            return Ok(crate::registry::ArchetypePlan {
+                id: ArchetypeId { table, variant },
+                canonical,
+                archetype: None,
+                is_new: false,
             });
-        } else {
-            mapped.push(ArchetypeComponent {
-                component,
-                source: ComponentSource::Sparse,
-            });
-            sparse.push(component);
         }
-    }
-    let archetype = Archetype {
-        id,
-        table: base_id,
-        components: mapped.into_boxed_slice(),
-        sparse_components: sparse.into_boxed_slice(),
+        next_variant(table, storage.variant_count(table))?
     };
+    let (local, independent): (Vec<_>, Vec<_>) = canonical
+        .iter()
+        .copied()
+        .filter(|id| base.columns().binary_search(id).is_err())
+        .partition(|id| {
+            registry.components[id.0 as usize].storage != StoragePolicy::IndependentOnly
+        });
+    let archetype = ArchetypeLayout::new(
+        id,
+        base.clone(),
+        local.into_boxed_slice(),
+        independent.into_boxed_slice(),
+    );
     Ok(crate::registry::ArchetypePlan {
         id,
         canonical,
@@ -522,16 +541,71 @@ fn build_plan(
 }
 
 impl TypeRegistry {
-    pub(crate) fn commit_archetype_inner(
-        registry: &mut TypeRegistry,
-        plan: crate::registry::ArchetypePlan,
-    ) -> ArchetypeId {
-        if let Some(archetype) = plan.archetype {
-            registry.archetype_ids.insert(plan.canonical, plan.id);
-            registry.archetypes.push(archetype);
-        }
-        plan.id
+    fn lock_archetype_ids(
+        &self,
+        table: TableId,
+    ) -> std::sync::MutexGuard<'_, HashMap<Box<[ComponentId]>, VariantId>> {
+        self.ids_by_table[usize::from(table)]
+            .lock()
+            .expect("Table 原型发布锁中毒")
     }
+
+    pub(crate) fn find_archetype_id(
+        &self,
+        table: TableId,
+        components: &[ComponentId],
+    ) -> Option<ArchetypeId> {
+        let variant = *self.lock_archetype_ids(table).get(components)?;
+        Some(ArchetypeId { table, variant })
+    }
+
+    pub(crate) fn clear_archetypes_for_shutdown(&mut self) {
+        self.ids_by_table.clear();
+    }
+
+    pub(super) fn publish_archetype_inner(
+        &self,
+        storage: &pi_ecs_storage::storage::WorldStorage,
+        plan: crate::registry::ArchetypePlan,
+        prepare_columns: impl FnOnce(
+            &ArchetypeLayout,
+        ) -> Result<Box<[pi_ecs_storage::column::Column]>, EcsError>,
+    ) -> Result<ArchetypeId, EcsError> {
+        let table = plan.id.table;
+        let mut ids = self.lock_archetype_ids(table);
+        if let Some(&variant) = ids.get(plan.canonical.as_ref()) {
+            return Ok(ArchetypeId { table, variant });
+        }
+        let archetype = plan.archetype.expect("预览的已有原型不能消失");
+        let id = next_variant(table, storage.variant_count(table))?;
+        let archetype = archetype.with_variant(id.variant);
+        ids.reserve(1);
+        let columns = prepare_columns(&archetype)?;
+        // SAFETY: this Table’s registration mutex serializes publication to its directory.
+        unsafe { storage.publish_archetype(archetype, columns)? };
+        ids.insert(plan.canonical, id.variant);
+        Ok(id)
+    }
+}
+
+fn base_archetype(table: TableId) -> ArchetypeId {
+    ArchetypeId {
+        table,
+        variant: VariantId(0),
+    }
+}
+
+fn next_variant(table: TableId, variant: usize) -> Result<ArchetypeId, EcsError> {
+    if variant >= usize::from(u16::MAX) {
+        return Err(error(
+            pi_ecs_types::error::ErrorKind::ResourceExhausted,
+            "原型变体数量超出 16 位编号容量",
+        ));
+    }
+    Ok(ArchetypeId {
+        table,
+        variant: VariantId(variant as u16),
+    })
 }
 
 impl TypeRegistry {
@@ -544,19 +618,7 @@ impl TypeRegistry {
 }
 
 impl TypeRegistry {
-    pub(crate) fn table_inner(registry: &TypeRegistry, id: ArchetypeId) -> Option<&TableLayout> {
-        if id.variant.0 != 0 {
-            return None;
-        }
-        registry.tables.get(usize::from(id.table))
-    }
-}
-
-impl TypeRegistry {
-    pub(crate) fn archetype_inner(registry: &TypeRegistry, id: ArchetypeId) -> Option<&Archetype> {
-        registry
-            .archetypes
-            .iter()
-            .find(|archetype| archetype.id == id)
+    pub(crate) fn table_inner(registry: &TypeRegistry, id: TableId) -> Option<&TableLayout> {
+        registry.tables.get(usize::from(id))
     }
 }

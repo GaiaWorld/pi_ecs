@@ -5,15 +5,37 @@ use crate::{
     component::{Component, ComponentId, ComponentRead, ComponentWrite},
     world::World,
 };
-use pi_ecs_types::entity::{ArchetypeId, Entity, EntityLocation};
-impl FetchEntity {
+use pi_ecs_types::entity::{Entity, EntityLocation};
+impl FetchEntity<'_> {
     pub(super) fn entity_inner(_entity: &FetchEntity) -> Entity {
         _entity.entity
     }
 }
-impl FetchEntity {
+impl FetchEntity<'_> {
     pub(super) fn location_inner(_entity: &FetchEntity) -> EntityLocation {
-        _entity.location
+        match &_entity.position {
+            super::FetchPosition::Located(location) => *location,
+            super::FetchPosition::Scan {
+                entities,
+                scope,
+                table_row,
+                archetype_row,
+                location,
+            } => *location.get_or_init(|| {
+                let current = entities
+                    .locate(_entity.entity)
+                    .expect("发布行的实体位置缺失");
+                assert_eq!(current.table_row(), *table_row);
+                match scope {
+                    FetchScope::Table { table } => assert_eq!(current.archetype().table, *table),
+                    FetchScope::Archetype { archetype } => {
+                        assert_eq!(current.archetype(), *archetype);
+                        assert_eq!(current.archetype_row().index(), *archetype_row);
+                    }
+                }
+                current
+            }),
+        }
     }
 }
 impl<'w> FetchAccess<'w> {
@@ -47,27 +69,19 @@ impl<'w> FetchAccess<'w> {
                     .any(|(id, _)| id == component),
                 "Fetch 缺少读权限"
             );
-            let entities = &*std::ptr::addr_of!((*root).entities);
-            assert_eq!(
-                entities.borrow().locate(_entity.entity),
-                Some(_entity.location),
-                "Fetch 实体位置过期"
-            );
-            let archetype = registry
-                .archetype(_entity.location.archetype())
+            let location = _entity.location();
+            let archetype = (&*std::ptr::addr_of!((*root).storage))
+                .as_ref()
+                .expect("查询存储缺失")
+                .archetype(location.archetype())
                 .expect("Fetch 原型缺失");
-            let has = |id: &ComponentId| {
-                archetype
-                    .components
-                    .binary_search_by_key(id, |entry| entry.component)
-                    .is_ok()
-            };
+            let has = |id: &ComponentId| archetype.layout().contains(*id);
             let scope = &_access.declaration.scope;
             assert!(
                 scope.with.iter().all(has) && scope.without.iter().all(|id| !has(id)),
                 "Fetch 实体超出授权范围"
             );
-            World::read_component_at::<T>(_access.world, _entity.entity, _entity.location)
+            World::read_component_at::<T>(_access.world, _entity.entity, location)
         }
     }
 }
@@ -93,28 +107,20 @@ impl<'w> FetchAccess<'w> {
                     .contains(&(*component, AccessMode::Write)),
                 "Fetch 缺少组件写权限"
             );
-            let entities = &*std::ptr::addr_of!((*root).entities);
-            assert_eq!(
-                entities.borrow().locate(entity.entity),
-                Some(entity.location),
-                "Fetch 实体位置过期"
-            );
-            let archetype = registry
-                .archetype(entity.location.archetype())
+            let location = entity.location();
+            let archetype = (&*std::ptr::addr_of!((*root).storage))
+                .as_ref()
+                .expect("查询存储缺失")
+                .archetype(location.archetype())
                 .expect("Fetch 原型缺失");
-            let has = |id: &ComponentId| {
-                archetype
-                    .components
-                    .binary_search_by_key(id, |entry| entry.component)
-                    .is_ok()
-            };
+            let has = |id: &ComponentId| archetype.layout().contains(*id);
             let scope = &access.declaration.scope;
             assert!(
                 scope.with.iter().all(has) && scope.without.iter().all(|id| !has(id)),
                 "Fetch 实体超出授权范围"
             );
             // SAFETY: the caller excludes overlapping results; the checks above validate the original leaf.
-            World::write_component_at::<T>(access.world, entity.entity, entity.location, tick)
+            World::write_component_at::<T>(access.world, entity.entity, location, tick)
         }
     }
 }
@@ -146,17 +152,17 @@ impl super::FetchBinding<'_> {
                 )
             });
     }
-    pub(super) fn sparse_address_inner(
+    pub(super) fn independent_address_inner(
         &self,
         _component: ComponentId,
     ) -> Result<
-        std::ptr::NonNull<pi_ecs_storage::sparse_set::SparseSetStorage>,
+        std::ptr::NonNull<pi_ecs_storage::independent_storage::IndependentStorage>,
         pi_ecs_types::error::EcsError,
     > {
-        return self.storage.sparse_address(_component).ok_or_else(|| {
+        return self.storage.independent_address(_component).ok_or_else(|| {
             pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::NotFound,
-                "稀疏绑定不存在",
+                "独立存储绑定不存在",
             )
         });
     }

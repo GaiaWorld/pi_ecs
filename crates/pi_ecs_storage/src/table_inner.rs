@@ -2,7 +2,6 @@
 #[cfg(test)]
 mod capacity_tests {
     use crate::table::{Table, TableLayout};
-    use pi_ecs_types::entity::ArchetypeId;
     #[test]
     fn claimed_column_slot_is_writable_before_row_publication() {
         use crate::{column::Column, table::ColumnId};
@@ -12,14 +11,8 @@ mod capacity_tests {
         };
         use std::{alloc::Layout, mem::MaybeUninit};
         let component = ComponentId(0);
-        let layout = TableLayout::new(
-            ArchetypeId {
-                table: pi_ecs_types::entity::TableId(0),
-                variant: pi_ecs_types::entity::VariantId(0),
-            },
-            Box::new([component]),
-        )
-        .unwrap();
+        let layout =
+            TableLayout::new(pi_ecs_types::entity::TableId(0), Box::new([component])).unwrap();
         let column = Column::new(component, Layout::new::<u64>()).unwrap();
         let mut table = Table::new(&layout, Box::new([column])).unwrap();
         let row = table.claim_row().unwrap();
@@ -42,24 +35,16 @@ mod capacity_tests {
     }
 
     #[test]
-    fn exhausted_claim_is_rejected_before_any_slot_change() {
-        let layout = TableLayout::new(
-            ArchetypeId {
-                table: pi_ecs_types::entity::TableId(0),
-                variant: pi_ecs_types::entity::VariantId(0),
-            },
-            Box::new([]),
-        )
-        .unwrap();
+    fn multiple_claims_do_not_advance_the_published_length() {
+        let layout = TableLayout::new(pi_ecs_types::entity::TableId(0), Box::new([])).unwrap();
         let mut table = Table::new(&layout, Box::new([])).unwrap();
-        table.claimed_rows = u32::MAX;
-        assert!(table.claim_row().is_err());
-        assert_eq!(table.claimed_rows, u32::MAX);
-        assert!(table.rows.get(0).is_none());
+        table.claim_row().unwrap();
+        assert_eq!(table.claim_row().unwrap().index(), 1);
+        assert_eq!(table.published_rows(), 0);
     }
 }
 
-use crate::table::{PendingTableRemovals, Table, TableLayout};
+use crate::table::{Table, TableLayout};
 use pi_ecs_types::{component::ComponentId, entity::ArchetypeId, error::EcsError};
 impl Table {
     pub(super) fn new_inner(
@@ -80,31 +65,37 @@ impl Table {
                 ));
             }
         }
-        let pending_removals = PendingTableRemovals { rows: Vec::new() };
+        let variants = pi_append_vec::AppendVec::default();
+        let base_id = ArchetypeId {
+            table: layout.id,
+            variant: pi_ecs_types::entity::VariantId(0),
+        };
+        let base = crate::archetype::ArchetypeLayout::new(
+            base_id,
+            layout.clone(),
+            Box::new([]),
+            Box::new([]),
+        );
+        variants.push(crate::archetype::Archetype::new(
+            base,
+            crate::entity_columns::EntityColumns::new(Box::new([])),
+        ));
         Ok(Table {
-            id: layout.id,
-            rows: pi_arr::SegmentedArr::new(),
-            claimed_rows: 0,
-            published_rows: 0,
-            columns: columns
-                .into_vec()
-                .into_iter()
-                .map(|value| std::sync::Arc::new(crate::fixed_slot::FixedSlot::new(value)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            pending_removals,
+            layout: layout.clone(),
+            rows: crate::entity_columns::EntityColumns::new(columns),
+            variants,
         })
     }
 }
 impl TableLayout {
     pub(super) fn layout_new_inner(
-        id: ArchetypeId,
+        id: pi_ecs_types::entity::TableId,
         columns: Box<[ComponentId]>,
     ) -> Result<TableLayout, EcsError> {
-        if pi_null::Null::is_null(&id.table) || id.variant.0 != 0 {
+        if pi_null::Null::is_null(&id) {
             return Err(pi_ecs_types::error::classified_error(
                 pi_ecs_types::error::ErrorKind::InvalidInput,
-                "TableLayout 必须绑定非空 Table 的基础原型 variant=0",
+                "TableLayout 不能使用空 Table 编号",
             ));
         }
         if !columns.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -113,11 +104,14 @@ impl TableLayout {
                 "TableLayout 列必须升序且无重复",
             ));
         }
-        Ok(TableLayout { id, columns })
+        Ok(TableLayout {
+            id,
+            columns: columns.into(),
+        })
     }
 }
 impl TableLayout {
-    pub(super) fn layout_id_inner(layout: &TableLayout) -> ArchetypeId {
+    pub(super) fn layout_id_inner(layout: &TableLayout) -> pi_ecs_types::entity::TableId {
         layout.id
     }
 }
@@ -136,73 +130,99 @@ impl Table {
         row: crate::table::TableRow,
         column: crate::table::ColumnId,
     ) -> Option<std::ptr::NonNull<u8>> {
-        if !(self.published_rows..self.claimed_rows).contains(&row.index()) {
+        if !(self.published_rows()..self.published_rows() + self.pending_rows())
+            .contains(&(row.index() as usize))
+        {
             return None;
         }
-        let column = self.columns.get(column.0 as usize)?;
+        let column = self.rows.columns.get(column.0 as usize)?;
         // SAFETY: the exclusive Table borrow excludes column maintenance and
         // live views. Only a raw destination address is returned.
         let column = unsafe { &*column.get() };
         std::ptr::NonNull::new(column.buffer.get(row.index() as usize)?)
     }
 
-    pub(super) fn claim_row_inner(table: &mut Table) -> Result<crate::table::TableRow, EcsError> {
-        let row = table.claimed_rows;
-        let next = row.checked_add(1).ok_or_else(|| {
-            pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                "Table 行容量耗尽",
-            )
+    pub(crate) fn claim_row_inner(
+        table: &Table,
+        queue: Option<&pi_append_vec::AppendVec<crate::storage::DirtyColumn>>,
+    ) -> Result<crate::table::TableRow, EcsError> {
+        let row = table.rows.claim_row(u32::MAX as usize, |row| {
+            let id = ArchetypeId {
+                table: table.layout.id(),
+                variant: pi_ecs_types::entity::VariantId(0),
+            };
+            for (index, slot) in table.rows.columns.iter().enumerate() {
+                let registration = queue.map(|queue| {
+                    (
+                        queue,
+                        crate::storage::DirtyColumn {
+                            archetype: id,
+                            column: crate::table::ColumnId(index as u32),
+                        },
+                    )
+                });
+                // SAFETY: column layout is stable, and growth does not reborrow live slots.
+                unsafe { crate::column::Column::prepare_inner(&*slot.get(), row, registration) }?;
+            }
+            Ok(())
         })?;
-        for slot in &table.columns {
-            // SAFETY: 独占 Table 维护，无运行视图；仅增长列内部缓冲。
-            unsafe { &mut *slot.get() }.prepare(row as usize)?;
-        }
-        table.rows.alloc(row as usize);
-        table.claimed_rows = next;
-        Ok(crate::table::TableRow::new(row))
+        Ok(crate::table::TableRow::new(row as u32))
     }
-}
 
-impl Table {
     pub(super) fn publish_row_inner(
         table: &mut Table,
         row: crate::table::TableRow,
         entity: pi_ecs_types::entity::Entity,
     ) -> Result<(), EcsError> {
-        let index = row.index() as usize;
-        if table.published_rows as usize != index {
+        if row.index() as usize != table.published_rows() || pi_null::Null::is_null(&entity) {
             return Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::Internal,
-                "Table 行必须按认领顺序连续发布",
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "Table 发布要求已准备的尾行与有效 Entity",
             ));
         }
-        if row.index() >= table.claimed_rows {
-            return Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::Internal,
-                "发布行超出已认领范围",
-            ));
-        }
-        let Some(cell) = table.rows.get_mut(index) else {
-            return Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::Internal,
-                "发布行超出已准备范围",
-            ));
-        };
-        *cell = crate::table::RowCell(crate::table::RowState::Live(entity));
-        table.published_rows += 1;
-        Ok(())
+        Self::complete_row_inner(table, row, entity)
+    }
+
+    pub(crate) fn complete_row_inner(
+        table: &Table,
+        row: crate::table::TableRow,
+        entity: pi_ecs_types::entity::Entity,
+    ) -> Result<(), EcsError> {
+        table.rows.complete_row(row.index() as usize, entity)
+    }
+
+    pub(super) fn retire_row_inner(table: &mut Table, row: crate::table::TableRow) {
+        table.rows.retire(row.index());
     }
 }
 
-impl Table {
-    pub(super) fn retire_row_inner(table: &mut Table, row: crate::table::TableRow) {
-        let index = row.index() as usize;
-        if let Some(cell) = table.rows.get_mut(index) {
-            *cell = Default::default();
-        }
-        table.pending_removals.rows.push(row);
-    }
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn completed_table_rows_publish_only_the_contiguous_prefix() {
+    use pi_ecs_types::entity::{Entity, KeyData, TableId};
+    let layout = TableLayout::new(TableId(0), Box::new([])).unwrap();
+    let mut table = Table::new(&layout, Box::new([])).unwrap();
+    let first = Table::claim_row_inner(&table, None).unwrap();
+    let second = Table::claim_row_inner(&table, None).unwrap();
+    let a = Entity::from(KeyData::new(0, 1));
+    let b = Entity::from(KeyData::new(1, 1));
+    std::thread::scope(|scope| {
+        let table = &table;
+        scope
+            .spawn(move || Table::complete_row_inner(table, second, b).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(table.published_rows(), 0);
+        scope
+            .spawn(move || Table::complete_row_inner(table, first, a).unwrap())
+            .join()
+            .unwrap();
+    });
+    assert_eq!(
+        table.entities_from(0).collect::<Vec<_>>(),
+        [Some(a), Some(b)]
+    );
+    assert_eq!(table.pending_rows(), 0);
 }
 
 impl Table {
@@ -210,10 +230,12 @@ impl Table {
         &mut self,
         column: crate::table::ColumnId,
     ) -> Option<crate::column::ColumnMaintenance<'_>> {
-        self.columns
+        self.rows
+            .columns
             .get(column.0 as usize)
             .map(|slot| crate::column::ColumnMaintenance {
-                slot: slot.as_ref(),
+                slot,
+                registration: None,
             })
     }
 }
@@ -223,8 +245,7 @@ impl Table {
         &self,
         column: crate::table::ColumnId,
     ) -> Option<std::ptr::NonNull<crate::column::Column>> {
-        let slot = self.columns.get(column.0 as usize)?;
-        // SAFETY: 固定句柄 保活固定分配体，UnsafeCell 根指针不经临时可变引用派生。
-        Some(unsafe { std::ptr::NonNull::new_unchecked((*std::sync::Arc::as_ptr(slot)).get()) })
+        let slot = self.rows.columns.get(column.0 as usize)?;
+        std::ptr::NonNull::new(slot.get())
     }
 }

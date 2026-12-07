@@ -1,4 +1,4 @@
-//! 立即发布的严格结构修改；查询选择与增删合法性独立，固定原型列表按目标优先遍历。
+//! 即时结构迁移。系统 Alter 的查询与游标仅覆盖有效转换源。
 #[path = "alter_inner.rs"]
 mod alter_inner;
 use crate::{
@@ -31,27 +31,23 @@ pub(crate) struct AlterCache {
     pub(crate) layout_epoch: u64,
     /// Table/variant 到逻辑计划编号的映射。
     pub(crate) map: crate::plan_map::ArchetypePlanMap,
-    /// 只包含严格可转换源，查询遍历不据此过滤实体。
+    /// 只包含严格可转换源；系统扫描与执行共用该源集合。
     pub(crate) plans: Vec<AlterPlan>,
 }
 /// # 用途
 /// 固定增删对应一个源的逻辑计划，不持组件值/物理地址，不以目标存在为前提。
-#[derive(Clone)]
 pub(crate) struct AlterPlan {
     /// 已登记的源原型，计划只适用于此源。
     pub(crate) source: ArchetypeId,
-    /// 升序完整目标组件集合，首次执行时据此查找或创建 variant。
-    pub(crate) target_components: Box<[ComponentId]>,
-    /// 已存在的基础 Table（variant=0），prepare 按最大覆盖规则选择，不新增 Table。
-    pub(crate) target_table: ArchetypeId,
-    /// 可选已存在目标；None 不表示错误，也不得回退源原型，执行时重新解析。
-    pub(crate) resolved_target: Option<ArchetypeId>,
-    /// 共有组件的来源映射；目标列由基础 Table 确定，不依赖目标 variant 创建。
-    pub(crate) retained: Vec<crate::structural_change::TransferComponent>,
-    /// 严格新增组件，输入必须精确提供这些值。
-    pub(crate) added: Box<[ComponentId]>,
-    /// 严格删除组件，源必须全部包含。
-    pub(crate) removed: Box<[ComponentId]>,
+    /// # 用途
+    /// 已选目标表及登记描述；执行时按表内登记协议解析最终变体编号。
+    pub(crate) target: crate::registry::ArchetypePlan,
+    /// # 用途
+    /// 按源组件排列的搬运映射；目标缺失表示移除。
+    pub(crate) transfers: Box<[crate::structural_change::TransferComponent]>,
+    /// # 用途
+    /// 新增组件的目标槽映射，按组件编号排序；Bundle 写入顺序由输入指定。
+    pub(crate) additions: Box<[(ComponentId, crate::archetype::ComponentStorage)]>,
 }
 impl AlterState {
     /// # 用途
@@ -67,20 +63,19 @@ impl AlterState {
     /// # 用途
     /// 为同一 world 的严格可转换源生成逻辑计划，缺目标记 None，不创建 variant/成员存储或推进代次。
     /// 布局替换时全量重建，其余仅检查相关 Table 新增后缀；成功才推进扫描记录。
-    /// 失败不发布半缓存、不修改实体；Q/F 独立匹配，新增匹配后重排目标优先顺序。
+    /// 失败不提交半缓存、不修改实体；预备计划按严格源生成，系统参数再与 Q/F 相交。
     pub fn prepare(&mut self, world: WorldRef<'_>) -> Result<(), EcsError> {
         self.prepare_inner(world)
     }
     /// # 用途
-    /// world 无冲突组件引用，取得结构排他作用域并运行 run，宿主共用一次 tick，系统复用 this_run。
-    /// 每次 alter 返回前已发布，不在退出/Drop/finish 提交；普通错误保留此前成功，panic 标停不回滚。
-    /// 返回 R 不得携带作用域借用；退出不执行 settle 或移动其他活成员。
-    pub fn scope<R>(
-        &mut self,
-        world: WorldRef<'_>,
-        run: impl for<'a> FnOnce(&mut Alter<'a>) -> R,
-    ) -> Result<R, EcsError> {
-        self.scope_inner(world, run)
+    /// cell 必须来自当前独占实体作用域；刷新已发布原型，绑定短期转换句柄。
+    /// # Safety
+    /// 调用方排除值和结构冲突，直到返回的句柄结束。
+    pub(crate) unsafe fn bind_in_scope<'a>(
+        &'a mut self,
+        cell: crate::unsafe_world_cell::UnsafeWorldCell<'a>,
+    ) -> Result<Alter<'a>, EcsError> {
+        unsafe { self.bind_in_scope_inner(cell) }
     }
 }
 /// # 用途
@@ -120,17 +115,9 @@ pub struct QueryAlterState<
     pub(crate) alteration: AlterState,
     /// 登记时 Add 的展平顺序，供运行输入核对；与 alteration.added 的集合一致。
     pub(crate) added_order: Box<[ComponentId]>,
-    /// 系统启动前、或 ParamSet 每次成员重绑时按当前已发布原型完整生成，只保留 Q/F 匹配。
-    /// 快照在本次成员借用及其游标内冻结；切换结束后再次取参可纳入此前新建原型。
-    /// 若固定严格增删可将 A 转为匹配目标 B，B 必须在 A 前；不以可转换性过滤查询。
-    /// 非空增删下目标不再是合法源，故可将不可转换原型排前、合法源排后，无需通用拓扑图。
-    /// 两组内保留原匹配顺序；空增删不搬成员、沿用查询顺序，不形成自环排序约束。
-    pub(crate) iteration_order: Box<[ArchetypeId]>,
-    /// 已证明安全的表级执行顺序；None 表示按 iteration_order 直接遍历原型。
-    /// 表顺序和每表变体顺序均须满足目标先于源，不能为了排序改动按 TableId 索引的 query.cache.tables。
-    /// 全部可合并且无回流才记录 Some；不能证明则整次回退原型，不引入混合目标或尾界。
-    /// 每次重建 iteration_order 都须重新证明并生成本字段，禁止沿用先前快照的表顺序。
-    pub(crate) table_order: Option<Box<[pi_ecs_types::entity::TableId]>>,
+    /// # 用途
+    /// 本次准备的有效源原型；只扫描原型成员，转换目标不会重新进入这个范围。
+    pub(crate) sources: Box<[ArchetypeId]>,
 }
 impl<Q: crate::query::QueryData, F: crate::query::QueryFilter> QueryAlterState<Q, F> {
     /// # 用途
@@ -180,13 +167,16 @@ pub struct AlterIter<
 > {
     /// 短借用期为 'a，内部状态/运行授权期为 'run；二者独立，禁止另一游标同时访问同批状态。
     pub(crate) source: &'a mut QueryAlter<'run, Q, F, Add, Remove>,
-    /// 最近成功返回且可操作的实体；耗尽后清空，失败不得沿用旧当前项。
+    /// 最近交出的有效源实体；耗尽后清空，失败不得沿用旧当前项。
     pub(crate) current: Option<Entity>,
-    /// 本次所选表顺序或原型顺序的游标，前进后不回退；不分配每游标列表或成员尾界。
+    /// 本次有效源原型列表的游标，前进后不回退；不分配每游标列表或成员尾界。
     pub(crate) archetype_cursor: usize,
-    /// 当前目标下一行；原型级为成员行，表级为物理行，先前进再 fetch。
+    /// 当前源原型的下一成员行，先前进再 fetch。
     /// 遇洞跳过，读取当前已发布长度，无起始尾界；结构操作后重新短借元数据，不持旧缓冲引用。
     pub(crate) member_cursor: usize,
+    /// # 用途
+    /// 当前源原型的过滤和取值器，只保留稳定后端描述；交出的值短借游标。
+    pub(crate) fetch: Option<crate::query_fetch::PreparedFetch<'run, Q, F>>,
 }
 impl<'run, Q, F, Add, Remove> QueryAlter<'run, Q, F, Add, Remove>
 where
@@ -196,23 +186,20 @@ where
     Remove: Bundle,
 {
     /// # 用途
-    /// entity 须通过源声明及过滤；短借用返回 Q 结果，内部别名检查不可豁免。
+    /// entity 须仍存活并且通过有效源检查及 Q/F；短借用返回 Q 结果，内部别名检查不可豁免。
     /// 表级路由可直接定位统一 Q/F 计划，仍核对当前位置与动态过滤；不以全表匹配放行严格增删。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
         self.query_get_inner(entity)
     }
     /// # 用途
-    /// 仅按 Q/F 创建游标（Option 组件不附加 With/Without），使用本次成员借用固定的目标优先顺序。
-    /// 已有匹配目标先遍历，转换仅向已结束的原型追加；本次借用中新目标不加入列表，不记录成员尾界。
-    /// ParamSet 下次取该成员前重建快照并纳入已发布新目标，同步重证 table_order；不改变系统排序。
-    /// 固定非空严格增删不形成 A<->B；空增删成功为结构无操作，不搬成员、不追加或制造通知。
-    /// 删除留洞不复用，遍历内禁止 settle；不得交错其他 Alter 声明、insert 或迁移向未遍历原型注入实体。
-    /// 每项不保存跨操作组件地址，前次结果结束后才能修改；其他冲突结构修改由授权排除。
+    /// 只产出仍存活并通过 Q/F、待新增全缺、待移除全在的实体。
+    /// 迁移目标不再匹配源，本次不靠目标优先排序防止重访；空增删不搬行。
+    /// 每项短借当前游标，结果结束后才能前进或修改。
     pub fn iter_mut(&mut self) -> AlterIter<'_, 'run, Q, F, Add, Remove> {
         self.iter_inner()
     }
     /// # 用途
-    /// entity 须通过本次 Q/F；values 为 Add 的同形输入，可短借，来源及有序组件清单须一致。
+    /// entity 须是本次可转换的活实体并通过 Q/F；values 为 Add 的同形输入，可短借，来源及有序组件清单须一致。
     /// Remove 无运行值；严格增删按当前位置检查，待增全缺、待删全在。
     /// 成功使用 this_run 直接写入并立即发布；空增删不搬移、不发布通知。
     /// 前置拒绝不修改实体；写入后失败沿 Alter::alter 的停止与局部清理。
@@ -240,7 +227,7 @@ where
     /// # 用途
     /// 修改最近成功取出的实体；values 必须为 Add 同形同源的输入，可短借。
     /// 未取项/已耗尽返回错误；重复按当前位置严格校验，须先结束当前结果借用。
-    /// 返回前立即发布，不改变本次固定原型列表和目标优先顺序。
+    /// 返回前立即发布，不改变本次有效源原型列表。
     pub fn alter<I: SystemBundle<Shape = Add>>(&mut self, values: I) -> Result<(), EcsError> {
         self.iter_alter_inner(values)
     }
@@ -258,6 +245,7 @@ mod cursor_lifetime_compile_checks {
             current: None,
             archetype_cursor: 0,
             member_cursor: 0,
+            fetch: None,
         }
     }
     fn reuse<'run, Q: crate::query::QueryData, F: crate::query::QueryFilter>(
@@ -273,12 +261,3 @@ mod cursor_lifetime_compile_checks {
         }
     }
 }
-// prepare 在已有目标优先原型顺序之上检查候选表顺序及表内变体顺序：非空严格转换的跨目标边要求目标先于源，
-// 覆盖所有可能源/目标变体（包括本次尚未存在但转换可创建的目标），不得只看当前匹配样本。
-// 同目标的同表迁移必须证明保留当前物理行，且只能修改最近 fetch 成功、游标已越过的实体；
-// 该次游标内任意 entity 的 QueryAlter::alter 不能交错，独占借用 source 须封住其他入口。
-// 对 Variants 表，采用 iteration_order 在该表上的投影作为表内顺序，不改变直接 variant 映射；
-// 表内投影需要穿插其他表、不能证明同表保行、出现聚合环或任何跨目标回流时，整次回退原 iteration_order，重新建立所需原型 fetch，
-// 即使通用 Query 使用表路由也须为 Alter 回退保留/派生原型执行描述；不将表条目编号冒充原型编号。
-// 表级遍历禁止重复覆盖；不引入 Entity 去重集或成员尾界，严格合法性仍在调用时按真实原型核验。
-// 全表 Q/F 覆盖也不代表 AlterPlan 可按表共享：未查询的稀疏组件仍影响完整目标组件集合与保留映射。

@@ -1,6 +1,6 @@
-//! Compares the old contiguous raw buffer and the segmented raw buffer on identical slots.
-use pi_arr::{ContiguousRawArr, SegmentedRawArr};
-use std::{alloc::Layout, hint::black_box};
+//! Compares a contiguous Vec baseline and the local raw array on identical u64 slots.
+use pi_ecs_storage::raw_arr::{RawArrSegment, SegmentedRawArr};
+use std::{alloc::Layout, hint::black_box, ops::Range};
 
 const SLOTS: usize = 65_536;
 
@@ -8,8 +8,38 @@ unsafe fn init_slot(ptr: *mut u8) {
     unsafe { ptr.cast::<u64>().write(0) };
 }
 
+// Fixture-specific adapter so both backends run the same timed loops.
+struct ContiguousSlots(Vec<u64>);
+
+impl ContiguousSlots {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn alloc(&mut self, index: usize) -> Option<*mut u8> {
+        if index >= self.0.len() {
+            self.0.resize(index + 1, 0);
+        }
+        Some(std::ptr::from_mut(&mut self.0[index]).cast())
+    }
+
+    fn get(&self, index: usize) -> Option<*mut u8> {
+        Some(std::ptr::from_ref(self.0.get(index)?).cast_mut().cast())
+    }
+
+    fn segments(&self, range: Range<usize>) -> impl Iterator<Item = RawArrSegment> + '_ {
+        let start = range.start;
+        let values = &self.0[range];
+        std::iter::once(RawArrSegment {
+            start,
+            ptr: values.as_ptr().cast_mut().cast(),
+            len: values.len(),
+        })
+    }
+}
+
 macro_rules! probe {
-    ($name:ident, $array:ty) => {
+    ($name:ident, $array:ty, $new:expr) => {
         mod $name {
             use super::*;
 
@@ -22,7 +52,7 @@ macro_rules! probe {
             }
 
             pub fn populated() -> $array {
-                let mut slots = unsafe { <$array>::new(Layout::new::<u64>(), init_slot, None) };
+                let mut slots = $new;
                 for i in 0..SLOTS {
                     let slot = slots.alloc(i).unwrap();
                     unsafe { slot.cast::<u64>().write(i as u64 + 1) };
@@ -98,8 +128,10 @@ macro_rules! probe {
     };
 }
 
-probe!(contiguous, ContiguousRawArr);
-probe!(segmented, SegmentedRawArr);
+probe!(contiguous, ContiguousSlots, ContiguousSlots::new());
+probe!(segmented, SegmentedRawArr, unsafe {
+    SegmentedRawArr::new(Layout::new::<u64>(), init_slot, None)
+});
 
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]

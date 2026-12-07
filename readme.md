@@ -14,10 +14,10 @@ pi_ecs 是一个由宿主显式驱动的 Rust ECS，当前支持串行执行。
 | 主题 | pi_ecs | Bevy ECS 0.17.2 |
 | --- | --- | --- |
 | 实体生命周期 | 裸 `Entity` 只是 World 内的代际键；`OwnedEntity` 和强关系容器可以保活实体。最后一份 strong 释放后先登记，在维护阶段销毁。 | [`Entity`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/entity/struct.Entity.html) 是标识，持有 ID 不会保活实体。 |
-| 分区与存储 | 键记录出生域，位置另存当前分区；迁区不搬组件。同一个 `TableEligible` 组件在基础表覆盖它时走列，否则走稀疏存储。 | 组件选择 [`StorageType`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/component/enum.StorageType.html)，默认 `Table`，也可选 `SparseSet`。 |
+| 分区与存储 | 键记录出生域，位置另存当前分区；迁区不搬组件。同一个 `TableEligible` 组件在基础表覆盖它时走 Table 列，否则走原型列。 | 组件选择 [`StorageType`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/component/enum.StorageType.html)，默认 `Table`，也可选 `SparseSet`。 |
 | 系统内结构写 | `Insert<B>` 和 `QueryAlter<Q, F, Add, Remove>` 在调用返回前发布。后启动的系统可以在同一 Stage 看到新原型。 | [`Commands`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Commands.html) 的队列在 `ApplyDeferred` 时应用；使用独占 World 也可以直接修改。 |
 | 调度 | 宿主显式运行命名 Schedule，Stage 顺序执行。当前支持串行执行器；阶段内根据访问声明推导顺序。 | Schedule 同样可以显式运行；[执行器](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/schedule/enum.ExecutorKind.html) 还支持多线程，系统顺序也可显式配置。 |
-| 查询与移除通知 | 用 `Query` 读、用 `QueryMut` 写；关系组件返回专用访问对象。`RemovedReader<T>` 还能短借移出的旧组件值。 | [`Query`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Query.html) 同时支持共享和可变查询；[`RemovedComponents<T>`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/lifecycle/struct.RemovedComponents.html) 提供被移除组件的实体 ID，不提供旧值。 |
+| 查询与移除通知 | 用 `Query` 读写；`get` 取共享结果，`get_mut` 取可写结果；关系组件返回专用访问对象。`RemovedReader<T>` 还能短借移出的旧组件值。 | [`Query`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/system/struct.Query.html) 同时支持共享和可变查询；[`RemovedComponents<T>`](https://docs.rs/bevy_ecs/0.17.2/bevy_ecs/lifecycle/struct.RemovedComponents.html) 提供被移除组件的实体 ID，不提供旧值。 |
 
 pi_ecs 的类型化命令队列有独立的模拟时钟、定时和取消能力，与 `Insert` / `QueryAlter` 的即时发布是两套机制。
 
@@ -48,13 +48,13 @@ position=10 next=13
 
 ### 3. 一个具体查询：Motion
 
-`Query<'_, Motion>` 返回 `MotionItem`，字段是完整实体键、必需的 `Position` 和可选的 `Velocity`。两个原型共享一张 `[Position]` 基础表，但查询按原型分流：位置读表列；有速度时才按完整实体键读取稀疏槽，否则返回 `None`。
+`Query<'_, Motion>` 返回 `MotionItem`，字段是完整实体键、必需的 `Position` 和可选的 `Velocity`。两个原型共享一张 `[Position]` 基础表，但查询按原型分流：位置读表列；有速度时才按完整实体键读取独立存储槽，否则返回 `None`。
 
-![Motion 查询：按原型分流，位置走表列，速度走稀疏槽或返回 None](design/unified-partitioned-ecs/query-motion.svg)
+![Motion 查询：按原型分流，位置走表列，速度走独立存储槽或返回 None](design/unified-partitioned-ecs/query-motion.svg)
 
 ## 常见系统用法
 
-下面是一份完整的一轮模拟，可作为使用本仓库的应用入口。它先创建实体，再用 `Res<Step>` 读取配置、用 `QueryMut` 更新位置，最后用过滤查询读回结果。最后一个系统用 `Local<u32>` 保存自己的调用次数，并把实体数量写入 `ResMut<Stats>`。注意：这里用不同 Stage 明确表达“创建 → 更新 → 统计”的业务顺序。
+下面是一份完整的一轮模拟，可作为使用本仓库的应用入口。它先创建实体，再用 `Res<Step>` 读取配置、用 `Query` 更新位置，最后用过滤查询读回结果。最后一个系统用 `Local<u32>` 保存自己的调用次数，并把实体数量写入 `ResMut<Stats>`。注意：这里用不同 Stage 明确表达“创建 → 更新 → 统计”的业务顺序。
 
 ```rust
 use pi_ecs::{
@@ -91,7 +91,7 @@ fn seed(mut insert: Insert<'_, (ComponentValue<Position>, ComponentValue<Velocit
     entity.forget();
 }
 
-fn advance(mut query: QueryMut<'_, (&'static mut Position, &'static Velocity)>, step: Res<'_, Step>) {
+fn advance(mut query: Query<'_, (&'static mut Position, &'static Velocity)>, step: Res<'_, Step>) {
     for (mut position, velocity) in query.iter_mut().unwrap() {
         position.0 += velocity.0 * step.0;
     }
@@ -115,7 +115,7 @@ fn main() -> Result<(), EcsError> {
     let mut app = App::new(World::new()?).map_err(|rejected| rejected.error)?;
     let mut world = app.world_mut()?;
     let position = world.register_component::<Position>(StoragePolicy::TableEligible)?;
-    world.register_component::<Velocity>(StoragePolicy::SparseOnly)?;
+    world.register_component::<Velocity>(StoragePolicy::IndependentOnly)?;
     world.register_table(&[position])?;
     world.register_resource::<Step>()?;
     world.register_resource::<Stats>()?;
@@ -151,7 +151,7 @@ fn main() -> Result<(), EcsError> {
 
 | 想做什么 | 参数与用法 | 仓库范例 |
 | --- | --- | --- |
-| 读取或修改实体 | `Query::iter()` / `QueryMut::iter_mut()`；`With<T>` 筛选有组件的实体，`Option<&T>` 在缺失时返回 `None` | [Motion](examples/motion.rs)、[系统参数](crates/pi_ecs_schedule/tests/system_params.rs) |
+| 读取或修改实体 | `Query::iter()` / `Query::iter_mut()`；`With<T>` 筛选有组件的实体，`Option<&T>` 在缺失时返回 `None` | [Motion](examples/motion.rs)、[系统参数](crates/pi_ecs_schedule/tests/system_params.rs) |
 | 读写资源、保留系统私有状态 | `Res<T>`、`ResMut<T>`、`Option<ResMut<T>>` 和 `Local<T>` | [资源和 Local 用例](crates/pi_ecs_schedule/tests/system_params.rs) |
 | 分时使用互斥参数 | `ParamSet` 用 `p0()`、`p1()` 依次短借；先结束上一个借用 | [同一资源分时写入](crates/pi_ecs_schedule/tests/system_params.rs) |
 | 创建实体或为已有实体增删组件 | `Insert<B>` 返回初始 strong；`QueryAlter<Q, F, Add, Remove>` 只接受匹配的实体和严格增删 | [Insert](crates/pi_ecs_schedule/tests/insert.rs)、[QueryAlter](crates/pi_ecs_schedule/tests/query_alter.rs) |
@@ -358,8 +358,8 @@ fn print_tree(scope: &EntityScope<'_>, entity: Entity, depth: usize) -> Result<(
 
 fn main() -> Result<(), EcsError> {
     let mut world = World::new()?;
-    world.register_component::<Name>(StoragePolicy::SparseOnly)?;
-    world.register_component::<Children>(StoragePolicy::SparseOnly)?;
+    world.register_component::<Name>(StoragePolicy::IndependentOnly)?;
+    world.register_component::<Children>(StoragePolicy::IndependentOnly)?;
     world.finish_registration()?;
 
     let entities = world.entity_scope(|scope| {

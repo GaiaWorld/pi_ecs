@@ -330,20 +330,12 @@ impl<T: Send + Sync + 'static> crate::resource_param::Res<'_, T> {
 }
 impl<T: Send + Sync + 'static> crate::resource_param::Res<'_, T> {
     pub(crate) fn res_is_added(_value: &crate::resource_param::Res<'_, T>) -> bool {
-        _value.ticks.added <= _value.window.this_run
-            && _value
-                .window
-                .last_run
-                .is_none_or(|last| _value.ticks.added > last)
+        _value.window.contains(Some(_value.ticks.added))
     }
 }
 impl<T: Send + Sync + 'static> crate::resource_param::Res<'_, T> {
     pub(crate) fn res_is_changed(_value: &crate::resource_param::Res<'_, T>) -> bool {
-        _value.ticks.changed <= _value.window.this_run
-            && _value
-                .window
-                .last_run
-                .is_none_or(|last| _value.ticks.changed > last)
+        _value.window.contains(Some(_value.ticks.changed))
     }
 }
 impl<T: Send + Sync + 'static> crate::resource_param::ResMut<'_, T> {

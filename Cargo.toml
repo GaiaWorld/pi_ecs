@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/pi_ecs_types", "crates/pi_ecs_storage", "crates/pi_ecs_command", "crates/pi_ecs_core", "crates/pi_ecs_schedule", "crates/pi_ecs_macros", "crates/pi_ecs_app", "crates/pi_ecs_partition"]
+members = [".", "crates/pi_ecs_types", "crates/pi_ecs_storage", "crates/pi_ecs_command", "crates/pi_ecs_core", "crates/pi_ecs_schedule", "crates/pi_ecs_macros", "crates/pi_ecs_app", "crates/pi_ecs_partition", "crates/pi_ecs_sim_time"]
 resolver = "2"
 
 [workspace.package]
@@ -9,8 +9,8 @@ publish = false
 
 [workspace.dependencies]
 pi_result = "0.2"
-pi_cancel_timer = "0.6"
-pi_slot_wheel = "0.6"
+pi_cancel_timer = "0.8.0"
+pi_ecs_sim_time = { path = "crates/pi_ecs_sim_time" }
 pi_ecs_types = { path = "crates/pi_ecs_types" }
 pi_ecs_storage = { path = "crates/pi_ecs_storage" }
 pi_ecs_command = { path = "crates/pi_ecs_command" }
@@ -24,9 +24,9 @@ pi_null = "0.2"
 pi_slotmap = "0.5"
 pi_slot = "2.2"
 pi_slot_deque = "0.5"
-pi_arr = "0.33"
 pi_buckets = "0.5"
-pi_append_vec = "0.7"
+pi_arr = "0.35"
+pi_append_vec = "0.7.1"
 pi_graph_core = "0.6"
 pi_graph_storage = "0.6"
 pi_graph_algo = "0.6"
@@ -45,6 +45,7 @@ name = "motion"
 name = "hello_people"
 
 [dependencies]
+pi_ecs_sim_time.workspace = true
 pi_ecs_types.workspace = true
 pi_ecs_storage.workspace = true
 pi_ecs_core.workspace = true

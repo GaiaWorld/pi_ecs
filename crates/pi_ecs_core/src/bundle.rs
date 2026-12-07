@@ -66,13 +66,13 @@ impl<B0: SystemBundle, B1: SystemBundle, B2: SystemBundle, B3: SystemBundle, B4:
 }
 
 impl<
-        B0: SystemBundle,
-        B1: SystemBundle,
-        B2: SystemBundle,
-        B3: SystemBundle,
-        B4: SystemBundle,
-        B5: SystemBundle,
-    > SystemBundle for (B0, B1, B2, B3, B4, B5)
+    B0: SystemBundle,
+    B1: SystemBundle,
+    B2: SystemBundle,
+    B3: SystemBundle,
+    B4: SystemBundle,
+    B5: SystemBundle,
+> SystemBundle for (B0, B1, B2, B3, B4, B5)
 {
     type Shape = (
         B0::Shape,
@@ -85,14 +85,14 @@ impl<
 }
 
 impl<
-        B0: SystemBundle,
-        B1: SystemBundle,
-        B2: SystemBundle,
-        B3: SystemBundle,
-        B4: SystemBundle,
-        B5: SystemBundle,
-        B6: SystemBundle,
-    > SystemBundle for (B0, B1, B2, B3, B4, B5, B6)
+    B0: SystemBundle,
+    B1: SystemBundle,
+    B2: SystemBundle,
+    B3: SystemBundle,
+    B4: SystemBundle,
+    B5: SystemBundle,
+    B6: SystemBundle,
+> SystemBundle for (B0, B1, B2, B3, B4, B5, B6)
 {
     type Shape = (
         B0::Shape,
@@ -106,15 +106,15 @@ impl<
 }
 
 impl<
-        B0: SystemBundle,
-        B1: SystemBundle,
-        B2: SystemBundle,
-        B3: SystemBundle,
-        B4: SystemBundle,
-        B5: SystemBundle,
-        B6: SystemBundle,
-        B7: SystemBundle,
-    > SystemBundle for (B0, B1, B2, B3, B4, B5, B6, B7)
+    B0: SystemBundle,
+    B1: SystemBundle,
+    B2: SystemBundle,
+    B3: SystemBundle,
+    B4: SystemBundle,
+    B5: SystemBundle,
+    B6: SystemBundle,
+    B7: SystemBundle,
+> SystemBundle for (B0, B1, B2, B3, B4, B5, B6, B7)
 {
     type Shape = (
         B0::Shape,
@@ -139,7 +139,7 @@ pub struct ComponentValue<C: Component<Access = PlainAccess>>(
 pub struct BundleContext<'a> {
     /// 不复用的目标 World 身份。
     /// 短借身份表，不跨回调/析构持 Ref。
-    pub(crate) entities: &'a crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'a crate::entity_store::EntityStore,
     /// 同源归零登记。
     pub(crate) pending: &'a crate::destruction::PendingDestruction,
     /// 停止状态，禁止新增责任但允许已有责任释放。
@@ -331,16 +331,8 @@ impl<B0: Bundle, B1: Bundle, B2: Bundle, B3: Bundle, B4: Bundle, B5: Bundle, B6:
     }
 }
 
-impl<
-        B0: Bundle,
-        B1: Bundle,
-        B2: Bundle,
-        B3: Bundle,
-        B4: Bundle,
-        B5: Bundle,
-        B6: Bundle,
-        B7: Bundle,
-    > Bundle for (B0, B1, B2, B3, B4, B5, B6, B7)
+impl<B0: Bundle, B1: Bundle, B2: Bundle, B3: Bundle, B4: Bundle, B5: Bundle, B6: Bundle, B7: Bundle>
+    Bundle for (B0, B1, B2, B3, B4, B5, B6, B7)
 {
     /// # 用途
     /// 按元组位置描述嵌套类型，空元组为空集合；入口核验重复。

@@ -28,20 +28,26 @@ impl Fixture {
         world.finish_registration().unwrap();
         for n in 1..=ROWS {
             world
-                .insert(AllocationDomain(0), ComponentValue(Value(u64::from(n))))
-                .unwrap()
-                .forget();
+                .entity_scope(|scope| {
+                    Ok(scope
+                        .insert(AllocationDomain(0), ComponentValue(Value(u64::from(n))))?
+                        .forget())
+                })
+                .unwrap();
         }
-        let query = world.query::<&Value>().unwrap();
+        let query = world.query_state::<&Value>().unwrap();
         Self { world, query }
     }
 
     fn scan(&mut self, repeats: u32) -> u64 {
-        // SAFETY: this fixture is exclusively owned; there are no concurrent accesses.
-        let query = unsafe { self.query.query(&mut self.world) }.unwrap();
-        (0..repeats)
-            .map(|_| query.iter().unwrap().map(|v| black_box(v.0)).sum::<u64>())
-            .sum()
+        self.world
+            .entity_scope(|scope| {
+                let query = scope.bind_read_query(&mut self.query)?;
+                Ok((0..repeats)
+                    .map(|_| query.iter().unwrap().map(|v| black_box(v.0)).sum::<u64>())
+                    .sum())
+            })
+            .unwrap()
     }
 }
 

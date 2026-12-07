@@ -29,10 +29,4 @@ impl World {
     pub fn command_receiver<C: Send + 'static>(&mut self) -> Result<CommandReceiver<C>, EcsError> {
         Self::command_receiver_inner::<C>(self)
     }
-    /// 静止点将模拟时间推进到 now，禁止倒退；到期项在原队列变为可见，TimerKey 同时失效。
-    /// 到期项按定时轮 pop 顺序追加就绪尾，不额外排序；即时项按接受顺序显现。
-    /// 不调用业务回调，不再次检查容量；运行中或关闭后拒绝推进。
-    pub fn advance_command_time(&mut self, now: SimulationTick) -> Result<(), EcsError> {
-        Self::command_advance_inner(self, now)
-    }
 }

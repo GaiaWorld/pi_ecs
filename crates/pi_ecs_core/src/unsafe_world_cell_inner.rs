@@ -16,7 +16,7 @@ mod rc_system_session_tests {
         }
         let mut world = World::new().unwrap();
         let id = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         let mut reader = world
             .notifications
@@ -80,7 +80,7 @@ mod rc_system_session_tests {
         }
         let mut world = World::new().unwrap();
         let id = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         let mut reader = world
             .notifications
@@ -136,12 +136,14 @@ mod rc_system_session_tests {
                             let old = batch.next().unwrap();
                             assert_eq!(old.value.0, 7);
                             assert_eq!(old.header.sequence.0, 0);
-                            assert!(cell.notifications().components[id.0 as usize]
-                                .removed
-                                .as_ref()
-                                .unwrap()
-                                .try_borrow_mut()
-                                .is_err());
+                            assert!(
+                                cell.notifications().components[id.0 as usize]
+                                    .removed
+                                    .as_ref()
+                                    .unwrap()
+                                    .try_borrow_mut()
+                                    .is_err()
+                            );
                         }
                         let mut batch = cell.read_removed::<Value>(&mut reader).unwrap();
                         assert_eq!(batch.next().unwrap().value.0, 19);
@@ -157,23 +159,24 @@ mod rc_system_session_tests {
         world.close().unwrap();
     }
 
-    // Seam: 前置失败不进入用户系统；耗尽不回绕且不自行复活停止态。
+    // Seam: 前置失败不进入用户系统；时钟回绕不影响执行门禁。
     #[test]
-    fn rc_system_session_rejects_stale_version_and_tick_exhaustion() {
+    fn rc_system_session_rejects_stale_version_and_wraps_tick() {
         let mut world = World::new().unwrap();
         world.finish_registration().unwrap();
         let declaration = AccessTree::Together(vec![]);
         world
             .schedule_scope(|world| {
                 let version = UnsafeWorldCell::from_ref(world).archetype_revision().0;
-                assert!(unsafe {
-                    world.system_scope(&declaration, version + 1, |_| panic!("stale"))
-                }
-                .is_err());
+                assert!(
+                    unsafe { world.system_scope(&declaration, version + 1, |_| panic!("stale")) }
+                        .is_err()
+                );
                 // 只注入无法通过正常次数到达的时钟上界，授权仍由真实根入口取得。
-                world.change_tick = u32::MAX;
-                assert!(unsafe { world.next_system_tick() }.is_err());
-                assert_eq!(world.read_change_tick().get(), u32::MAX);
+                world.change_tick =
+                    crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MAX);
+                assert_eq!(unsafe { world.next_system_tick() }?.get(), 1);
+                assert_eq!(world.read_change_tick().get(), 1);
                 Ok(())
             })
             .unwrap();
@@ -206,13 +209,15 @@ mod rc_system_session_tests {
             })
             .unwrap();
         assert!(!world.is_stopped());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.schedule_scope(|world| {
-                let version = UnsafeWorldCell::from_ref(world).archetype_revision().0;
-                unsafe { world.system_scope(&declaration, version, |_| panic!("user system")) }
-            });
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = world.schedule_scope(|world| {
+                    let version = UnsafeWorldCell::from_ref(world).archetype_revision().0;
+                    unsafe { world.system_scope(&declaration, version, |_| panic!("user system")) }
+                });
+            }))
+            .is_err()
+        );
         assert!(world.is_stopped());
         world.close().unwrap();
     }
@@ -282,16 +287,9 @@ impl crate::world::World {
                 "系统 tick 要求根 Running",
             ));
         }
-        let next = self.change_tick.checked_add(1).ok_or_else(|| {
-            pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                "系统 tick 耗尽",
-            )
-        })?;
-        self.change_tick = next;
-        Ok(crate::change_detection::ChangeTick::new(
-            std::num::NonZeroU32::new(next).expect("非零系统 tick"),
-        ))
+        unsafe { Self::maintain_change_ticks(self) };
+        self.change_tick = self.change_tick.next();
+        Ok(self.change_tick)
     }
     pub(super) fn system_scope_inner<R>(
         &mut self,
@@ -355,12 +353,14 @@ fn root_session_and_maintenance_share_the_same_gate() {
         })
         .unwrap();
     world.flush_destruction().unwrap();
-    assert!(world
-        .schedule_scope(|world| {
-            world.stop_in_run()?;
-            Ok(())
-        })
-        .is_err());
+    assert!(
+        world
+            .schedule_scope(|world| {
+                world.stop_in_run()?;
+                Ok(())
+            })
+            .is_err()
+    );
     assert!(world.is_stopped());
     assert!(world.flush_destruction().is_err());
     world.close().unwrap();
@@ -390,7 +390,9 @@ impl<'w> UnsafeWorldCell<'w> {
             let pointer = self.pointer.as_ptr();
             (
                 (*pointer).layout_epoch,
-                (&*std::ptr::addr_of!((*pointer).registry.archetypes)).len(),
+                (&*std::ptr::addr_of!((*pointer).storage))
+                    .as_ref()
+                    .map_or(0, pi_ecs_storage::storage::WorldStorage::archetype_count),
             )
         }
     }
@@ -446,7 +448,7 @@ impl UnsafeWorldCell<'_> {
             .subscriptions
             .get(_reader.id)
             .ok_or_else(|| invalid("通知订阅已失效"))?;
-        let index = state.stream.0 .0 as usize;
+        let index = state.stream.0.0 as usize;
         if state.stream.1 != crate::notification::NoticeKind::Removed
             || notifications.type_ids.get(index).copied().flatten()
                 != Some(std::any::TypeId::of::<T>())

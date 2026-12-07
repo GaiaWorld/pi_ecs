@@ -1,38 +1,68 @@
-//! 只点查已发布实体，不读取原型成员列表；支持只读及可变组件描述。
-#[path = "lookup_inner.rs"]
-mod lookup_inner;
-use crate::{
-    access::RunAccess,
-    query::{NoFilter, QueryData, QueryFilter, QueryState, ReadOnlyQueryData},
-};
+//! 点查参数，不申请成员扫描权限；读写投影与 Query 一致。
+use crate::query::{NoFilter, QueryBinding, QueryData, QueryFilter, ReadOnlyItem};
 use pi_ecs_types::{entity::Entity, error::EcsError};
-/// 本次点查参数；Q 决定值权限，F 限定范围，不因点查豁免别名或过滤检查。
-/// 普通添加/删除不搬移其他存活值；目标隐藏行不可查询，finish 前必须释放全部结果。
-pub struct Lookup<'a, Q: QueryData, F: QueryFilter = NoFilter> {
-    /// 已准备匹配计划；复用 QueryState.cache.tables：
-    /// 校验完整 Entity 与当前位置后按 Table 直取统一条目，Variants 才查 variant 映射。
-    /// 全表路径不访问原型成员，不跳过动态过滤/权限/类型/发布校验；不取得遍历权限。
-    pub(crate) state: &'a mut QueryState<Q, F>,
-    /// 本次组件读写授权，保持到本系统 finish；不能用共享 World 伪造。
-    pub(crate) access: RunAccess<'a>,
-    /// 系统固定窗口及写 tick，变化过滤与值包装共用，不在点查时重新分配。
-    pub(crate) window: crate::change_detection::ChangeWindow,
+
+/// 按完整实体键点查已发布实体，原始 Q 决定系统授权。
+pub struct Lookup<'w, Q: QueryData, F: QueryFilter = NoFilter> {
+    /// 共用查询绑定；只暴露点查，结果不能超过本次借用。
+    pub(crate) binding: QueryBinding<'w, Q, F>,
 }
+
 impl<Q: QueryData, F: QueryFilter> Lookup<'_, Q, F> {
-    /// strong=0 且位置非 Null 仍可读写组件；不增持强引用，归零身份不能升级或结构修改。
-    /// entity 完整有效且已发布，满足 Q/F 及授权范围；否则错误且不改值。
-    /// 短借用 self 防止重复实体可变结果并存；返回 Mut 按既定变化规则工作。
+    /// # 用途
+    /// 按 entity 点查原描述的结果，独占短借期间不能再次借用该 Lookup。
+    /// 实体未发布或过滤不符时返回分类错误。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::get_mut_inner(self, entity)
+        self.binding.get_mut(entity)
     }
 }
-impl<Q: ReadOnlyQueryData, F: QueryFilter> Lookup<'_, Q, F> {
-    /// 待销毁但尚未隐藏的位置仍可查询，与遍历相同，不以 strong 计数额外过滤。
-    /// entity 为已发布实体且通过全部过滤/权限；错误不修改数据，共享结果可同时存在。
-    pub fn get(&self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::get_inner(self, entity)
+
+impl<Q: QueryData, F: QueryFilter> Lookup<'_, Q, F> {
+    /// # 用途
+    /// 按 entity 取得只读投影，不写值或标记变化；缺失或不匹配时返回分类错误。
+    pub fn get(&self, entity: Entity) -> Result<ReadOnlyItem<'_, '_, Q>, EcsError> {
+        self.binding.get(entity)
     }
 }
-// 参数注入使用 RunAccess::bind_lookup，配置为 ()；prepare 刷新同源匹配并展开实际值/tick 权限。
-// 绑定与权限展开芯尚未实现；本次窗口按值保存在 Lookup，不借临时 SystemRunContext。
-// 与隐藏行追加可兼容，不等于与源可变查询无冲突；重叠值读写仍拒绝或证明范围互斥。
+
+impl<'w, Q: QueryData, F: QueryFilter> Lookup<'w, Q, F> {
+    /// Looks up every key in input order; duplicates are allowed and an error returns no partial results.
+    pub fn get_many<const N: usize>(
+        &self,
+        entities: [Entity; N],
+    ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], crate::query::BatchQueryError> {
+        self.binding.get_many(entities)
+    }
+
+    /// Looks up keys in input order, returning a result for each key.
+    pub fn iter_many<I: IntoIterator<Item = Entity>>(
+        &self,
+        entities: I,
+    ) -> crate::query::QueryMany<'_, 'w, Q, F, I::IntoIter> {
+        crate::query::QueryMany {
+            query: &self.binding,
+            entities: entities.into_iter(),
+        }
+    }
+}
+
+impl<'w, Q: QueryData, F: QueryFilter> Lookup<'w, Q, F> {
+    /// Looks up every key in input order; duplicate keys are rejected before fetching values.
+    pub fn get_many_mut<const N: usize>(
+        &mut self,
+        entities: [Entity; N],
+    ) -> Result<[Q::Item<'_, '_>; N], crate::query::BatchQueryError> {
+        self.binding.get_many_mut(entities)
+    }
+
+    /// Looks up keys in input order with a short borrow per result; duplicates are allowed.
+    pub fn iter_many_mut<I: IntoIterator<Item = Entity>>(
+        &mut self,
+        entities: I,
+    ) -> crate::query::QueryManyMut<'_, 'w, Q, F, I::IntoIter> {
+        crate::query::QueryManyMut {
+            query: &mut self.binding,
+            entities: entities.into_iter(),
+        }
+    }
+}

@@ -37,7 +37,7 @@ impl NoticeAccessSource<'_> {
     /// observations 每项产生对应流 Read；组件值 Write 产生 Changed Write；资源/多例不产流访问。
     /// Insert 目标的每个组件与 Alter added 均产生 Added、Changed Write；Alter removed 产生 Removed Write。
     /// 保留值搬移不产生 Changed，过滤/只读值不产生发布。空匹配不删潜在能力。
-    /// 此处仅推导：跨系统同流读写/写写排斥、发布先观察；同系统写令牌可轮流短追加，
+    /// 此处仅推导：同流读写排斥、发布先观察；发布者在流内排队短追加，
     /// 不把它们当作同时存活的 &mut 流；同流 Reader 与潜在写参数仍拒绝。
     pub fn visit(&self, visit: impl FnMut(NoticeAccess)) {
         self.visit_inner(visit)
@@ -129,8 +129,8 @@ impl AccessDeclaration {
     /// ParamSet 可轮流获取冲突参数，每次切换释放全部结果及物理 fetch 缓存，再从逻辑编号重新绑定。
     /// 组件头仍按值权限检查：相同头重叠读写拒绝，不同头/不同用途类型及单查询不同实体可同时返回。
     /// 通知以 (ComponentId, NoticeKind) 分流授权；只读目录不独占管理器，其他流追加可共存。
-    /// 同流读写拒绝；同流写写在同系统可轮流短追加，不持流写 guard 跨用户调用，值别名仍独立拒绝。
-    /// 跨系统同流写写排斥，同流独立订阅读读兼容；观察与对应组件值写的业务冲突另行检查。
+    /// 同流读写拒绝；发布者在流内排队短追加，不持流写 guard 跨用户调用，值别名仍独立拒绝。
+    /// 跨系统同流发布兼容，同流独立订阅读读兼容；观察与对应组件值写的业务冲突另行检查。
     pub fn conflicts(&self, other: &Self) -> bool {
         Self::conflicts_inner(self, other)
     }
@@ -184,7 +184,7 @@ impl ResolvedAccess {
     /// 值访问：同组件、至少一方写、且分区+原型集合相交才冲突；实体成员访问之间不冲突。
     /// 首版任一方有结构写即视为跨系统冲突，结构系统独占运行；不因原型不相交而放行。
     /// 观察与对应组件的写冲突；无结构写时资源/多例及普通值/成员沿用范围规则。
-    /// 通知物理访问按组件+种类展开；潜在同流写写排斥，即使值原型不相交，读读兼容、不同流独立。
+    /// 通知物理访问按组件+种类展开；同流只排斥读写，发布者在流内排队，不因此串行整个系统。
     /// 潜在 Changed 发布由组件值写声明保守导出，不依赖订阅/tick 开关；结构发布导出 Added/Changed/Removed。
     /// 同组件值 Write 与 tick_reads 在原型范围重叠时排斥，两方向均检查；tick 读读兼容。
     /// 不按追踪开关或当前 tick 真假跳过；纯 tick 读不得经 visit_notice_access 推导为值写/通知发布。
@@ -279,6 +279,10 @@ impl<'w> RunAccess<'w> {
 /// # 用途
 /// 排序用逻辑原型全集，含已发布组合与 Insert 种子，以及本阶段全部 Alter 转换的保守闭包；不创建 variant。
 pub struct OrderingArchetypes {
+    /// 具有全 World 独立后端的组件（升序）；缺少明细时保守判断。
+    pub independent_components: Option<Box<[ComponentId]>>,
+    /// 每个逻辑原型实际使用的物理 Table，和 components 平行。
+    pub tables: Box<[pi_ecs_types::entity::TableId]>,
     /// 规范化去重的完整组件组合，每组合有冻结时已登记 Table；逻辑序号不是真实 ArchetypeId。
     pub components: Box<[Box<[ComponentId]>]>,
 }
@@ -306,36 +310,17 @@ impl<'w> RunAccess<'w> {
     /// # Safety
     /// 调用方是已校验 SystemParam::fetch；原根会话覆盖全部 Item/结果且排除冲突参数。
     /// 同一位置仅兑现一次，ParamSet 必须先缩短 State/授权寿命，不能同时使用父权限及派生权限。
-    pub unsafe fn bind_query<Q: crate::query::ReadOnlyQueryData, F: crate::query::QueryFilter>(
+    pub unsafe fn bind_query<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         self,
         state: &'w mut crate::query::QueryState<Q, F>,
         window: crate::change_detection::ChangeWindow,
     ) -> Result<crate::query::Query<'w, Q, F>, EcsError> {
         self.bind_query_inner(state, window)
     }
-    /// # 用途
-    /// 消费当前参数叶子的 self，state 为同源已准备且未注销状态，window 为本系统固定窗口。
-    /// 先检查 World 身份、准备有效和完整 Q/F 值/tick 权限覆盖；Alter 还须覆盖完整源/目标结构写。
-    /// 错误不交付 Item、不新增登记或刷新匹配，不分配 tick/门禁；成功保留原叶子描述及按值窗口。
-    /// 结果引用原声明/World 和 state，不借用临时上下文；写标记只使用 window.this_run。
+
+    /// Binds a point-only query with the original leaf authorization.
     /// # Safety
-    /// 调用方是已校验 SystemParam::fetch；原根会话覆盖全部 Item/结果且排除冲突参数。
-    /// 同一位置仅兑现一次，ParamSet 必须先缩短 State/授权寿命，不能同时使用父权限及派生权限。
-    pub unsafe fn bind_query_mut<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
-        self,
-        state: &'w mut crate::query::QueryState<Q, F>,
-        window: crate::change_detection::ChangeWindow,
-    ) -> Result<crate::query::QueryMut<'w, Q, F>, EcsError> {
-        self.bind_query_mut_inner(state, window)
-    }
-    /// # 用途
-    /// 消费当前参数叶子的 self，state 为同源已准备且未注销状态，window 为本系统固定窗口。
-    /// 先检查 World 身份、准备有效和完整 Q/F 值/tick 权限覆盖；Alter 还须覆盖完整源/目标结构写。
-    /// 错误不交付 Item、不新增登记或刷新匹配，不分配 tick/门禁；成功保留原叶子描述及按值窗口。
-    /// 结果引用原声明/World 和 state，不借用临时上下文；写标记只使用 window.this_run。
-    /// # Safety
-    /// 调用方是已校验 SystemParam::fetch；原根会话覆盖全部 Item/结果且排除冲突参数。
-    /// 同一位置仅兑现一次，ParamSet 必须先缩短 State/授权寿命，不能同时使用父权限及派生权限。
+    /// This run access covers the query data and filter for the lease.
     pub unsafe fn bind_lookup<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         self,
         state: &'w mut crate::query::QueryState<Q, F>,

@@ -26,7 +26,7 @@ mod component_release_batch {
                 binding,
                 entities,
                 commands,
-                simulation_tick,
+
                 resources,
                 query_defaults,
                 multi_resources,
@@ -51,44 +51,44 @@ mod component_release_batch {
             entity_container::{EntityDeque, EntityList, EntityQueue},
         };
         let mut w = EmptyWorld::new();
-        w.0.register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+        w.0.register_component::<EntityList<()>>(StoragePolicy::IndependentOnly)
             .unwrap();
-        w.0.register_component::<EntityList<u32>>(StoragePolicy::SparseOnly)
+        w.0.register_component::<EntityList<u32>>(StoragePolicy::IndependentOnly)
             .unwrap();
-        w.0.register_component::<EntityQueue<()>>(StoragePolicy::SparseOnly)
+        w.0.register_component::<EntityQueue<()>>(StoragePolicy::IndependentOnly)
             .unwrap();
-        w.0.register_component::<EntityDeque<()>>(StoragePolicy::SparseOnly)
+        w.0.register_component::<EntityDeque<()>>(StoragePolicy::IndependentOnly)
             .unwrap();
         let a = w.0.entity_nodes.get::<EntityList<()>>();
         let held = a.links.try_borrow_mut().unwrap();
-        assert!(w
-            .0
-            .entity_nodes
-            .get::<EntityList<()>>()
-            .links
-            .try_borrow()
-            .is_err());
-        assert!(w
-            .0
-            .entity_nodes
-            .get::<EntityList<u32>>()
-            .links
-            .try_borrow_mut()
-            .is_ok());
-        assert!(w
-            .0
-            .entity_nodes
-            .get::<EntityQueue<()>>()
-            .links
-            .try_borrow_mut()
-            .is_ok());
-        assert!(w
-            .0
-            .entity_nodes
-            .get::<EntityDeque<()>>()
-            .deque
-            .try_borrow_mut()
-            .is_ok());
+        assert!(
+            w.0.entity_nodes
+                .get::<EntityList<()>>()
+                .links
+                .try_borrow()
+                .is_err()
+        );
+        assert!(
+            w.0.entity_nodes
+                .get::<EntityList<u32>>()
+                .links
+                .try_borrow_mut()
+                .is_ok()
+        );
+        assert!(
+            w.0.entity_nodes
+                .get::<EntityQueue<()>>()
+                .links
+                .try_borrow_mut()
+                .is_ok()
+        );
+        assert!(
+            w.0.entity_nodes
+                .get::<EntityDeque<()>>()
+                .deque
+                .try_borrow_mut()
+                .is_ok()
+        );
         drop(held);
     }
 
@@ -102,11 +102,10 @@ mod component_release_batch {
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
             let mut w = EmptyWorld::new();
             let id =
-                w.0.register_component::<EntityList<()>>(StoragePolicy::SparseOnly)
+                w.0.register_component::<EntityList<()>>(StoragePolicy::IndependentOnly)
                     .unwrap();
             let entity =
                 w.0.entities
-                    .borrow_mut()
                     .allocate(
                         pi_ecs_types::entity::AllocationDomain(0),
                         pi_ecs_types::entity::EntityLocation::from_parts(
@@ -165,7 +164,7 @@ mod component_release_batch {
             };
             assert_eq!(old.len(), 2);
             drop(old);
-            assert_eq!(w.0.entities.borrow().counts(entity), Some((2, 0)));
+            assert_eq!(w.0.entities.counts(entity), Some((2, 0)));
             let address = NonNull::from(&mut **head).cast();
             let context = ReleaseContext { world: cell, mode };
             unsafe {
@@ -175,7 +174,7 @@ mod component_release_batch {
                     OwningPtr::from_raw(address),
                 );
             }
-            assert_eq!(w.0.entities.borrow().counts(entity), Some((0, 0)));
+            assert_eq!(w.0.entities.counts(entity), Some((0, 0)));
             assert_eq!(
                 w.0.pending_destruction.pending.len(),
                 usize::from(mode == ReleaseMode::Normal)
@@ -206,12 +205,13 @@ mod component_release_batch {
             let id = world
                 .0
                 .registry
-                .register_component::<WeakEntities<3, ContainerPurpose>>(StoragePolicy::SparseOnly)
+                .register_component::<WeakEntities<3, ContainerPurpose>>(
+                    StoragePolicy::IndependentOnly,
+                )
                 .unwrap();
             let entity = world
                 .0
                 .entities
-                .borrow_mut()
                 .allocate(
                     pi_ecs_types::entity::AllocationDomain(0),
                     pi_ecs_types::entity::EntityLocation::from_parts(
@@ -263,13 +263,8 @@ mod component_release_batch {
             assert!(read.upgrade(2).unwrap().is_none());
             drop(read);
             drop(owner);
-            world.0.entities.borrow_mut().begin_destroy(entity).unwrap();
-            assert!(!world
-                .0
-                .entities
-                .borrow_mut()
-                .finish_destroy(entity)
-                .unwrap());
+            world.0.entities.begin_destroy(entity).unwrap();
+            assert!(!world.0.entities.finish_destroy(entity).unwrap());
             let removed = unsafe {
                 <WeakAccess as ComponentPolicy<WeakEntities<3, ContainerPurpose>>>::read_removed(
                     &head, cell,
@@ -287,7 +282,7 @@ mod component_release_batch {
                     OwningPtr::from_raw(NonNull::from(&mut **head).cast()),
                 )
             };
-            assert_eq!(world.0.entities.borrow().counts(entity), Some((0, 0)));
+            assert_eq!(world.0.entities.counts(entity), Some((0, 0)));
             assert_eq!(world.0.pending_destruction.pending.len(), 1);
             assert_eq!(
                 world.0.pending_destruction.reclamation.len(),
@@ -299,7 +294,7 @@ mod component_release_batch {
                     Some(&entity)
                 );
             }
-            assert!(world.0.entities.borrow_mut().remove(entity));
+            assert!(world.0.entities.remove(entity));
             drop(head);
         }
     }
@@ -315,13 +310,12 @@ mod component_release_batch {
                 .0
                 .registry
                 .register_component::<StrongEntities<2, ContainerPurpose>>(
-                    StoragePolicy::SparseOnly,
+                    StoragePolicy::IndependentOnly,
                 )
                 .unwrap();
             let entity = world
                 .0
                 .entities
-                .borrow_mut()
                 .allocate(
                     pi_ecs_types::entity::AllocationDomain(0),
                     pi_ecs_types::entity::EntityLocation::from_parts(
@@ -333,12 +327,7 @@ mod component_release_batch {
                     ),
                 )
                 .unwrap();
-            world
-                .0
-                .entities
-                .borrow_mut()
-                .acquire_strong(entity)
-                .unwrap();
+            world.0.entities.acquire_strong(entity).unwrap();
             let mut head = Box::new(ManuallyDrop::new(StrongEntities::<2, ContainerPurpose> {
                 entities: [entity; 2],
                 marker: PhantomData,
@@ -387,7 +376,7 @@ mod component_release_batch {
                     OwningPtr::from_raw(NonNull::from(&mut **head).cast()),
                 )
             };
-            assert_eq!(world.0.entities.borrow().counts(entity), Some((0, 0)));
+            assert_eq!(world.0.entities.counts(entity), Some((0, 0)));
             assert_eq!(
                 world.0.pending_destruction.pending.len(),
                 usize::from(mode == ReleaseMode::Normal)
@@ -397,7 +386,6 @@ mod component_release_batch {
             let other = world
                 .0
                 .entities
-                .borrow_mut()
                 .allocate(
                     pi_ecs_types::entity::AllocationDomain(0),
                     pi_ecs_types::entity::EntityLocation::from_parts(
@@ -418,7 +406,7 @@ mod component_release_batch {
                     &mut last, cell, mode,
                 )
             };
-            assert_eq!(world.0.entities.borrow().counts(other), Some((0, 0)));
+            assert_eq!(world.0.entities.counts(other), Some((0, 0)));
             assert_eq!(
                 world.0.pending_destruction.pending.len(),
                 2 * usize::from(mode == ReleaseMode::Normal)
@@ -445,12 +433,11 @@ mod component_release_batch {
                     let mut w = EmptyWorld::new();
                     let id =
                         w.0.register_component::<$container<ContainerPurpose>>(
-                            StoragePolicy::SparseOnly,
+                            StoragePolicy::IndependentOnly,
                         )
                         .unwrap();
                     let entity =
                         w.0.entities
-                            .borrow_mut()
                             .allocate(
                                 pi_ecs_types::entity::AllocationDomain(0),
                                 pi_ecs_types::entity::EntityLocation::from_parts(
@@ -528,7 +515,7 @@ mod component_release_batch {
                         vec![entity, entity]
                     );
                     drop(removed);
-                    assert_eq!(w.0.entities.borrow().counts(entity), Some((3, 0)));
+                    assert_eq!(w.0.entities.counts(entity), Some((3, 0)));
                     let context = ReleaseContext { world: cell, mode };
                     let release = |head: &mut ManuallyDrop<$container<ContainerPurpose>>| {
                         let address = NonNull::from(&mut **head).cast();
@@ -542,10 +529,10 @@ mod component_release_batch {
                         }
                     };
                     release(&mut empty);
-                    assert_eq!(w.0.entities.borrow().counts(entity), Some((3, 0)));
+                    assert_eq!(w.0.entities.counts(entity), Some((3, 0)));
                     assert_eq!(w.0.pending_destruction.pending.len(), 0);
                     release(&mut first);
-                    assert_eq!(w.0.entities.borrow().counts(entity), Some((1, 0)));
+                    assert_eq!(w.0.entities.counts(entity), Some((1, 0)));
                     assert_eq!(w.0.pending_destruction.pending.len(), 0);
                     // 共享池中的另一头仍能遍历，当前头节点已回收。
                     let survivor = unsafe {
@@ -556,7 +543,7 @@ mod component_release_batch {
                     assert_eq!(survivor.iter().unwrap().collect::<Vec<_>>(), vec![entity]);
                     drop(survivor);
                     release(&mut other);
-                    assert_eq!(w.0.entities.borrow().counts(entity), Some((0, 0)));
+                    assert_eq!(w.0.entities.counts(entity), Some((0, 0)));
                     assert_eq!(
                         w.0.pending_destruction.pending.len(),
                         usize::from(mode == ReleaseMode::Normal)
@@ -639,8 +626,8 @@ mod component_release_batch {
             component_policy::ReleaseMode,
         };
         use std::sync::{
-            atomic::{AtomicUsize, Ordering},
             Arc,
+            atomic::{AtomicUsize, Ordering},
         };
         let mut world = EmptyWorld::new();
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {
@@ -709,14 +696,14 @@ mod component_release_batch {
         use crate::{
             component::StoragePolicy,
             component_policy::ReleaseMode,
-            destruction::{release_value, ReleaseContext},
+            destruction::{ReleaseContext, release_value},
         };
         use pi_ecs_storage::ptr::OwningPtr;
         use std::{
             ptr::NonNull,
             sync::{
-                atomic::{AtomicUsize, Ordering},
                 Arc, Mutex,
+                atomic::{AtomicUsize, Ordering},
             },
         };
         let mut world = EmptyWorld::new();
@@ -724,7 +711,7 @@ mod component_release_batch {
         let id = world
             .0
             .registry
-            .register_component::<Custom>(StoragePolicy::SparseOnly)
+            .register_component::<Custom>(StoragePolicy::IndependentOnly)
             .unwrap();
         // 从实际 World 登记生成元数据，再与真实 World 同时拆借；测试没有伪造 ComponentInfo。
         for mode in [ReleaseMode::Normal, ReleaseMode::WholeState] {

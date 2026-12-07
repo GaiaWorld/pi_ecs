@@ -23,10 +23,10 @@ mod bundle_install_tests {
         );
         let mut world = World::new().unwrap();
         let number = world
-            .register_component::<Number>(crate::component::StoragePolicy::SparseOnly)
+            .register_component::<Number>(crate::component::StoragePolicy::IndependentOnly)
             .unwrap();
         let flag = world
-            .register_component::<Flag>(crate::component::StoragePolicy::SparseOnly)
+            .register_component::<Flag>(crate::component::StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let mut first = std::mem::MaybeUninit::<Number>::uninit();

@@ -6,7 +6,7 @@ use pi_ecs_schedule::{
     param_composition::{NamedParam, ParamSet, ParamSetItem, ParamView},
     resource_param::{MultiRes, MultiResConfig, MultiResMut},
     schedule::Schedule,
-    stage::{Stage, StageId},
+    stage::{SystemStage, StageId},
     system::{SystemFunction, SystemId},
     system_builder::SystemBuilder,
 };
@@ -80,7 +80,7 @@ fn producers_keep_independent_slots_and_rebind_after_removal() {
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
     let stage_id = StageId(1);
-    let mut stage = Stage::new(stage_id, executor);
+    let mut stage = SystemStage::new(stage_id, executor);
     stage
         .add_system(
             SystemBuilder::new(move |all: MultiRes<'_, Value>| {
@@ -170,7 +170,7 @@ fn failed_nested_registration_cleans_only_its_own_slots() {
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
     let stage_id = StageId(1);
-    let mut stage = Stage::new(stage_id, executor);
+    let mut stage = SystemStage::new(stage_id, executor);
     let keep = SystemBuilder::with_config(
         |mut slot: MultiResMut<'_, Value>| slot.count += 1,
         (config(1),),

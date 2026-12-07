@@ -262,9 +262,7 @@ impl ResolvedAccess {
         let mut conflict = false;
         left.visit_notice_access(|a| {
             right.visit_notice_access(|b| {
-                conflict |= a.component == b.component
-                    && a.kind == b.kind
-                    && (a.mode == AccessMode::Write || b.mode == AccessMode::Write);
+                conflict |= a.component == b.component && a.kind == b.kind && a.mode != b.mode;
             })
         });
         conflict
@@ -363,6 +361,14 @@ impl<'w> RunAccess<'w> {
     pub(crate) fn fetch_access_inner(
         _access: &RunAccess<'w>,
     ) -> Result<crate::query_fetch::FetchAccess<'w>, pi_ecs_types::error::EcsError> {
+        // SAFETY: the original authorization keeps the World and access state alive.
+        let world_access = unsafe { &(*_access.world.pointer.as_ptr()).access };
+        if world_access.mode.get() == crate::world::AccessMode::Stopped {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidState,
+                "World 已停止",
+            ));
+        }
         let crate::access::AccessTree::Leaf(declaration) = _access.declaration else {
             return Err(authority_tree_error());
         };
@@ -445,9 +451,7 @@ impl<'w> RunAccess<'w> {
         window: crate::change_detection::ChangeWindow,
     ) -> Result<(), EcsError> {
         self.validate_query_leaf(state)?;
-        if self.archetype_version != self.world.archetype_revision().0
-            || window.last_run.is_some_and(|last| last > window.this_run)
-        {
+        if self.archetype_version != self.world.archetype_revision().0 || !window.is_valid() {
             return Err(authority_tree_error());
         }
         // A frozen world always has at least the base table. Empty cache is valid only
@@ -455,32 +459,19 @@ impl<'w> RunAccess<'w> {
         Ok(())
     }
 
-    pub(super) fn bind_query_inner<
-        Q: crate::query::ReadOnlyQueryData,
-        F: crate::query::QueryFilter,
-    >(
+    pub(super) fn bind_query_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         self,
-        _state: &'w mut crate::query::QueryState<Q, F>,
-        _window: crate::change_detection::ChangeWindow,
+        state: &'w mut crate::query::QueryState<Q, F>,
+        window: crate::change_detection::ChangeWindow,
     ) -> Result<crate::query::Query<'w, Q, F>, EcsError> {
-        self.validate_query_binding(_state, _window)?;
+        self.validate_query_binding(state, window)?;
         Ok(crate::query::Query {
-            window: Some(_window),
-            access: self,
-            state: _state,
-        })
-    }
-    pub(super) fn bind_query_mut_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
-        self,
-        _state: &'w mut crate::query::QueryState<Q, F>,
-        _window: crate::change_detection::ChangeWindow,
-    ) -> Result<crate::query::QueryMut<'w, Q, F>, EcsError> {
-        self.validate_query_binding(_state, _window)?;
-        Ok(crate::query::QueryMut {
-            window: Some(_window),
-            write_tick: _window.this_run,
-            access: self,
-            state: _state,
+            binding: crate::query::QueryBinding {
+                window: Some(window),
+                write_tick: Some(window.this_run),
+                access: self,
+                state,
+            },
         })
     }
     pub(super) fn bind_lookup_inner<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
@@ -490,9 +481,12 @@ impl<'w> RunAccess<'w> {
     ) -> Result<crate::lookup::Lookup<'w, Q, F>, EcsError> {
         self.validate_query_binding(_state, _window)?;
         Ok(crate::lookup::Lookup {
-            window: _window,
-            access: self,
-            state: _state,
+            binding: crate::query::QueryBinding {
+                write_tick: Some(_window.this_run),
+                window: Some(_window),
+                access: self,
+                state: _state,
+            },
         })
     }
     pub(super) fn bind_alter_inner<
@@ -509,7 +503,7 @@ impl<'w> RunAccess<'w> {
         let epoch = self.world.archetype_revision().0;
         if self.archetype_version != epoch
             || _state.alteration.cache.layout_epoch != epoch
-            || _window.last_run.is_some_and(|last| last > _window.this_run)
+            || !_window.is_valid()
         {
             return Err(authority_tree_error());
         }

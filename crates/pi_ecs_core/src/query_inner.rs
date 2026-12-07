@@ -14,13 +14,13 @@ mod registration_tests {
     #[test]
     fn host_query_creation_reuses_registration_contract() {
         let mut world = World::new().unwrap();
-        assert!(world.query::<Tracked>().is_err());
+        assert!(world.query_state::<Tracked>().is_err());
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
-        let mut filtered = world.query_filtered::<Tracked, Filter>().unwrap();
-        let mut plain = world.query::<Tracked>().unwrap();
+        let mut filtered = world.query_state_filtered::<Tracked, Filter>().unwrap();
+        let mut plain = world.query_state::<Tracked>().unwrap();
         assert!(filtered.declaration().unwrap().filter.tracking[0].changed);
         assert!(plain.declaration().unwrap().filter.tracking.is_empty());
         filtered.unregister_tracking(&mut world).unwrap();
@@ -32,7 +32,7 @@ mod registration_tests {
         let mut world = World::new().unwrap();
         let mut foreign = World::new().unwrap();
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         foreign.finish_registration().unwrap();
@@ -48,7 +48,6 @@ mod registration_tests {
             .unwrap();
         let live = world
             .entities
-            .borrow_mut()
             .allocate(
                 pi_ecs_types::entity::AllocationDomain(0),
                 pi_ecs_types::entity::EntityLocation::from_parts(
@@ -67,61 +66,73 @@ mod registration_tests {
             .publish_row(row, live)
             .unwrap();
         let mut state = world
-            .query_filtered::<(crate::query_data::Has<Value>,), Filter>()
+            .query_state_filtered::<(crate::query_data::Has<Value>,), Filter>()
             .unwrap();
-        assert!(unsafe { state.query(&mut foreign) }.is_err());
+        assert!(
+            foreign
+                .entity_scope(|scope| scope.bind_read_query(&mut state).map(drop))
+                .is_err()
+        );
         let tick = world.read_change_tick();
-        let query = unsafe {
-            state.query_with_window(
-                &mut world,
-                crate::change_detection::ChangeWindow {
-                    last_run: None,
-                    this_run: tick,
-                },
-            )
-        }
-        .unwrap();
-        let entity = Entity::default();
-        let error = query.get(entity).unwrap_err();
-        assert_eq!(
-            *error.current_context(),
-            pi_ecs_types::error::ErrorKind::NotFound
-        );
-        assert_eq!(query.get(live).unwrap(), (false,));
-        assert_eq!(query.get_many([live, live]).unwrap(), [(false,), (false,)]);
-        let batch = query.get_many([live, entity]).unwrap_err();
-        assert_eq!(
-            batch
-                .downcast_ref::<crate::query_batch::BatchQueryContext>()
-                .unwrap()
-                .index,
-            1
-        );
-        assert_eq!(query.iter().unwrap().collect::<Vec<_>>(), vec![(false,)]);
+        world
+            .entity_scope(|scope| {
+                let query = scope.bind_read_query_with_window(
+                    &mut state,
+                    crate::change_detection::ChangeWindow {
+                        last_run: None,
+                        this_run: tick,
+                    },
+                )?;
+                let entity = Entity::default();
+                let error = query.get(entity).unwrap_err();
+                assert_eq!(
+                    *error.current_context(),
+                    pi_ecs_types::error::ErrorKind::NotFound
+                );
+                assert_eq!(query.get(live).unwrap(), (false,));
+                assert_eq!(query.get_many([live, live]).unwrap(), [(false,), (false,)]);
+                let batch = query.get_many([live, entity]).unwrap_err();
+                assert_eq!(
+                    batch
+                        .downcast_ref::<crate::query::BatchQueryContext>()
+                        .unwrap()
+                        .index,
+                    1
+                );
+                assert_eq!(query.iter().unwrap().collect::<Vec<_>>(), vec![(false,)]);
+                Ok(())
+            })
+            .unwrap();
         let mut state = world
-            .query_filtered::<crate::query_data::Has<Value>, Filter>()
+            .query_state_filtered::<crate::query_data::Has<Value>, Filter>()
             .unwrap();
         let before = world.read_change_tick();
-        assert!(unsafe { state.get_mut(&mut world, entity) }.is_err());
-        assert_eq!(world.read_change_tick(), before);
-        let mut query = unsafe { state.query_mut_since(&mut world, Some(before)) }.unwrap();
-        assert!(query.this_run() > before);
-        let aliased = query.get_many_mut([live, live]).unwrap_err();
-        assert_eq!(
-            *aliased.current_context(),
-            pi_ecs_types::error::ErrorKind::Conflict
+        assert!(
+            world
+                .entity_scope(|scope| scope
+                    .query::<crate::query_data::Has<Value>>(Entity::default())
+                    .map(drop))
+                .is_err()
         );
-        assert_eq!(query.get_many_mut([live]).unwrap(), [false]);
-        assert!(!query.get_mut(live).unwrap());
-        assert_eq!(query.iter_mut().unwrap().collect::<Vec<_>>(), vec![false]);
-        assert!(!unsafe { state.get(&mut world, live) }.unwrap());
-        assert!(!unsafe { state.get_mut(&mut world, live) }.unwrap());
-        let mut query = unsafe { state.query_mut(&mut world) }.unwrap();
-        assert!(!query.get_mut(live).unwrap());
-        assert!(unsafe { state.query(&mut world) }
-            .unwrap()
-            .get(live)
-            .is_ok());
+        assert_eq!(world.read_change_tick(), before);
+        world
+            .entity_scope(|scope| {
+                let mut query = scope.bind_query_since(&mut state, Some(before))?;
+                assert!(query.this_run().is_some_and(|tick| tick > before));
+                let aliased = query.get_many_mut([live, live]).unwrap_err();
+                assert_eq!(
+                    *aliased.current_context(),
+                    pi_ecs_types::error::ErrorKind::Conflict
+                );
+                assert_eq!(query.get_many_mut([live]).unwrap(), [false]);
+                assert!(!query.get_mut(live).unwrap());
+                assert_eq!(query.iter_mut().unwrap().collect::<Vec<_>>(), vec![false]);
+                assert!(!scope.query::<crate::query_data::Has<Value>>(live)?);
+                assert!(!scope.bind_query(&mut state)?.get_mut(live)?);
+                assert!(scope.bind_read_query(&mut state)?.get(live).is_ok());
+                Ok(())
+            })
+            .unwrap();
         let leaf =
             crate::access::AccessTree::Leaf(state.declaration().unwrap().to_access().unwrap());
         let tick = world.read_change_tick();
@@ -147,8 +158,8 @@ mod registration_tests {
                         Ok(())
                     })??;
                     world.system_scope(&leaf, version, |access| {
-                        let mut query = access.bind_query_mut(&mut state, window)?;
-                        assert_eq!(query.this_run(), tick);
+                        let mut query = access.bind_query(&mut state, window)?;
+                        assert_eq!(query.this_run().unwrap(), tick);
                         assert!(!query.get_mut(live)?);
                         Ok(())
                     })?
@@ -171,11 +182,16 @@ mod registration_tests {
             Ok(Self)
         }
 
-        unsafe fn fetch_at(&mut self, _: &crate::query_fetch::FetchEntity) {}
+        unsafe fn fetch_at<'a>(&mut self, _: &crate::query_fetch::FetchEntity)
+        where
+            'w: 'a,
+        {
+        }
     }
 
     // SAFETY: 此描述只声明 tick 需求，不访问业务值，Item 为 ()。
     unsafe impl QueryData for Tracked {
+        type ReadOnly = Self;
         type Item<'a, 'w> = ();
         type State = crate::component::ComponentId;
         type FetchState = ();
@@ -203,13 +219,15 @@ mod registration_tests {
             Ok(FetchStateResult::Ready(()))
         }
     }
+    unsafe impl ReadOnlyQueryData for Tracked {}
+
     struct Filter;
     // SAFETY: 过滤恒真，不读取值，只贡献本组件 changed 需求。
     unsafe impl QueryFilter for Filter {
         const IS_ARCHETYPAL: bool = true;
         type State = crate::component::ComponentId;
         type FetchState = ();
-        type Fetch<'w> = NoFilterFetch;
+        type Fetch<'w> = crate::query::NoFilterFetch;
         fn init_state(world: &World) -> Result<Self::State, EcsError> {
             Tracked::init_state(world)
         }
@@ -237,8 +255,8 @@ mod registration_tests {
             _: FetchScope,
             _: &Self::State,
             _: &(),
-        ) -> Result<NoFilterFetch, EcsError> {
-            Ok(NoFilterFetch)
+        ) -> Result<crate::query::NoFilterFetch, EcsError> {
+            Ok(crate::query::NoFilterFetch)
         }
     }
     // Seam: QueryState 登记/注销到 World::apply_tracking 的完整需求链。
@@ -246,7 +264,7 @@ mod registration_tests {
     fn rc_tracking_real_queries_keep_independent_global_demands() {
         let mut world = World::new().unwrap();
         let component = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let mut first = QueryState::<Tracked, Filter>::new(&mut world).unwrap();
@@ -270,14 +288,16 @@ mod registration_tests {
     fn query_registration_stopped_cleanup_preserves_other_queries() {
         let mut world = World::new().unwrap();
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let mut state = QueryState::<Tracked, Filter>::new(&mut world).unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.schedule_scope::<()>(|_| panic!("停止运行"));
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = world.schedule_scope::<()>(|_| panic!("停止运行"));
+            }))
+            .is_err()
+        );
         assert!(world.is_stopped());
         assert!(QueryState::<Tracked, Filter>::new(&mut world).is_err());
         state.unregister_tracking(&mut world).unwrap();
@@ -293,7 +313,7 @@ mod registration_tests {
         };
         let mut world = World::new().unwrap();
         let id = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         type Data = (Option<&'static Value>, Has<Value>);
@@ -369,7 +389,7 @@ mod registration_tests {
     fn system_query_registration_uses_root_scope_and_cleans_up() {
         let mut world = World::new().unwrap();
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let mut state = world
@@ -391,17 +411,19 @@ mod registration_tests {
     fn query_tracking_registration_is_independent_and_cross_world_preserves_responsibility() {
         let mut world = World::new().unwrap();
         world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let mut other = World::new().unwrap();
         other.finish_registration().unwrap();
-        assert!(world
-            .schedule_scope(|world| {
-                assert!(QueryState::<Tracked, Filter>::new(world).is_err());
-                Ok(())
-            })
-            .is_ok());
+        assert!(
+            world
+                .schedule_scope(|world| {
+                    assert!(QueryState::<Tracked, Filter>::new(world).is_err());
+                    Ok(())
+                })
+                .is_ok()
+        );
         let mut first = QueryState::<Tracked, Filter>::new(&mut world).unwrap();
         let declaration = first.declaration().unwrap();
         assert_eq!(declaration.data.tracking.len(), 1);
@@ -517,128 +539,46 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
         })
     }
 }
-impl<Q: ReadOnlyQueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn query_with_window_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-        _window: crate::change_detection::ChangeWindow,
-    ) -> Result<Query<'w, Q, F>, EcsError> {
-        host_query(_state, _world, Some(_window))
-    }
-}
-impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn query_mut_since_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-        _last_run: Option<crate::change_detection::ChangeTick>,
-    ) -> Result<QueryMut<'w, Q, F>, EcsError> {
-        host_query_mut(_state, _world, Some(_last_run))
-    }
-}
-impl<Q: QueryData, F: QueryFilter> QueryMut<'_, Q, F> {
-    pub(crate) fn this_run_inner(
-        _query: &QueryMut<'_, Q, F>,
-    ) -> crate::change_detection::ChangeTick {
-        _query.write_tick
-    }
-}
-
 use crate::{
     access::AccessDeclaration,
-    query::{
-        Query, QueryAccessDeclaration, QueryData, QueryFilter, QueryMut, QueryState,
-        ReadOnlyQueryData,
-    },
+    query::{QueryAccessDeclaration, QueryData, QueryFilter, QueryState, ReadOnlyQueryData},
     world::World,
 };
 use pi_ecs_types::{entity::Entity, error::EcsError};
-impl<Q: ReadOnlyQueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn query_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-    ) -> Result<Query<'w, Q, F>, EcsError> {
-        host_query(_state, _world, None)
+impl<Q: QueryData, F: QueryFilter> super::QueryBinding<'_, Q, F> {
+    pub(crate) fn read_access(&self) -> Result<crate::query_fetch::FetchAccess<'_>, EcsError> {
+        let mut access = self.access.fetch_access()?;
+        access.window = self.window;
+        access.world.mutable = false;
+        Ok(access)
+    }
+
+    pub(crate) fn write_access(&self) -> Result<crate::query_fetch::FetchAccess<'_>, EcsError> {
+        let mut access = self.read_access()?;
+        access.world = self.access.world.reborrow();
+        access.write_tick = self.write_tick;
+        Ok(access)
+    }
+
+    pub(crate) fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
+        let access = self.write_access()?;
+        // SAFETY: the exclusive binding borrow prevents conflicting results.
+        unsafe { QueryState::<Q, F>::fetch_one(self.state, &access, entity) }
     }
 }
-impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn query_mut_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-    ) -> Result<QueryMut<'w, Q, F>, EcsError> {
-        host_query_mut(_state, _world, None)
-    }
-}
-impl<Q: ReadOnlyQueryData, F: QueryFilter> Query<'_, Q, F> {
-    pub(crate) fn query_get_inner<'a>(
-        _query: &'a Query<'_, Q, F>,
-        _entity: Entity,
-    ) -> Result<Q::Item<'a, 'a>, EcsError> {
-        {
-            let mut access = _query.access.fetch_access()?;
-            access.window = _query.window;
-            // SAFETY: this shared borrow is of a read-only query under its original authorization.
-            unsafe { QueryState::<Q, F>::fetch_one(_query.state, &access, _entity) }
-        }
-    }
-}
-impl<Q: QueryData, F: QueryFilter> QueryMut<'_, Q, F> {
-    pub(crate) fn query_get_mut_inner<'a>(
-        _query: &'a mut QueryMut<'_, Q, F>,
-        _entity: Entity,
-    ) -> Result<Q::Item<'a, 'a>, EcsError> {
-        {
-            let mut access = _query.access.fetch_access()?;
-            access.world = _query.access.world.reborrow();
-            access.window = _query.window;
-            access.write_tick = Some(_query.write_tick);
-            // SAFETY: exclusive query borrow prevents a second result for this entity.
-            unsafe { QueryState::<Q, F>::fetch_one(_query.state, &access, _entity) }
-        }
-    }
-}
-impl<Q: ReadOnlyQueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn get_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-        _entity: Entity,
-    ) -> Result<Q::Item<'w, 'w>, EcsError> {
-        {
-            let declaration = _state.host_point_declaration(_world)?;
-            let (target, scope, plan) = _state.prepare_host_target(_world, _entity)?;
-            _state.host_access = Some(crate::access::AccessTree::Leaf(declaration));
-            let access = _state.host_point_access(_world, None);
-            // SAFETY: the point plan matches the current published entity and Q is read-only.
-            unsafe { _state.consume_host_target(&access, &target, scope, &plan) }
-        }
-    }
-}
-impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
-    pub(crate) fn get_mut_inner<'w>(
-        _state: &'w mut QueryState<Q, F>,
-        _world: crate::world::WorldRef<'w>,
-        _entity: Entity,
-    ) -> Result<Q::Item<'w, 'w>, EcsError> {
-        {
-            let declaration = _state.host_point_declaration(_world)?;
-            let (target, scope, plan) = _state.prepare_host_target(_world, _entity)?;
-            let next = _world.change_tick.checked_add(1).ok_or_else(|| {
-                pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                    "变化时钟耗尽",
-                )
-            })?;
-            let tick =
-                crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(next).unwrap());
-            _state.host_access = Some(crate::access::AccessTree::Leaf(declaration));
-            // Run the filter and prepare the data before committing the tick. The raw field
-            // projection avoids replacing the whole World borrow after views have been bound.
-            let access = _state.host_point_access(_world, Some(tick));
-            let mut data = unsafe { _state.prepare_host_fetch(&access, &target, scope, &plan)? };
-            unsafe {
-                std::ptr::addr_of_mut!((*access.world.pointer.as_ptr()).change_tick).write(next);
-                Ok(crate::query_fetch::QueryFetch::fetch_at(&mut data, &target))
-            }
-        }
+
+impl<Q: QueryData, F: QueryFilter> super::QueryBinding<'_, Q, F> {
+    pub(crate) fn get(&self, entity: Entity) -> Result<super::ReadOnlyItem<'_, '_, Q>, EcsError> {
+        // 设计已确认：从原授权派生只读令牌 → 按原计划定位并执行过滤 →
+        // 用投影描述绑定同一计划 → 形成共享结果。任一步失败都不写值或推进 tick。
+        let access = self.read_access()?;
+        // SAFETY: projection shares the exact original state and does not write.
+        let (target, mut fetch) = unsafe {
+            QueryState::<Q, F>::prepare_projected_target::<Q::ReadOnly>(
+                self.state, &access, entity,
+            )?
+        };
+        Ok(unsafe { crate::query_fetch::QueryFetch::fetch_at(&mut fetch, &target) })
     }
 }
 
@@ -782,7 +722,7 @@ pub(crate) fn missing_entity(entity: Entity) -> EcsError {
         pi_ecs_types::error::ErrorKind::NotFound,
         "实体无已发布位置",
     )
-    .attach(crate::query_batch::QueryEntityContext::NoSuchEntity(entity))
+    .attach(crate::query::QueryEntityContext::NoSuchEntity(entity))
 }
 
 pub(crate) fn unmatched_entity(entity: Entity) -> EcsError {
@@ -790,145 +730,10 @@ pub(crate) fn unmatched_entity(entity: Entity) -> EcsError {
         pi_ecs_types::error::ErrorKind::InvalidInput,
         "实体不匹配查询",
     )
-    .attach(crate::query_batch::QueryEntityContext::NotMatched(entity))
-}
-
-
-fn host_query<'w, Q: ReadOnlyQueryData, F: QueryFilter>(
-    state: &'w mut QueryState<Q, F>,
-    world: crate::world::WorldRef<'w>,
-    window: Option<crate::change_detection::ChangeWindow>,
-) -> Result<Query<'w, Q, F>, EcsError> {
-    {
-        query_registration_gate(world, false)?;
-        if window.is_some_and(|window| window.last_run.is_some_and(|last| last > window.this_run)) {
-            return Err(query_error("观察窗口上界早于下界"));
-        }
-        let declaration = state.declaration()?.to_access()?;
-        if window.is_none() && (!F::IS_ARCHETYPAL || !declaration.tick_reads.is_empty()) {
-            return Err(query_error("查询需要显式观察窗口"));
-        }
-        state.refresh_cache(&world.registry, world.storage.as_ref(), world.binding)?;
-        state.host_access = Some(crate::access::AccessTree::Leaf(declaration));
-        let world = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world);
-        Ok(Query {
-            window,
-            access: crate::access::RunAccess {
-                world,
-                declaration: state.host_access.as_ref().expect("宿主查询授权已准备"),
-                archetype_version: world.archetype_revision().0,
-            },
-            state,
-        })
-    }
+    .attach(crate::query::QueryEntityContext::NotMatched(entity))
 }
 
 impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
-    fn host_point_declaration(&self, world: &World) -> Result<AccessDeclaration, EcsError> {
-        query_registration_gate(world, false)?;
-        if self.tracking_unregistered
-            || self.bound_world != Some(world.binding)
-            || !world.registry.frozen
-        {
-            return Err(query_error("查询未登记或与冻结 World 不同源"));
-        }
-        let declaration = self.declaration()?.to_access()?;
-        if !F::IS_ARCHETYPAL || !declaration.tick_reads.is_empty() {
-            return Err(query_error("查询需要显式观察窗口"));
-        }
-        Ok(declaration)
-    }
-
-    fn prepare_host_target(
-        &self,
-        world: &World,
-        entity: Entity,
-    ) -> Result<
-        (
-            crate::query_fetch::FetchEntity,
-            crate::query_fetch::FetchScope,
-            super::QueryArchetype<Q, F>,
-        ),
-        EcsError,
-    > {
-        use crate::{
-            query::FetchStateResult::*,
-            query_fetch::{FetchBinding, FetchEntity, FetchScope},
-        };
-        let location = world.locate(entity).ok_or_else(|| missing_entity(entity))?;
-        let archetype = world
-            .registry
-            .archetype(location.archetype())
-            .expect("发布位置必须有原型");
-        let scope = FetchScope::new(archetype);
-        let binding = FetchBinding {
-            storage: world
-                .storage
-                .as_ref()
-                .ok_or_else(|| query_error("冻结查询存储缺失"))?,
-            archetypes: &world.registry.archetypes,
-        };
-        let data = Q::init_fetch_state(&self.data_state, scope, &binding)?;
-        let filter = F::init_fetch_state(&self.filter_state, scope, &binding)?;
-        let plan = match (data, filter) {
-            (NeedsVariants, _) | (_, NeedsVariants) => {
-                return Err(query_error("具体原型不能请求变体"))
-            }
-            (Ready(data), Ready(filter)) => super::QueryArchetype { data, filter },
-            _ => return Err(unmatched_entity(entity)),
-        };
-        Ok((FetchEntity { entity, location }, scope, plan))
-    }
-
-    fn host_point_access<'w>(
-        &'w self,
-        world: &'w mut World,
-        write_tick: Option<crate::change_detection::ChangeTick>,
-    ) -> crate::query_fetch::FetchAccess<'w> {
-        let Some(crate::access::AccessTree::Leaf(declaration)) = self.host_access.as_ref() else {
-            unreachable!("宿主查询无叶子声明");
-        };
-        crate::query_fetch::FetchAccess {
-            world: crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world),
-            declaration,
-            window: None,
-            write_tick,
-            table_scan_end: None,
-        }
-    }
-
-    unsafe fn prepare_host_fetch<'w>(
-        &self,
-        access: &crate::query_fetch::FetchAccess<'w>,
-        target: &crate::query_fetch::FetchEntity,
-        scope: crate::query_fetch::FetchScope,
-        plan: &super::QueryArchetype<Q, F>,
-    ) -> Result<Q::Fetch<'w>, EcsError> {
-        use crate::query_fetch::{FilterFetch, QueryFetch};
-        unsafe {
-            let mut filter = F::prepare(access, scope, &self.filter_state, &plan.filter)?;
-            if !filter.matches(target) {
-                return Err(unmatched_entity(target.entity));
-            }
-            Q::Fetch::prepare(access, scope, &self.data_state, &plan.data)
-        }
-    }
-
-    unsafe fn consume_host_target<'w>(
-        &self,
-        access: &crate::query_fetch::FetchAccess<'w>,
-        target: &crate::query_fetch::FetchEntity,
-        scope: crate::query_fetch::FetchScope,
-        plan: &super::QueryArchetype<Q, F>,
-    ) -> Result<Q::Item<'w, 'w>, EcsError> {
-        use crate::query_fetch::QueryFetch;
-        unsafe {
-            Ok(self
-                .prepare_host_fetch(access, target, scope, plan)?
-                .fetch_at(target))
-        }
-    }
-
     pub(crate) fn refresh_cache(
         &mut self,
         registry: &crate::registry::TypeRegistry,
@@ -941,41 +746,46 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
         }
         let binding = crate::query_fetch::FetchBinding {
             storage: storage.ok_or_else(|| query_error("冻结查询存储缺失"))?,
-            archetypes: &registry.archetypes,
         };
         if !self.cache.tables.is_empty() {
-            // Append only unseen variants; retain the old prefix if any new binding fails.
+            // Each variant directory has a stable published prefix. Bind only its new suffix.
             let first = usize::from(self.cache.first_table);
             let mut touched = Vec::new();
-            for archetype in &registry.archetypes {
-                let Some(index) = usize::from(archetype.id().table).checked_sub(first) else {
-                    continue;
-                };
-                let Some(table) = self.cache.tables.get_mut(index) else {
-                    continue;
-                };
-                if let QueryTable::Variants { map, entries } = table {
-                    if usize::from(archetype.id().variant) < map.len() {
+            let result = (|| {
+                for (index, entry) in self.cache.tables.iter_mut().enumerate() {
+                    let QueryTable::Variants { map, entries } = entry else {
+                        continue;
+                    };
+                    let table = pi_ecs_types::entity::TableId((first + index) as u16);
+                    let end = binding.storage.variant_count(table);
+                    if map.len() == end {
                         continue;
                     }
-                    if !touched.iter().any(|(saved, _, _)| *saved == index) {
-                        touched.push((index, map.len(), entries.len()));
+                    touched.push((index, map.len(), entries.len()));
+                    for variant in map.len()..end {
+                        let id = pi_ecs_types::entity::ArchetypeId {
+                            table,
+                            variant: pi_ecs_types::entity::VariantId(variant as u16),
+                        };
+                        let archetype = binding.storage.archetype(id).expect("已发布原型缺失");
+                        entry.bind_variant(
+                            &self.data_state,
+                            &self.filter_state,
+                            archetype,
+                            &binding,
+                        )?;
                     }
-                } else {
-                    continue;
                 }
-                if let Err(error) =
-                    table.bind_variant(&self.data_state, &self.filter_state, archetype, &binding)
-                {
-                    for (index, map_len, entry_len) in touched {
-                        if let QueryTable::Variants { map, entries } = &mut self.cache.tables[index]
-                        {
-                            map.truncate(map_len);
-                            entries.truncate(entry_len);
-                        }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                for (index, map_len, entry_len) in touched {
+                    if let QueryTable::Variants { map, entries } = &mut self.cache.tables[index] {
+                        map.truncate(map_len);
+                        entries.truncate(entry_len);
                     }
-                    return Err(error);
                 }
+                return Err(error);
             }
             return Ok(());
         }
@@ -992,7 +802,7 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        for archetype in &registry.archetypes {
+        for archetype in crate::archetype::ArchetypeIter::new(binding.storage) {
             tables[usize::from(archetype.id().table)].bind_variant(
                 &self.data_state,
                 &self.filter_state,
@@ -1039,8 +849,20 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
         state: &Self,
         access: &crate::query_fetch::FetchAccess<'w>,
         entity: Entity,
-    ) -> Result<(crate::query_fetch::FetchEntity, Q::Fetch<'w>), EcsError> {
+    ) -> Result<(crate::query_fetch::FetchEntity<'static>, Q::Fetch<'w>), EcsError> {
         unsafe { Self::prepare_optional_cached_target(state, access, entity) }?
+            .ok_or_else(|| unmatched_entity(entity))
+    }
+
+    pub(crate) unsafe fn prepare_projected_target<
+        'w,
+        D: QueryData<State = Q::State, FetchState = Q::FetchState>,
+    >(
+        state: &Self,
+        access: &crate::query_fetch::FetchAccess<'w>,
+        entity: Entity,
+    ) -> Result<(crate::query_fetch::FetchEntity<'static>, D::Fetch<'w>), EcsError> {
+        unsafe { Self::prepare_optional_projected_target::<D>(state, access, entity) }?
             .ok_or_else(|| unmatched_entity(entity))
     }
 
@@ -1048,10 +870,21 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
         state: &Self,
         access: &crate::query_fetch::FetchAccess<'w>,
         entity: Entity,
-    ) -> Result<Option<(crate::query_fetch::FetchEntity, Q::Fetch<'w>)>, EcsError> {
+    ) -> Result<Option<(crate::query_fetch::FetchEntity<'static>, Q::Fetch<'w>)>, EcsError> {
+        unsafe { Self::prepare_optional_projected_target::<Q>(state, access, entity) }
+    }
+
+    unsafe fn prepare_optional_projected_target<
+        'w,
+        D: QueryData<State = Q::State, FetchState = Q::FetchState>,
+    >(
+        state: &Self,
+        access: &crate::query_fetch::FetchAccess<'w>,
+        entity: Entity,
+    ) -> Result<Option<(crate::query_fetch::FetchEntity<'static>, D::Fetch<'w>)>, EcsError> {
         use crate::query_fetch::{FilterFetch, QueryFetch};
         let target = point_target(access, entity)?;
-        let Some((scope, entry)) = state.point_plan(target.location.archetype()) else {
+        let Some((scope, entry)) = state.point_plan(target.location().archetype()) else {
             return Ok(None);
         };
         // SAFETY: the target and both plans share the original authorization. Drop the
@@ -1062,11 +895,11 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
         if !matched {
             return Ok(None);
         }
-        let data = unsafe { Q::Fetch::prepare(access, scope, &state.data_state, &entry.data)? };
+        let data = unsafe { D::Fetch::prepare(access, scope, &state.data_state, &entry.data)? };
         Ok(Some((target, data)))
     }
 
-    fn point_plan(
+    pub(crate) fn point_plan(
         &self,
         archetype: pi_ecs_types::entity::ArchetypeId,
     ) -> Option<(crate::query_fetch::FetchScope, &super::QueryArchetype<Q, F>)> {
@@ -1093,22 +926,21 @@ impl<Q: QueryData, F: QueryFilter> QueryState<Q, F> {
 fn point_target(
     access: &crate::query_fetch::FetchAccess<'_>,
     entity: Entity,
-) -> Result<crate::query_fetch::FetchEntity, EcsError> {
+) -> Result<crate::query_fetch::FetchEntity<'static>, EcsError> {
     // SAFETY: the authorization keeps metadata from the same World alive.
     let entities = unsafe { &*std::ptr::addr_of!((*access.world.pointer.as_ptr()).entities) };
     let location = entities
-        .borrow()
         .locate(entity)
         .ok_or_else(|| missing_entity(entity))?;
-    Ok(crate::query_fetch::FetchEntity { entity, location })
+    Ok(crate::query_fetch::FetchEntity::located(entity, location))
 }
 
-impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> super::QueryLookupCursor<'w, Q, F> {
+impl<'w, Q: QueryData, F: QueryFilter> super::QueryLookupCursor<'w, Q, F> {
     /// 点查当前实体；未发布或过滤不匹配时返回与 Query::get 相同的错误。
-    pub fn get(&mut self, entity: Entity) -> Result<Q::Item<'w, 'w>, EcsError> {
+    pub fn get(&mut self, entity: Entity) -> Result<super::ReadOnlyItem<'w, 'w, Q>, EcsError> {
         use crate::query_fetch::{FetchScope, FilterFetch, QueryFetch};
         let target = point_target(&self.access, entity)?;
-        let archetype = target.location.archetype();
+        let archetype = target.location().archetype();
         let hit = self
             .current
             .as_ref()
@@ -1139,7 +971,7 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> super::QueryLookupCursor<'w, Q, F
                 return Err(unmatched_entity(entity));
             }
             if cached.data.is_none() {
-                cached.data = Some(Q::Fetch::prepare(
+                cached.data = Some(<Q::ReadOnly as QueryData>::Fetch::prepare(
                     &self.access,
                     cached.scope,
                     &self.state.data_state,
@@ -1148,80 +980,6 @@ impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> super::QueryLookupCursor<'w, Q, F
             }
             Ok(cached.data.as_mut().unwrap().fetch_at(&target))
         }
-    }
-}
-
-fn host_query_mut<'w, Q: QueryData, F: QueryFilter>(
-    state: &'w mut QueryState<Q, F>,
-    world: crate::world::WorldRef<'w>,
-    last_run: Option<Option<crate::change_detection::ChangeTick>>,
-) -> Result<QueryMut<'w, Q, F>, EcsError> {
-    {
-        query_registration_gate(world, false)?;
-        let declaration = state.declaration()?.to_access()?;
-        if last_run.is_none() && (!F::IS_ARCHETYPAL || !declaration.tick_reads.is_empty()) {
-            return Err(query_error("查询需要显式观察窗口"));
-        }
-        let next = world.change_tick.checked_add(1).ok_or_else(|| {
-            pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::ResourceExhausted,
-                "变化时钟耗尽",
-            )
-        })?;
-        let write_tick =
-            crate::change_detection::ChangeTick::new(std::num::NonZeroU32::new(next).unwrap());
-        if last_run.flatten().is_some_and(|last| last > write_tick) {
-            return Err(query_error("观察窗口上界早于下界"));
-        }
-        state.refresh_cache(&world.registry, world.storage.as_ref(), world.binding)?;
-        state.host_access = Some(crate::access::AccessTree::Leaf(declaration));
-        world.change_tick = next;
-        let world = crate::unsafe_world_cell::UnsafeWorldCell::from_mut(world);
-        Ok(QueryMut {
-            window: last_run.map(|last_run| crate::change_detection::ChangeWindow {
-                last_run,
-                this_run: write_tick,
-            }),
-            write_tick,
-            access: crate::access::RunAccess {
-                world,
-                declaration: state.host_access.as_ref().expect("宿主查询授权已准备"),
-                archetype_version: world.archetype_revision().0,
-            },
-            state,
-        })
-    }
-}
-
-use super::{NoFilter, NoFilterFetch};
-
-impl NoFilterFetch {
-    pub(super) unsafe fn matches_inner(
-        &mut self,
-        _entity: &crate::query_fetch::FetchEntity,
-    ) -> bool {
-        true
-    }
-}
-
-impl NoFilter {
-    pub(super) fn init_state_inner(_world: &World) -> Result<(), EcsError> {
-        Ok(())
-    }
-}
-
-impl NoFilter {}
-
-impl NoFilter {}
-
-impl NoFilter {
-    pub(super) unsafe fn prepare_inner<'w>(
-        _access: &crate::query_fetch::FetchAccess<'w>,
-        _plan: crate::query_fetch::FetchScope,
-        _state: &(),
-        _fetch_state: &(),
-    ) -> Result<NoFilterFetch, EcsError> {
-        Ok(NoFilterFetch)
     }
 }
 
@@ -1234,7 +992,7 @@ impl<Q: QueryData, F: QueryFilter> super::QueryTable<Q, F> {
     ) -> Result<Self, EcsError> {
         use crate::query::{FetchStateResult::*, QueryArchetype};
         let scope = crate::query_fetch::FetchScope::Table {
-            table: _layout.id().table,
+            table: _layout.id(),
         };
         let data = Q::init_fetch_state(_data, scope, _binding)?;
         let filter = F::init_fetch_state(_filter, scope, _binding)?;
@@ -1274,7 +1032,7 @@ impl<Q: QueryData, F: QueryFilter> super::QueryTable<Q, F> {
         let filter = F::init_fetch_state(_filter, scope, _binding)?;
         match (data, filter) {
             (NeedsVariants, _) | (_, NeedsVariants) => {
-                return Err(query_error("具体原型返回了表级变体请求"))
+                return Err(query_error("具体原型返回了表级变体请求"));
             }
             (Ready(data), Ready(filter)) => {
                 entries

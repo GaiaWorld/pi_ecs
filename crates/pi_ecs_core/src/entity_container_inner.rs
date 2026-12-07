@@ -8,7 +8,7 @@ mod container_deque_batch {
     use std::{cell::Cell, marker::PhantomData};
     struct Fields {
         nodes: EntityNodePools,
-        entities: EntityIdentityStore,
+        entities: EntityStore,
         pending: PendingDestruction,
         access: AccessState,
     }
@@ -21,7 +21,7 @@ mod container_deque_batch {
                     }),
                     deque: NodePoolLock::new(Default::default()),
                 },
-                entities: EntityStore::new(1).unwrap().into(),
+                entities: EntityStore::new(1).unwrap(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
@@ -32,7 +32,6 @@ mod container_deque_batch {
         fn allocate(&self) -> OwnedEntity<'_> {
             let entity = self
                 .entities
-                .borrow_mut()
                 .allocate(
                     pi_ecs_types::entity::AllocationDomain(0),
                     pi_ecs_types::entity::EntityLocation::from_parts(
@@ -128,11 +127,10 @@ mod container_deque_batch {
             macro_rules! release_case {
                 ($container:ident, $policy:ident, $push:ident, $head:expr, $pool:ident, $corrupt:expr) => {{
                     let id = world
-                        .register_component::<$container<String>>(StoragePolicy::SparseOnly)
+                        .register_component::<$container<String>>(StoragePolicy::IndependentOnly)
                         .unwrap();
                     let entity = world
                         .entities
-                        .borrow_mut()
                         .allocate(
                             pi_ecs_types::entity::AllocationDomain(0),
                             pi_ecs_types::entity::EntityLocation::from_parts(
@@ -184,7 +182,6 @@ mod container_deque_batch {
                             .$pool
                             .borrow()
                     });
-                    let _entities = (fault == "entity-borrow").then(|| world.entities.borrow());
                     OBSERVED.with(|slot| slot.set(&world.access));
                     let address = std::ptr::NonNull::from(&mut *head).cast();
                     let context = ReleaseContext { world: cell, mode };
@@ -387,11 +384,10 @@ mod container_deque_batch {
         macro_rules! run {
             ($container:ident, $policy:ident, $push:ident, $head:expr, $pool:ident, $empty_pool:expr) => {{
                 let id = world
-                    .register_component::<$container<String>>(StoragePolicy::SparseOnly)
+                    .register_component::<$container<String>>(StoragePolicy::IndependentOnly)
                     .unwrap();
                 let entity = world
                     .entities
-                    .borrow_mut()
                     .allocate(
                         pi_ecs_types::entity::AllocationDomain(0),
                         pi_ecs_types::entity::EntityLocation::from_parts(
@@ -442,7 +438,6 @@ mod container_deque_batch {
                         .$pool
                         .borrow()
                 });
-                let _entities = (fault == "entity-borrow").then(|| world.entities.borrow());
                 OBSERVED.with(|slot| slot.set(&world.access));
                 let address = std::ptr::NonNull::from(&mut *head).cast();
                 let context = ReleaseContext { world: cell, mode };
@@ -514,7 +509,7 @@ mod container_deque_batch {
             );
         }
         for kind in ["list", "queue", "deque"] {
-            for fault in ["corrupt", "pool-borrow", "entity-borrow"] {
+            for fault in ["corrupt", "pool-borrow"] {
                 for mode in ["normal", "whole"] {
                     let case = format!("release/{kind}/{fault}/{mode}");
                     let output = child(&case);
@@ -688,18 +683,20 @@ mod container_deque_batch {
             marked: false,
         };
         let held = notices.components[0].changed.as_ref().unwrap().borrow();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            v.clear().unwrap();
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                v.clear().unwrap();
+            }))
+            .is_err()
+        );
         drop(held);
         assert!(super::stopped(&f.access));
-        assert_eq!(f.entities.borrow().counts(first_id), Some((0, 0)));
-        assert_eq!(f.entities.borrow().counts(last_id), Some((1, 0)));
+        assert_eq!(f.entities.counts(first_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((1, 0)));
         assert_eq!(v.len(), 1);
         assert_eq!(v.front().unwrap(), Some(last_id));
         v.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(last_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((0, 0)));
         drop(v);
         f.access.mode.set_for_test(AccessMode::Idle);
         let mut v = EntityDequeMut {
@@ -784,7 +781,7 @@ mod container_deque_batch {
         let error = ve.insert_before(key, rejected).err().unwrap();
         assert_eq!(error.value.entity(), rejected_id);
         assert!(!ve.marked);
-        assert_eq!(f.entities.borrow().counts(rejected_id), Some((1, 0)));
+        assert_eq!(f.entities.counts(rejected_id), Some((1, 0)));
         drop(error);
         assert!(va.remove(foreign).is_err());
         assert!(vb.remove(key).is_err());
@@ -793,11 +790,11 @@ mod container_deque_batch {
         let error = ve.push_front(input).err().unwrap();
         assert_eq!(error.value.entity(), input_id);
         assert!(!ve.marked);
-        assert_eq!(other.entities.borrow().counts(input_id), Some((1, 0)));
+        assert_eq!(other.entities.counts(input_id), Some((1, 0)));
         drop(error);
         let value = va.remove(before).unwrap();
         assert_eq!(value.entity(), id);
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         drop(value);
         assert!(va.remove(before).is_err());
         let replacement = va.insert_after(key, f.allocate()).ok().unwrap();
@@ -808,7 +805,7 @@ mod container_deque_batch {
         va.clear().unwrap();
         vb.clear().unwrap();
         ve.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((0, 0)));
+        assert_eq!(f.entities.counts(id), Some((0, 0)));
         assert_eq!(f.nodes.deque.borrow().len(), 0);
     }
     #[test]
@@ -835,16 +832,16 @@ mod container_deque_batch {
         assert_eq!(r.back_owned().unwrap().unwrap().entity(), id);
         assert_eq!(r.get_owned(key).unwrap().entity(), id);
         let mut owned = r.iter_owned().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
-        f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = u32::MAX;
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
+        unsafe { f.entities.set_strong_for_test(id, u32::MAX) };
         assert_eq!(
             *owned.next().unwrap().err().unwrap().current_context(),
             pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
-        f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = 2;
+        unsafe { f.entities.set_strong_for_test(id, 2) };
         let copy = owned.next().unwrap().unwrap();
         assert_eq!(copy.entity(), id);
-        assert_eq!(f.entities.borrow().counts(id), Some((3, 0)));
+        assert_eq!(f.entities.counts(id), Some((3, 0)));
         drop(copy);
         f.access.mode.set(AccessMode::Stopped);
         assert!(owned.next().unwrap().is_err());
@@ -859,10 +856,10 @@ mod container_deque_batch {
         drop(error);
         let transferred = v.remove(key).unwrap();
         assert_eq!(transferred.entity(), id);
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         drop(transferred);
         v.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((0, 0)));
+        assert_eq!(f.entities.counts(id), Some((0, 0)));
         assert_eq!(f.nodes.deque.borrow().len(), 0);
     }
     #[test]
@@ -892,10 +889,10 @@ mod container_deque_batch {
         drop(iter);
         assert_eq!(va.get_owned(key).unwrap().entity(), id);
         assert_eq!(va.back_owned().unwrap().unwrap().entity(), id);
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         let popped = va.pop_back().unwrap().unwrap();
         assert_eq!(popped.entity(), id);
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         drop(popped);
         assert!(va.get_owned(key).is_err());
         drop(va.pop_front().unwrap());
@@ -903,8 +900,8 @@ mod container_deque_batch {
         assert_eq!(vb.pop_front().unwrap().unwrap().entity(), last_id);
         va.clear().unwrap();
         vb.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((0, 0)));
-        assert_eq!(f.entities.borrow().counts(last_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((0, 0)));
         assert_eq!(f.nodes.deque.borrow().len(), 0);
         drop(va);
         drop(vb);
@@ -954,7 +951,7 @@ mod container_link_batch {
     use std::{cell::Cell, marker::PhantomData};
     struct Fields {
         nodes: EntityNodePools,
-        entities: EntityIdentityStore,
+        entities: EntityStore,
         pending: PendingDestruction,
         access: AccessState,
     }
@@ -967,7 +964,7 @@ mod container_link_batch {
                     }),
                     deque: NodePoolLock::new(Default::default()),
                 },
-                entities: EntityStore::new(1).unwrap().into(),
+                entities: EntityStore::new(1).unwrap(),
                 pending: PendingDestruction {
                     pending: Default::default(),
                     reclamation: Default::default(),
@@ -978,7 +975,6 @@ mod container_link_batch {
         fn allocate(&self) -> OwnedEntity<'_> {
             let entity = self
                 .entities
-                .borrow_mut()
                 .allocate(
                     pi_ecs_types::entity::AllocationDomain(0),
                     pi_ecs_types::entity::EntityLocation::from_parts(
@@ -1037,7 +1033,7 @@ mod container_link_batch {
         assert_eq!(error.value.entity(), foreign_id);
         assert!(!v.marked);
         assert!(v.is_empty());
-        assert_eq!(other.entities.borrow().counts(foreign_id), Some((1, 0)));
+        assert_eq!(other.entities.counts(foreign_id), Some((1, 0)));
         drop(error);
         let value = f.allocate();
         let id = value.entity();
@@ -1059,7 +1055,7 @@ mod container_link_batch {
             id
         );
         let copy = v.iter_owned().unwrap().next().unwrap().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         drop(copy);
         v.clear().unwrap();
         let q = EntityQueue::<()> {
@@ -1122,16 +1118,16 @@ mod container_link_batch {
         assert_eq!(v.front().unwrap(), Some(id));
         assert_eq!(v.iter().unwrap().collect::<Vec<_>>(), vec![id, last_id, id]);
         let copy = v.front_owned().unwrap().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((3, 0)));
+        assert_eq!(f.entities.counts(id), Some((3, 0)));
         drop(copy);
         let mut owned = v.iter_owned().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
-        f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = u32::MAX;
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
+        unsafe { f.entities.set_strong_for_test(id, u32::MAX) };
         assert_eq!(
             *owned.next().unwrap().err().unwrap().current_context(),
             pi_ecs_types::error::ErrorKind::ResourceExhausted
         );
-        f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = 2;
+        unsafe { f.entities.set_strong_for_test(id, 2) };
         assert_eq!(owned.next().unwrap().unwrap().entity(), id);
         f.access.mode.set(AccessMode::Stopped);
         assert!(owned.next().unwrap().is_err());
@@ -1146,8 +1142,8 @@ mod container_link_batch {
         drop(transferred);
         v.clear().unwrap();
         assert!(v.is_empty());
-        assert_eq!(f.entities.borrow().counts(id), Some((0, 0)));
-        assert_eq!(f.entities.borrow().counts(last_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((0, 0)));
     }
     #[test]
     fn container_link_batch_mark_panic_cleans_transferred_value_and_keeps_remainder() {
@@ -1224,18 +1220,20 @@ mod container_link_batch {
             marked: false,
         };
         let held = notices.components[0].changed.as_ref().unwrap().borrow();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            v.clear().unwrap();
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                v.clear().unwrap();
+            }))
+            .is_err()
+        );
         drop(held);
         assert!(super::stopped(&f.access));
-        assert_eq!(f.entities.borrow().counts(first_id), Some((0, 0)));
-        assert_eq!(f.entities.borrow().counts(last_id), Some((1, 0)));
+        assert_eq!(f.entities.counts(first_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((1, 0)));
         assert_eq!(v.len(), 1);
         assert_eq!(v.front().unwrap(), Some(last_id));
         v.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(last_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(last_id), Some((0, 0)));
     }
     #[test]
     fn container_link_batch_component_ticks_preserve_added() {
@@ -1539,7 +1537,7 @@ mod container_link_batch {
             let _ = v.front();
         } else if case == "identity" {
             let id = v.front().unwrap().unwrap();
-            f.entities.borrow_mut().slots[0].get_mut(id).unwrap().strong = 0;
+            unsafe { f.entities.set_strong_for_test(id, 0) };
             let _ = v.front_owned();
         }
         std::process::exit(92);
@@ -1681,13 +1679,13 @@ mod container_link_batch {
         assert_eq!(iter.next(), Some(id));
         assert_eq!(iter.next(), None);
         assert_eq!(vb.iter().unwrap().collect::<Vec<_>>(), vec![id, other_id]);
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         let popped = va.pop_front().unwrap().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((2, 0)));
+        assert_eq!(f.entities.counts(id), Some((2, 0)));
         drop(popped);
         vb.clear().unwrap();
-        assert_eq!(f.entities.borrow().counts(id), Some((0, 0)));
-        assert_eq!(f.entities.borrow().counts(other_id), Some((0, 0)));
+        assert_eq!(f.entities.counts(id), Some((0, 0)));
+        assert_eq!(f.entities.counts(other_id), Some((0, 0)));
         assert!(va.is_empty());
         assert!(vb.is_empty());
         drop(va);
@@ -2347,9 +2345,7 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        {
-            deque_insert(_v, _value, DequeInsert::Front)
-        }
+        { deque_insert(_v, _value, DequeInsert::Front) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
@@ -2358,27 +2354,21 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        {
-            deque_insert(_v, _value, DequeInsert::Back)
-        }
+        { deque_insert(_v, _value, DequeInsert::Back) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_pop_front<'w>(
         _v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
     ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
-        {
-            deque_take(_v, None, false)
-        }
+        { deque_take(_v, None, false) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
     pub(crate) fn deque_pop_back<'w>(
         _v: &mut crate::entity_container::EntityDequeMut<'_, 'w, T>,
     ) -> Result<Option<crate::owned_entity::OwnedEntity<'w>>, pi_ecs_types::error::EcsError> {
-        {
-            deque_take(_v, None, true)
-        }
+        { deque_take(_v, None, true) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
@@ -2388,9 +2378,7 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        {
-            deque_insert(_v, _value, DequeInsert::Before(_key))
-        }
+        { deque_insert(_v, _value, DequeInsert::Before(_key)) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
@@ -2400,9 +2388,7 @@ impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
         _value: crate::owned_entity::OwnedEntity<'w>,
     ) -> Result<crate::entity_container::DequeKey, crate::entity_container::EntityInsertError<'w>>
     {
-        {
-            deque_insert(_v, _value, DequeInsert::After(_key))
-        }
+        { deque_insert(_v, _value, DequeInsert::After(_key)) }
     }
 }
 impl<T: 'static> crate::entity_container::EntityDequeMut<'_, '_, T> {
@@ -2649,15 +2635,12 @@ impl<N> crate::entity_container::NodePool<N> {
 
 fn release_member(
     entity: pi_ecs_types::entity::Entity,
-    entities: &crate::entity_store::EntityIdentityStore,
+    entities: &crate::entity_store::EntityStore,
     pending: &crate::destruction::PendingDestruction,
     access: &crate::world::AccessState,
     mode: crate::component_policy::ReleaseMode,
 ) {
-    let released = match entities.try_borrow_mut() {
-        Ok(mut store) => store.release_strong(entity),
-        Err(_) => broken_with_access(Some(access)),
-    };
+    let released = entities.release_strong(entity);
     // 身份短借已结束；WholeState 绝不构造 OwnedEntity 或登记业务队列。
     match released {
         Ok(true) if mode == crate::component_policy::ReleaseMode::Normal => pending.enqueue(entity),
@@ -2672,7 +2655,7 @@ fn release_links(
     tail: &mut Option<LinkKey>,
     len: &mut usize,
     nodes: &EntityNodePools,
-    entities: &crate::entity_store::EntityIdentityStore,
+    entities: &crate::entity_store::EntityStore,
     pending: &crate::destruction::PendingDestruction,
     access: &crate::world::AccessState,
     mode: crate::component_policy::ReleaseMode,
@@ -2907,9 +2890,7 @@ fn link_front(
     access: &crate::world::AccessState,
 ) -> Result<Option<pi_ecs_types::entity::Entity>, pi_ecs_types::error::EcsError> {
     let iter = link_iter(nodes, head, tail, len, access)?;
-    {
-        Ok(chain_peek(&iter, Some(access)).map(|(entity, _)| entity))
-    }
+    { Ok(chain_peek(&iter, Some(access)).map(|(entity, _)| entity)) }
 }
 fn chain_peek(
     iter: &EntityChainIter<'_>,
@@ -2954,7 +2935,7 @@ fn chain_peek(
 }
 fn acquire_member<'w>(
     entity: pi_ecs_types::entity::Entity,
-    entities: &'w crate::entity_store::EntityIdentityStore,
+    entities: &'w crate::entity_store::EntityStore,
     pending: &'w crate::destruction::PendingDestruction,
     access: &'w crate::world::AccessState,
 ) -> Result<crate::owned_entity::OwnedEntity<'w>, pi_ecs_types::error::EcsError> {
@@ -2964,10 +2945,7 @@ fn acquire_member<'w>(
             "World 已停止",
         ));
     }
-    let result = match entities.try_borrow_mut() {
-        Ok(mut store) => store.acquire_strong(entity),
-        Err(_) => broken_with_access(Some(access)),
-    };
+    let result = entities.acquire_strong(entity);
     if let Err(error) = result {
         if *error.current_context() == pi_ecs_types::error::ErrorKind::ResourceExhausted {
             return Err(error);
@@ -3040,7 +3018,7 @@ fn pop_link<'w>(
     tail: &mut Option<LinkKey>,
     len: &mut usize,
     nodes: &EntityNodePools,
-    entities: &'w crate::entity_store::EntityIdentityStore,
+    entities: &'w crate::entity_store::EntityStore,
     pending: &'w crate::destruction::PendingDestruction,
     access: &'w crate::world::AccessState,
 ) -> Option<crate::owned_entity::OwnedEntity<'w>> {

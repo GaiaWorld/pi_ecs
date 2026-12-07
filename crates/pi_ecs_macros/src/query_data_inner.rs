@@ -2,10 +2,9 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
-use syn::{parse_quote, visit_mut::VisitMut, DeriveInput, GenericParam, Lifetime};
+use syn::{DeriveInput, GenericParam, Lifetime, parse_quote, visit_mut::VisitMut};
 
-#[path = "derive_path_inner.rs"]
-mod derive_path;
+use crate::derive_path;
 
 pub(super) fn derive_inner(input: TokenStream) -> TokenStream {
     syn::parse(input)
@@ -58,14 +57,14 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
                 return Err(syn::Error::new_spanned(
                     &input.ident,
                     "QueryData requires named fields",
-                ))
+                ));
             }
         },
         _ => {
             return Err(syn::Error::new_spanned(
                 &input.ident,
                 "QueryData requires a struct",
-            ))
+            ));
         }
     };
     let root = derive_path::crate_path(&input, "query_data", "pi_ecs_core", Some("core"))?;
@@ -79,10 +78,21 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
     let visibility = &input.vis;
     let item = format_ident!("{name}Item");
     let adapter = used.fresh("fetch_adapter");
+    let projected = used.fresh("read_only");
+    let read_adapter = used.fresh("read_fetch_adapter");
     let loan = used.lifetime("loan");
     let world = used.lifetime("world");
     let proof = used.lifetime("proof");
-    let [source, state, scope, binding, access, plan, entity, prepared] = [
+    let [
+        source,
+        state,
+        scope,
+        binding,
+        access,
+        plan,
+        entity,
+        prepared,
+    ] = [
         "source", "state", "scope", "binding", "access", "plan", "entity", "prepared",
     ]
     .map(|base| used.fresh(base));
@@ -115,6 +125,12 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
         derive_path::reject_attributes(attrs, "query_data")?;
     }
     let field_tuple = tuple(&types.iter().map(|ty| quote!(#ty)).collect::<Vec<_>>());
+    let read_tuple = tuple(
+        &types
+            .iter()
+            .map(|ty| quote!(<#ty as #data>::ReadOnly))
+            .collect::<Vec<_>>(),
+    );
     let pattern = tuple(
         &values
             .iter()
@@ -146,6 +162,12 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
         )
     };
 
+    let read_item = if fields.is_empty() {
+        quote!(#item)
+    } else {
+        quote!(#item<#(<<#types as #data>::ReadOnly as #data>::Item<#loan, #world>),*>)
+    };
+
     Ok(quote! {
         /// 查询实际返回的具名字段。
         #[allow(non_camel_case_types)]
@@ -166,6 +188,7 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
 
             // SAFETY: declaration and preparation are exactly those of the same field tuple.
             unsafe impl #impl_generics #data for #target #where_clause {
+                type ReadOnly = #projected #target_args;
                 type Item<#loan, #world> = #item_ty;
                 type State = <#field_tuple as #data>::State;
                 type FetchState = <#field_tuple as #data>::FetchState;
@@ -188,6 +211,47 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
                 }
             }
 
+            #[allow(non_camel_case_types)]
+            #visibility struct #projected #impl_generics (::core::marker::PhantomData<fn() -> #target>) #where_clause;
+
+            #[allow(non_camel_case_types)]
+            pub struct #read_adapter #fetch_impl #where_clause {
+                fields: <#read_tuple as #data>::Fetch<#world>,
+                marker: ::core::marker::PhantomData<fn() -> #target>,
+            }
+
+            // SAFETY: the field tuple's projection uses the same state and matches the same sources.
+            unsafe impl #impl_generics #data for #projected #target_args #where_clause {
+                type ReadOnly = Self;
+                type Item<#loan, #world> = #read_item;
+                type State = <#field_tuple as #data>::State;
+                type FetchState = <#field_tuple as #data>::FetchState;
+                type Fetch<#world> = #read_adapter #fetch_args;
+                fn init_state(#source: &#root::world::World) -> #result<Self::State, #error> {
+                    <#read_tuple as #data>::init_state(#source)
+                }
+                fn declare_access(#state: &Self::State) -> #result<#root::query::QueryDataDeclaration, #error> {
+                    <#read_tuple as #data>::declare_access(#state)
+                }
+                fn init_fetch_state(#state: &Self::State, #scope: #scope_ty, #binding: &#root::query_fetch::FetchBinding<'_>)
+                    -> #result<#root::query::FetchStateResult<Self::FetchState>, #error> {
+                    <#read_tuple as #data>::init_fetch_state(#state, #scope, #binding)
+                }
+            }
+            unsafe impl #impl_generics #readonly for #projected #target_args #where_clause {}
+            unsafe impl #fetch_impl #fetch<#world, #projected #target_args> for #read_adapter #fetch_args #where_clause {
+                unsafe fn prepare(#access: &#root::query_fetch::FetchAccess<#world>, #scope: #scope_ty,
+                    #state: &<#field_tuple as #data>::State, #plan: &<#field_tuple as #data>::FetchState) -> #result<Self, #error> {
+                    let #prepared = unsafe { <<#read_tuple as #data>::Fetch<#world> as #fetch<#world, #read_tuple>>::prepare(#access, #scope, #state, #plan)? };
+                    Ok(Self { fields: #prepared, marker: ::core::marker::PhantomData })
+                }
+                unsafe fn fetch_at<#loan>(&mut self, #entity: &#root::query_fetch::FetchEntity)
+                    -> <#projected #target_args as #data>::Item<#loan, #loan> where #world: #loan {
+                    let #pattern = unsafe { <<#read_tuple as #data>::Fetch<#world> as #fetch<#world, #read_tuple>>::fetch_at(&mut self.fields, #entity) };
+                    #item { #(#fields: #values,)* }
+                }
+            }
+
             // SAFETY: the witness is implemented only for tuples of read-only fields.
             unsafe impl #read_impl #readonly for #target #read_where {}
 
@@ -207,8 +271,8 @@ fn expand(mut input: DeriveInput) -> syn::Result<Tokens> {
                     ::core::result::Result::Ok(Self { fields: #prepared, marker: ::core::marker::PhantomData })
                 }
 
-                unsafe fn fetch_at(&mut self, #entity: &#root::query_fetch::FetchEntity)
-                    -> <#target as #data>::Item<#world, #world>
+                unsafe fn fetch_at<#loan>(&mut self, #entity: &#root::query_fetch::FetchEntity)
+                    -> <#target as #data>::Item<#loan, #loan> where #world: #loan
                 {
                     let #pattern = unsafe {
                         <<#field_tuple as #data>::Fetch<#world> as #fetch<#world, #field_tuple>>::fetch_at(

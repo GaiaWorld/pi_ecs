@@ -30,7 +30,7 @@ pub struct EntityListRef<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -45,7 +45,7 @@ pub struct EntityQueueRef<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -60,7 +60,7 @@ pub struct EntityDequeRef<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -284,7 +284,7 @@ pub struct EntityOwnedIter<'a, 'w> {
     pub(crate) chain: EntityChainIter<'a>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -432,7 +432,7 @@ pub struct EntityListMut<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -486,7 +486,7 @@ pub struct EntityQueueMut<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -536,7 +536,7 @@ pub struct EntityDequeMut<'a, 'w, T: 'static> {
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。

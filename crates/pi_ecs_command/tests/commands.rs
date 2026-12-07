@@ -2,7 +2,7 @@ use pi_ecs_command::command::*;
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn concurrent_submissions_racing_the_clock_are_visible_once() {
+fn concurrent_submissions_are_visible_once() {
     let mut hub = CommandHub::new().unwrap();
     hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
     let sender = hub.sender::<u32>().unwrap();
@@ -16,16 +16,11 @@ fn concurrent_submissions_racing_the_clock_are_visible_once() {
                 start.wait();
                 for item in 0..128 {
                     let value = worker * 128 + item;
-                    if item % 2 == 0 {
-                        assert!(sender.send(value).is_ok());
-                    } else {
-                        assert!(sender.schedule_at(SimulationTick(1), value).is_ok());
-                    }
+                    assert!(sender.send(value).is_ok());
                 }
             });
         }
         start.wait();
-        hub.advance(SimulationTick(1)).unwrap();
     });
     let mut values: Vec<_> = receiver.read().unwrap().collect();
     values.sort_unstable();
@@ -133,76 +128,6 @@ fn send_returns_capacity_input_and_batches_have_fixed_bounds() {
     );
 }
 
-#[test]
-fn timers_use_explicit_ticks_and_share_capacity_without_blocking_ready() {
-    let mut hub = CommandHub::new().unwrap();
-    hub.register::<u32>(CommandCapacity::Bounded(
-        std::num::NonZeroUsize::new(3).unwrap(),
-    ))
-    .unwrap();
-    let sender = hub.sender::<u32>().unwrap();
-    let mut receiver = hub.receiver::<u32>().unwrap();
-    let key = sender.schedule_at(SimulationTick(5), 50).ok().unwrap();
-    let canceled = sender.schedule_at(SimulationTick(6), 60).ok().unwrap();
-    assert!(sender.send(1).is_ok());
-    assert_eq!(
-        sender
-            .schedule_at(SimulationTick(10), 100)
-            .err()
-            .unwrap()
-            .command,
-        100
-    );
-    assert_eq!(receiver.read().unwrap().collect::<Vec<_>>(), vec![1]);
-    assert!(sender.cancel(canceled).unwrap());
-    assert!(!sender.cancel(canceled).unwrap());
-    let immediate = sender.schedule_at(SimulationTick(0), 2).ok().unwrap();
-    assert!(!sender.cancel(immediate).unwrap());
-    hub.advance(SimulationTick(4)).unwrap();
-    {
-        let mut batch = receiver.read().unwrap();
-        hub.advance(SimulationTick(5)).unwrap();
-        assert_eq!(batch.next(), Some(2));
-        assert_eq!(batch.next(), None);
-    }
-    assert!(!sender.cancel(key).unwrap());
-    assert_eq!(receiver.read().unwrap().collect::<Vec<_>>(), vec![50]);
-    assert!(hub.advance(SimulationTick(4)).is_err());
-    hub.advance(SimulationTick(5)).unwrap();
-    assert_eq!(receiver.read().unwrap().next(), None);
-    let past = sender.schedule_at(SimulationTick(3), 3).ok().unwrap();
-    assert!(!sender.cancel(past).unwrap());
-    assert_eq!(receiver.read().unwrap().next(), Some(3));
-}
-
-#[test]
-fn cancellation_keys_never_cross_services_types_or_reused_timer_slots() {
-    let mut a = CommandHub::new().unwrap();
-    let mut b = CommandHub::new().unwrap();
-    for hub in [&mut a, &mut b] {
-        hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
-    }
-    a.register::<u64>(CommandCapacity::Unbounded).unwrap();
-    let sa = a.sender::<u32>().unwrap();
-    let sb = b.sender::<u32>().unwrap();
-    let other = a.sender::<u64>().unwrap();
-    let key = sa.schedule_at(SimulationTick(100), 1).ok().unwrap();
-    assert!(!sb.cancel(key).unwrap());
-    assert!(!other.cancel(key).unwrap());
-    assert!(sa.cancel(key).unwrap());
-    let new = sa.schedule_at(SimulationTick(100), 2).ok().unwrap();
-    assert_ne!(key, new);
-    assert!(!sa.cancel(key).unwrap());
-    assert!(sa.cancel(new).unwrap());
-    drop(a);
-    assert!(sa.cancel(new).is_err());
-    let mut c = CommandHub::new().unwrap();
-    c.register::<u32>(CommandCapacity::Unbounded).unwrap();
-    let sc = c.sender::<u32>().unwrap();
-    assert_ne!(key, sc.schedule_at(SimulationTick(100), 3).ok().unwrap());
-}
-
-#[derive(Clone)]
 struct Probe {
     id: u32,
     drops: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -246,7 +171,7 @@ fn reenter_closed() {
     });
 }
 #[test]
-fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
+fn consume_and_close_release_payloads_once_outside_internal_borrows() {
     for explicit in [false, true] {
         let drops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut hub = CommandHub::new().unwrap();
@@ -256,20 +181,17 @@ fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
         .unwrap();
         let sender = hub.sender::<Probe>().unwrap();
         REENTER.with(|slot| *slot.borrow_mut() = Some(sender.clone()));
-        let key = sender
-            .schedule_at(
-                SimulationTick(20),
-                Probe {
-                    id: 1,
-                    drops: drops.clone(),
-                    callback: Some(reenter_open),
-                },
-            )
-            .ok()
-            .unwrap();
-        assert!(sender.cancel(key).unwrap());
-        assert_eq!(*drops.lock().unwrap(), vec![1]);
+        assert!(sender
+            .send(Probe {
+                id: 1,
+                drops: drops.clone(),
+                callback: Some(reenter_open)
+            })
+            .is_ok());
         let mut receiver = hub.receiver::<Probe>().unwrap();
+        let item = receiver.read().unwrap().next().unwrap();
+        drop(item);
+        assert_eq!(*drops.lock().unwrap(), vec![1]);
         drop(receiver.read().unwrap().next().unwrap());
         assert!(sender
             .send(Probe {
@@ -279,14 +201,11 @@ fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
             })
             .is_ok());
         assert!(sender
-            .schedule_at(
-                SimulationTick(30),
-                Probe {
-                    id: 3,
-                    drops: drops.clone(),
-                    callback: Some(reenter_closed)
-                }
-            )
+            .send(Probe {
+                id: 3,
+                drops: drops.clone(),
+                callback: Some(reenter_closed)
+            })
             .is_ok());
         let mut batch = receiver.read().unwrap();
         if explicit {
@@ -306,29 +225,6 @@ fn cancellation_and_close_release_payloads_once_outside_internal_borrows() {
         let mut actual = drops.lock().unwrap().clone();
         actual.sort();
         assert_eq!(actual, vec![1, 2, 3]);
-    }
-}
-
-#[test]
-fn due_order_matches_dependency_and_late_registration_uses_current_clock() {
-    let mut hub = CommandHub::new().unwrap();
-    hub.advance(SimulationTick(300)).unwrap();
-    hub.register::<u32>(CommandCapacity::Unbounded).unwrap();
-    let sender = hub.sender::<u32>().unwrap();
-    let mut receiver = hub.receiver::<u32>().unwrap();
-    let mut reference: pi_cancel_timer::Timer<u32, 256, 64, 3, 1> =
-        pi_cancel_timer::Timer::new(300);
-    for (tick, value) in [(301, 1), (560, 2), (560, 3), (561, 4)] {
-        assert!(sender.schedule_at(SimulationTick(tick), value).is_ok());
-        reference.schedule_at(tick, value);
-    }
-    for now in [300, 301, 559, 560, 561] {
-        let mut expected = Vec::new();
-        while let Some(value) = reference.pop(now) {
-            expected.push(value);
-        }
-        hub.advance(SimulationTick(now)).unwrap();
-        assert_eq!(receiver.read().unwrap().collect::<Vec<_>>(), expected);
     }
 }
 
@@ -353,16 +249,12 @@ fn destructor_panic_keeps_service_closed_without_retrying_removed_values() {
     assert!(result.is_err());
     assert_eq!(*drops.lock().unwrap(), vec![7]);
     assert!(receiver.read().is_err());
-    assert!(hub.advance(SimulationTick(1)).is_err());
     let rejected = sender
-        .schedule_at(
-            SimulationTick(1),
-            Probe {
-                id: 8,
-                drops: drops.clone(),
-                callback: None,
-            },
-        )
+        .send(Probe {
+            id: 8,
+            drops: drops.clone(),
+            callback: None,
+        })
         .err()
         .unwrap();
     assert_eq!(rejected.command.id, 8);

@@ -28,7 +28,7 @@ impl Executor {
     pub fn new(mode: ExecutionMode) -> Result<Self, EcsError> {
         Self::new_inner(mode)
     }
-    /// prepared 是 Stage::prepare 产出的本阶段计划，world 必须与准备时一致。
+    /// prepared 是 SystemStage::prepare 产出的本阶段计划，world 必须与准备时一致。
     /// 按阶段入口已固定的 plan 顺序，逐系统重新 prepare/校验完整声明，再分配 next_system_tick。
     /// 然后调用 System::run_prepared，等待会话及参数清理成功后才启动下一系统；不借声明树跨可变系统调用。
     /// 新原型只增量同步匹配，不重排计划、不重复已运行系统。准备或 tick 错误不调用本系统，停止后续派发。
@@ -36,7 +36,7 @@ impl Executor {
     /// 串行也使用同一波次序列，保证与并行计划一致。
     /// 的 Parallel 已在构造时拒绝。派发只移动互不相交的系统独占借用，不共享 &dyn System；
     /// 世界级共享能力另行核对。
-    /// 在 Stage 提供的刷新边界取得有效的待运行计划，不自行推导查询或反转依赖方向。
+    /// 在 SystemStage 提供的刷新边界取得有效的待运行计划，不自行推导查询或反转依赖方向。
     /// 系统内共用授权，不嵌套取锁；结构系统所在波次仅包含自身。
     /// 成功时等待任务、即时 Alter 调用及参数/guard 全部结束才返回。
     /// 系统生命周期错误直接 panic；停止本次运行的后续派发，已启动任务必须收束。

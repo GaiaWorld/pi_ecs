@@ -1,36 +1,45 @@
-//! 批量查询配对芯，仅失败桩。
-use crate::{query::*, query_batch::*};
+//! 固定批量验证及流式点查。
+use super::*;
+use crate::query::QueryState;
 use pi_ecs_types::entity::Entity;
 
-unsafe fn prepare_batch<'a, Q: QueryData, F: QueryFilter, const N: usize>(
+unsafe fn prepare_batch<
+    'a,
+    Q: QueryData,
+    F: QueryFilter,
+    D: QueryData<State = Q::State, FetchState = Q::FetchState>,
+    const N: usize,
+>(
     state: &QueryState<Q, F>,
     access: &crate::query_fetch::FetchAccess<'a>,
     entities: [Entity; N],
-) -> Result<[Q::Item<'a, 'a>; N], BatchQueryError> {
+) -> Result<[D::Item<'a, 'a>; N], BatchQueryError> {
     use crate::query_fetch::QueryFetch;
     let mut plans = Vec::with_capacity(N);
     for (index, entity) in entities.into_iter().enumerate() {
-        let plan = unsafe { QueryState::<Q, F>::prepare_cached_target(state, access, entity) }
-            .map_err(|error| {
-                let cause = error
-                    .downcast_ref::<QueryEntityContext>()
-                    .map(|cause| match cause {
-                        QueryEntityContext::NoSuchEntity(entity) => {
-                            QueryEntityContext::NoSuchEntity(*entity)
-                        }
-                        QueryEntityContext::NotMatched(entity) => {
-                            QueryEntityContext::NotMatched(*entity)
-                        }
-                        QueryEntityContext::AliasedEntity(entity) => {
-                            QueryEntityContext::AliasedEntity(*entity)
-                        }
-                    });
-                if let Some(cause) = cause {
-                    error.attach(BatchQueryContext { index, cause })
-                } else {
-                    error
-                }
-            })?;
+        let plan =
+            unsafe { QueryState::<Q, F>::prepare_projected_target::<D>(state, access, entity) }
+                .map_err(|error| {
+                    let cause =
+                        error
+                            .downcast_ref::<QueryEntityContext>()
+                            .map(|cause| match cause {
+                                QueryEntityContext::NoSuchEntity(entity) => {
+                                    QueryEntityContext::NoSuchEntity(*entity)
+                                }
+                                QueryEntityContext::NotMatched(entity) => {
+                                    QueryEntityContext::NotMatched(*entity)
+                                }
+                                QueryEntityContext::AliasedEntity(entity) => {
+                                    QueryEntityContext::AliasedEntity(*entity)
+                                }
+                            });
+                    if let Some(cause) = cause {
+                        error.attach(BatchQueryContext { index, cause })
+                    } else {
+                        error
+                    }
+                })?;
         plans.push(plan);
     }
     let mut plans = plans.into_iter();
@@ -40,22 +49,19 @@ unsafe fn prepare_batch<'a, Q: QueryData, F: QueryFilter, const N: usize>(
         unsafe { fetch.fetch_at(&target) }
     }))
 }
-impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Query<'w, Q, F> {
-    pub(crate) fn get_many_inner<'a, const N: usize>(
-        _query: &'a Query<'_, Q, F>,
-        _entities: [Entity; N],
-    ) -> Result<[Q::Item<'a, 'a>; N], BatchQueryError> {
-        {
-            let mut access = _query.access.fetch_access()?;
-            access.window = _query.window;
-            // SAFETY: read-only data permits duplicate entity results.
-            unsafe { prepare_batch(_query.state, &access, _entities) }
-        }
+impl<Q: QueryData, F: QueryFilter> QueryBinding<'_, Q, F> {
+    pub(crate) fn get_many<const N: usize>(
+        &self,
+        entities: [Entity; N],
+    ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], BatchQueryError> {
+        let access = self.read_access()?;
+        // SAFETY: read-only data permits duplicate entity results.
+        unsafe { prepare_batch::<Q, F, Q::ReadOnly, N>(self.state, &access, entities) }
     }
 }
-impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
-    pub(crate) fn get_many_mut_inner<'a, const N: usize>(
-        _query: &'a mut QueryMut<'_, Q, F>,
+impl<Q: QueryData, F: QueryFilter> QueryBinding<'_, Q, F> {
+    pub(crate) fn get_many_mut<'a, const N: usize>(
+        &'a mut self,
         _entities: [Entity; N],
     ) -> Result<[Q::Item<'a, 'a>; N], BatchQueryError> {
         {
@@ -72,43 +78,16 @@ impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
                     }));
                 }
             }
-            let mut access = _query.access.fetch_access()?;
-            access.world = _query.access.world.reborrow();
-            access.window = _query.window;
-            access.write_tick = Some(_query.write_tick);
+            let access = self.write_access()?;
             // SAFETY: the exclusive short borrow protects this batch and full identities are unique.
-            unsafe { prepare_batch(_query.state, &access, _entities) }
+            unsafe { prepare_batch::<Q, F, Q, N>(self.state, &access, _entities) }
         }
     }
 }
-impl<'w, Q: ReadOnlyQueryData, F: QueryFilter> Query<'w, Q, F> {
-    pub(crate) fn iter_many_inner<'a, I: IntoIterator<Item = Entity>>(
-        _query: &'a Query<'w, Q, F>,
-        _entities: I,
-    ) -> QueryMany<'a, 'w, Q, F, I::IntoIter> {
-        QueryMany {
-            query: _query,
-            entities: _entities.into_iter(),
-        }
-    }
-}
-impl<'w, Q: QueryData, F: QueryFilter> QueryMut<'w, Q, F> {
-    pub(crate) fn iter_many_mut_inner<'a, I: IntoIterator<Item = Entity>>(
-        _query: &'a mut QueryMut<'w, Q, F>,
-        _entities: I,
-    ) -> QueryManyMut<'a, 'w, Q, F, I::IntoIter> {
-        QueryManyMut {
-            query: _query,
-            entities: _entities.into_iter(),
-        }
-    }
-}
-impl<'a, Q: ReadOnlyQueryData, F: QueryFilter, I: Iterator<Item = Entity>>
-    QueryMany<'a, '_, Q, F, I>
-{
+impl<'a, Q: QueryData, F: QueryFilter, I: Iterator<Item = Entity>> QueryMany<'a, '_, Q, F, I> {
     pub(crate) fn next_inner(
         _iter: &mut QueryMany<'a, '_, Q, F, I>,
-    ) -> Option<Result<Q::Item<'a, 'a>, QueryEntityError>> {
+    ) -> Option<Result<ReadOnlyItem<'a, 'a, Q>, QueryEntityError>> {
         let entity = _iter.entities.next()?;
         Some(_iter.query.get(entity))
     }

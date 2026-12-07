@@ -1,11 +1,10 @@
-
 use std::{any::TypeId, cell::Cell, rc::Rc};
 
 use pi_ecs_core::{
     alter::QueryAlter,
     bundle::{Bundle, BundleContext, BundleWriter, ComponentValue, SystemBundle},
     component::{Component, PlainAccess, StoragePolicy},
-    query::{Query, QueryMut},
+    query::Query,
     query_filter::{Added, With},
     world::World,
 };
@@ -15,12 +14,12 @@ use pi_ecs_schedule::{
     notification_reader::{AddedReader, ChangedReader},
     param_composition::{ParamSet, ParamSetItem},
     schedule::Schedule,
-    stage::{Stage, StageId},
+    stage::{SystemStage, StageId},
     system::{SystemFunction, SystemId},
     system_builder::SystemBuilder,
 };
 use pi_ecs_types::{
-    entity::{domain_bits, Entity, PartitionId},
+    entity::{Entity, PartitionId, domain_bits},
     error::{EcsError, ErrorKind},
 };
 
@@ -37,12 +36,12 @@ impl Component for ResultValue {
     type Access = PlainAccess;
 }
 
-fn schedule() -> (Schedule, Stage) {
+fn schedule() -> (Schedule, SystemStage) {
     let mut schedule = Schedule::new();
     let executor = schedule
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
-    (schedule, Stage::new(StageId(0), executor))
+    (schedule, SystemStage::new(StageId(0), executor))
 }
 
 #[test]
@@ -99,7 +98,7 @@ fn empty_insert_precedes_member_read_and_uses_fixed_birth_and_initial_partitions
             PartitionId(partition)
         );
         // SAFETY: Insert transferred the initial strong via forget.
-        unsafe { world.delete(entity).unwrap() };
+        unsafe { world.entity_scope(|scope| scope.delete(entity)).unwrap() };
     }
     schedule.unregister(&mut world).unwrap();
     world.close().unwrap();
@@ -208,7 +207,7 @@ fn param_set_rebinds_after_insert_and_rejects_a_forged_shape() {
         .unwrap();
     world.register_table(&[seed]).unwrap();
     world
-        .register_component::<Middle>(StoragePolicy::SparseOnly)
+        .register_component::<Middle>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let (mut schedule, mut stage) = schedule();
@@ -226,7 +225,11 @@ fn param_set_rebinds_after_insert_and_rejects_a_forged_shape() {
     assert_eq!(world.archetypes().unwrap().len(), before + 1);
     schedule.unregister(&mut world).unwrap();
     // SAFETY: Insert transferred the initial strong via forget.
-    unsafe { world.delete(created.get().unwrap()).unwrap() };
+    unsafe {
+        world
+            .entity_scope(|scope| scope.delete(created.get().unwrap()))
+            .unwrap()
+    };
     world.close().unwrap();
 }
 
@@ -250,13 +253,13 @@ impl SystemBundle for BorrowedResult<'_> {
 fn insert_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
     let mut world = World::new().unwrap();
     world
-        .register_component::<Seed>(StoragePolicy::SparseOnly)
+        .register_component::<Seed>(StoragePolicy::IndependentOnly)
         .unwrap();
     world
-        .register_component::<Middle>(StoragePolicy::SparseOnly)
+        .register_component::<Middle>(StoragePolicy::IndependentOnly)
         .unwrap();
     world
-        .register_component::<ResultValue>(StoragePolicy::SparseOnly)
+        .register_component::<ResultValue>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     assert_eq!(world.archetypes().unwrap().len(), 1);
@@ -347,7 +350,7 @@ fn insert_seeds_multi_hop_alter_and_publishes_live_ticks_and_notices() {
     schedule.unregister(&mut world).unwrap();
     // SAFETY: Insert transferred the initial strong via forget.
     for entity in observed.get().unwrap() {
-        unsafe { world.delete(entity).unwrap() };
+        unsafe { world.entity_scope(|scope| scope.delete(entity)).unwrap() };
     }
     world.close().unwrap();
 }
@@ -368,10 +371,10 @@ fn absent_optional_value_does_not_mask_insert_before_reader() {
 
     let mut world = World::new().unwrap();
     world
-        .register_component::<Seed>(StoragePolicy::SparseOnly)
+        .register_component::<Seed>(StoragePolicy::IndependentOnly)
         .unwrap();
     world
-        .register_component::<Middle>(StoragePolicy::SparseOnly)
+        .register_component::<Middle>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let (mut schedule, mut stage) = schedule();
@@ -380,7 +383,7 @@ fn absent_optional_value_does_not_mask_insert_before_reader() {
     stage
         .add_system(
             SystemBuilder::new(
-                move |_: QueryMut<'_, Option<&'static mut Middle>>,
+                move |_: Query<'_, Option<&'static mut Middle>>,
                       seeds: Query<'_, &'static Seed>| {
                     out.set(seeds.iter().unwrap().next().map(|seed| seed.0));
                 },
@@ -401,16 +404,20 @@ fn absent_optional_value_does_not_mask_insert_before_reader() {
     schedule.run(&mut world).unwrap();
     schedule.unregister(&mut world).unwrap();
     // SAFETY: Insert transferred the initial strong via forget.
-    unsafe { world.delete(created.get().unwrap()).unwrap() };
+    unsafe {
+        world
+            .entity_scope(|scope| scope.delete(created.get().unwrap()))
+            .unwrap()
+    };
     world.close().unwrap();
     assert_eq!(observed.get(), Some(41));
 }
 
 #[test]
-fn earlier_reader_sees_inserts_first_sparse_variant_and_same_run_tick() {
+fn earlier_reader_sees_inserts_first_independent_variant_and_same_run_tick() {
     let mut world = World::new().unwrap();
     world
-        .register_component::<Seed>(StoragePolicy::SparseOnly)
+        .register_component::<Seed>(StoragePolicy::IndependentOnly)
         .unwrap();
     world.finish_registration().unwrap();
     let (mut schedule, mut stage) = schedule();
@@ -460,6 +467,6 @@ fn earlier_reader_sees_inserts_first_sparse_variant_and_same_run_tick() {
     assert_eq!(observed.get(), Some(entity));
     assert_eq!(tick.get() + 2, world.read_change_tick().get());
     // SAFETY: Insert transferred the initial strong via forget.
-    unsafe { world.delete(entity).unwrap() };
+    unsafe { world.entity_scope(|scope| scope.delete(entity)).unwrap() };
     world.close().unwrap();
 }

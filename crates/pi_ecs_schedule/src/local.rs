@@ -85,4 +85,4 @@ impl<T: Send + 'static> std::ops::DerefMut for Local<'_, T> {
         Self::local_deref_mut(self)
     }
 }
-// 不提供 take；替换使用标准 mem::replace 并交回旧值。注入仅借 LocalState.value，无 core 绑定层；芯待实现。
+// 不提供 take；替换用标准 mem::replace。Local 参数生命周期由 system_param_impls_inner.rs 的实现负责，取值只短借 LocalState.value。

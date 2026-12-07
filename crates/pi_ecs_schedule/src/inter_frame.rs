@@ -1,4 +1,4 @@
-//! 数据流实例：App 帧间入口和 Stage 入口各持独立作用域，共用普通 System 和组图规则。
+//! 数据流实例：App 帧间入口和 SystemStage 入口各持独立作用域，共用普通 System 和组图规则。
 #[path = "inter_frame_inner.rs"]
 mod inter_frame_inner;
 use crate::system::{System, SystemId};
@@ -346,7 +346,7 @@ impl SystemFlow {
     /// 候选边由非单位端口按负载类型推导。多生产者争同一输入、多个拥有型消费者、借用与拥有混用均报错。
     /// 通知候选边由声明叶子潜在 Write 匹配路由，运行只看真实发布。全图触发自环/环报错。
     /// 全图触发边先判环，再按各显式/队列入口、全部屏障 Removed 根的联合闭包、或阶段单位根的联合闭包叠加严格访问边。
-    /// 各闭包用全部 Insert/Alter 的保守原型集合，不采用普通 Stage 回退；计划冲突只使图 Failed，不停止 World。
+    /// 各闭包用全部 Insert/Alter 的保守原型集合，不采用普通 SystemStage 回退；计划冲突只使图 Failed，不停止 World。
     /// 首次登记资格不匹配也是候选拒绝：图 Failed、World 不标停，不消费消息，保留成功登记供关闭清偿。
     /// 首次必须拿到 Some(claim) 且探针返回同一 Some(claim)；None 与 None 永远不算有效。
     /// 参数登记（含回滚）或追踪维护返回 Err 时，先检查 World::is_stopped。
@@ -359,7 +359,7 @@ impl SystemFlow {
     /// # 用途
     /// 同源且 Idle 时同步启动单入口；成功输出在参数会话结束后交付；None 不唤醒，批次整体交付一次。
     /// 普通 prepare 拒绝只影响当前调用，独立支链继续，收束后返回首错。tick/系统会话/路由协议失败立即终止。
-    /// tick 耗尽或运行协议故障拒绝剩余调用、标停 World 并使图 Failed；App 观察 World 停止后转 Failed。
+    /// 运行协议故障拒绝剩余调用、标停 World 并使图 Failed；App 观察 World 停止后转 Failed。
     /// 已验证的资格丢失、已发布计划的无效槽及 run_with_input 的协议拒绝均属于运行协议故障。
     /// 宿主在进入运行前传入无效目标或输入模式，直接拒绝，不属于运行故障。
     /// 根作用域保留本轮原始诊断；停机诊断优先于先前普通失败。

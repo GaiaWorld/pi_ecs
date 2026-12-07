@@ -17,9 +17,11 @@ fn wide_filter_preserves_all_fields_in_nested_tuple() {
 #[cfg(test)]
 #[test]
 fn filter_expansion_avoids_caller_lifetime_and_result_names() {
+    use syn::ext::IdentExt;
+
     let input = syn::parse_quote! {
         #[query_filter(crate = renamed)]
-        struct Named<'__ecs, Result, const world: usize, const __ecs_world: usize>(
+        struct Named<'__ecs, Result, const world: usize, const r#__ecs_world: usize>(
             Filter<'__ecs, Result, world>,
             Filter<'__ecs, for<'__ecs_> fn(&'__ecs_ ()), __ecs_world>,
         );
@@ -35,7 +37,7 @@ fn filter_expansion_avoids_caller_lifetime_and_result_names() {
                 for arg in method.sig.inputs {
                     if let syn::FnArg::Typed(arg) = arg {
                         assert!(!matches!(*arg.pat, syn::Pat::Ident(pat)
-                            if pat.ident == "world" || pat.ident == "__ecs_world"));
+                            if pat.ident.unraw() == "world" || pat.ident.unraw() == "__ecs_world"));
                     }
                 }
                 let syn::ReturnType::Type(_, ty) = method.sig.output else {
@@ -59,8 +61,7 @@ pub(super) fn derive_inner(input: TokenStream) -> TokenStream {
         .into()
 }
 
-#[path = "derive_path_inner.rs"]
-mod derive_path;
+use crate::derive_path;
 
 fn tuple(types: &[&syn::Type]) -> proc_macro2::TokenStream {
     use quote::quote;
@@ -97,7 +98,7 @@ fn fresh_fetch_lifetime(input: &mut syn::DeriveInput) -> syn::Lifetime {
 
 fn expand(mut input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     use quote::quote;
-    use syn::spanned::Spanned;
+    use syn::{ext::IdentExt, spanned::Spanned};
     let fetch_lifetime = fresh_fetch_lifetime(&mut input);
     let syn::Data::Struct(data) = &input.data else {
         return Err(syn::Error::new_spanned(
@@ -112,7 +113,7 @@ fn expand(mut input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> 
         while input
             .generics
             .const_params()
-            .any(|param| param.ident == name)
+            .any(|param| param.ident.unraw() == name)
         {
             name.push('_');
         }
@@ -141,11 +142,34 @@ fn expand(mut input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> 
     }
     let fields = tuple(&types);
     let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let mut args = generics
+        .params
+        .iter()
+        .map(|param| match param {
+            syn::GenericParam::Lifetime(param) => {
+                let lifetime = &param.lifetime;
+                quote!(#lifetime)
+            }
+            syn::GenericParam::Type(param) => {
+                let id = &param.ident;
+                quote!(#id)
+            }
+            syn::GenericParam::Const(param) => {
+                let id = &param.ident;
+                quote!({ #id })
+            }
+        })
+        .peekable();
+    let args = if args.peek().is_some() {
+        quote!(<#(#args),*>)
+    } else {
+        quote!()
+    };
     Ok(quote! {
         // SAFETY: every declaration, plan and access delegates to the same field tuple.
-        unsafe impl #impl_generics #filter for #name #ty_generics #where_clause {
-            const IS_ARCHETYPAL: bool = <#fields as #filter>::IS_ARCHETYPAL;
+        unsafe impl #impl_generics #filter for #name #args #where_clause {
+            const IS_ARCHETYPAL: ::core::primitive::bool = <#fields as #filter>::IS_ARCHETYPAL;
             type State = <#fields as #filter>::State;
             type FetchState = <#fields as #filter>::FetchState;
             type Fetch<#fetch_lifetime> = <#fields as #filter>::Fetch<#fetch_lifetime>;

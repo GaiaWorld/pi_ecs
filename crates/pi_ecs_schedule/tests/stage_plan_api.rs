@@ -47,7 +47,7 @@ fn assert_sequential_system_params() {
     >();
 }
 use pi_ecs_core::access::ResolvedAccess;
-use pi_ecs_schedule::stage::{Stage, StageSystemBound};
+use pi_ecs_schedule::stage::{SystemStage, StageSystemBound};
 use pi_ecs_schedule::stage_plan::StagePlan;
 
 // 外部参数能使用受限登记与原窗口授权，不访问包内字段；仅编译。
@@ -76,9 +76,9 @@ fn inspect_metadata(
         let _ = (table.id(), table.columns());
     }
     for archetype in world.archetypes()? {
-        let _ = (archetype.id(), archetype.table());
-        for component in archetype.components() {
-            let _ = (component.component(), component.source());
+        let _ = (archetype.id(), archetype.table_id());
+        for component in archetype.layout().component_ids() {
+            let _ = archetype.layout().storage_of(component);
         }
     }
     Ok(())
@@ -94,7 +94,7 @@ fn register_multi_before_freeze(
 }
 
 #[allow(dead_code)]
-fn register<S: StageSystemBound + 'static>(stage: &mut Stage, system: S) {
+fn register<S: StageSystemBound + 'static>(stage: &mut SystemStage, system: S) {
     let _ = stage.add_system(system);
 }
 

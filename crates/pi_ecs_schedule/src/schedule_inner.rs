@@ -4,7 +4,7 @@ mod configuration_tests {
     use crate::{
         executor::{ExecutionMode, Executor},
         schedule::Schedule,
-        stage::{Stage, StageId},
+        stage::{StageId, SystemStage},
         system::SystemId,
         system_builder::SystemBuilder,
     };
@@ -19,7 +19,7 @@ mod configuration_tests {
             .unwrap();
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let capture = calls.clone();
-        let mut stage = Stage::new(StageId(19), executor);
+        let mut stage = SystemStage::new(StageId(19), executor);
         stage
             .add_system(
                 SystemBuilder::new(move || {
@@ -31,10 +31,16 @@ mod configuration_tests {
             .unwrap();
         schedule.add_stage(stage).unwrap();
         assert!(schedule.validate_configuration().is_ok());
-        schedule.stages[0].executor = crate::executor::ExecutorId(9);
+        schedule.stages[0].executor = Some(crate::executor::ExecutorId(9));
         assert!(schedule.validate_configuration().is_err());
-        schedule.stages[0].executor = executor;
-        schedule.stages.push(Stage::new(StageId(19), executor));
+        schedule.stages[0].executor = Some(executor);
+        schedule.stages.push(crate::schedule::StageSlot {
+            id: StageId(19),
+            executor: Some(executor),
+            stage: Box::new(SystemStage::new(StageId(19), executor)),
+            removing: false,
+            world: None,
+        });
         assert!(schedule.validate_configuration().is_err());
         schedule.stages.pop();
         assert!(schedule.validate_configuration().is_ok());
@@ -64,7 +70,7 @@ mod configuration_tests {
             .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
             .unwrap();
         for (stage_id, system_ids) in [(7, [3, 1]), (2, [4, 0])] {
-            let mut stage = Stage::new(StageId(stage_id), executor);
+            let mut stage = SystemStage::new(StageId(stage_id), executor);
             for system_id in system_ids {
                 let calls = calls.clone();
                 stage
@@ -96,10 +102,10 @@ mod configuration_tests {
             .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
             .unwrap();
         schedule
-            .add_stage(Stage::new(StageId(19), executor))
+            .add_stage(SystemStage::new(StageId(19), executor))
             .unwrap();
         schedule
-            .add_stage(Stage::new(StageId(3), executor))
+            .add_stage(SystemStage::new(StageId(3), executor))
             .unwrap();
         assert!(schedule.stage_mut(StageId(0)).is_err());
         let mut stage = schedule.stage_mut(StageId(3)).unwrap();
@@ -128,14 +134,23 @@ impl crate::schedule::Schedule {
         &mut self,
         _id: crate::stage::StageId,
     ) -> Result<crate::schedule::StageConfig<'_>, pi_ecs_types::error::EcsError> {
-        self.stages
+        let stage = self
+            .stages
             .iter_mut()
-            .find(|stage| stage.id == _id)
-            .map(|stage| crate::schedule::StageConfig { stage })
+            .find(|stage| stage.id == _id && !stage.removing)
             .ok_or_else(|| {
                 pi_ecs_types::error::classified_error(
                     pi_ecs_types::error::ErrorKind::NotFound,
                     "阶段身份未登记",
+                )
+            })?;
+        stage
+            .system_stage_mut()
+            .map(|stage| crate::schedule::StageConfig { stage })
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::Unsupported,
+                    "the stage does not expose ordinary SystemStage configuration",
                 )
             })
     }
@@ -145,10 +160,23 @@ impl crate::schedule::Schedule {
         &mut self,
         _world: &mut pi_ecs_core::world::World,
     ) -> Result<(), pi_ecs_types::error::EcsError> {
-        _world.parameter_unregistration_scope(|_| Ok(()))?;
+        let world_id =
+            _world.parameter_unregistration_scope(|access| Ok(access.world_binding()))?;
         let mut first = None;
         for stage in &mut self.stages {
-            if let Err(error) = stage.unregister(_world) {
+            if stage.world.is_some_and(|owner| owner != world_id) {
+                first.get_or_insert_with(|| {
+                    pi_ecs_types::error::classified_error(
+                        pi_ecs_types::error::ErrorKind::InvalidInput,
+                        "stage belongs to another World",
+                    )
+                });
+                continue;
+            }
+            if let Err(error) = stage
+                .stage
+                .release_world(&mut crate::stage::StageTeardown { world: _world })
+            {
                 if first.is_none() {
                     first = Some(error);
                 }
@@ -168,10 +196,45 @@ impl Schedule {
     }
 }
 impl Schedule {
+    pub(super) fn remove_stage_inner(
+        &mut self,
+        id: crate::stage::StageId,
+        world: &mut pi_ecs_core::world::World,
+    ) -> Result<Box<dyn crate::stage::Stage>, EcsError> {
+        let index = self
+            .stages
+            .iter()
+            .position(|slot| slot.id == id)
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
+                    "stage is not installed",
+                )
+            })?;
+        let world_id = world.parameter_unregistration_scope(|access| Ok(access.world_binding()))?;
+        let slot = &mut self.stages[index];
+        if slot.world.is_some_and(|id| id != world_id) {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "stage belongs to another World",
+            ));
+        }
+        slot.removing = true;
+        slot.stage
+            .release_world(&mut crate::stage::StageTeardown { world })?;
+        Ok(self.stages.remove(index).stage)
+    }
+
     pub(super) fn validate_install_inner(&self) -> Result<(), EcsError> {
         self.validate_configuration()?;
         for stage in &self.stages {
-            stage.validate_install()?;
+            if stage.removing {
+                return Err(pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::InvalidState,
+                    "stage removal has not completed",
+                ));
+            }
+            stage.stage.validate_install()?;
         }
         Ok(())
     }
@@ -185,10 +248,12 @@ impl Schedule {
             .stage
             .unregister_system(id, world)
     }
-    pub(crate) fn add_stage_inner(
-        schedule: &mut Schedule,
-        stage: crate::stage::Stage,
-    ) -> Result<(), crate::stage::InstallError<crate::stage::Stage>> {
+    pub(crate) fn add_stage_inner<S: crate::stage::Stage + 'static>(
+        &mut self,
+        id: crate::stage::StageId,
+        executor: Option<crate::executor::ExecutorId>,
+        stage: S,
+    ) -> Result<(), crate::stage::InstallError<S>> {
         use crate::stage::InstallError;
         if let Err(error) = stage.validate_install() {
             return Err(InstallError {
@@ -196,7 +261,7 @@ impl Schedule {
                 error,
             });
         }
-        if schedule.stages.iter().any(|value| value.id == stage.id) {
+        if self.stages.iter().any(|slot| slot.id == id) {
             return Err(InstallError {
                 value: stage,
                 error: pi_ecs_types::error::classified_error(
@@ -205,7 +270,7 @@ impl Schedule {
                 ),
             });
         }
-        if stage.executor.0 >= schedule.executors.len() {
+        if executor.is_some_and(|id| id.0 >= self.executors.len()) {
             return Err(InstallError {
                 value: stage,
                 error: pi_ecs_types::error::classified_error(
@@ -214,7 +279,13 @@ impl Schedule {
                 ),
             });
         }
-        schedule.stages.push(stage);
+        self.stages.push(crate::schedule::StageSlot {
+            id,
+            executor,
+            stage: Box::new(stage),
+            removing: false,
+            world: None,
+        });
         Ok(())
     }
 }
@@ -233,8 +304,12 @@ impl Schedule {
     pub(crate) fn run_inner(schedule: &mut Schedule, world: WorldRef<'_>) -> Result<(), EcsError> {
         schedule.validate_configuration()?;
         world.schedule_scope(|world| {
+            let world_id =
+                world.parameter_registration_scope(|access| Ok(access.world_binding()))?;
             for stage in &mut schedule.stages {
-                stage.run(&mut *world, &mut schedule.executors[stage.executor.0])?;
+                if !stage.removing {
+                    stage.run_in(world_id, &mut *world, &mut schedule.executors)?;
+                }
             }
             Ok(())
         })
@@ -247,7 +322,7 @@ fn rc_schedule_runs_ordinary_system_with_an_empty_entry_flow() {
     use crate::{
         executor::{ExecutionMode, Executor},
         inter_frame::SystemFlow,
-        stage::{Stage, StageId},
+        stage::{StageId, SystemStage},
         system::SystemId,
         system_builder::SystemBuilder,
     };
@@ -259,7 +334,7 @@ fn rc_schedule_runs_ordinary_system_with_an_empty_entry_flow() {
     let executor = schedule
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
-    let mut stage = Stage::new(StageId(0), executor);
+    let mut stage = SystemStage::new(StageId(0), executor);
     assert!(stage.set_entry_flow(SystemFlow::new()).is_ok());
     let calls = Rc::new(Cell::new(0));
     let observed = Rc::clone(&calls);
@@ -299,7 +374,7 @@ fn rc_schedule_runs_ordinary_system_with_an_empty_entry_flow() {
 fn rc_schedule_stops_on_invalid_published_slot_and_keeps_original_diagnostic() {
     use crate::{
         executor::{ExecutionMode, Executor},
-        stage::{Stage, StageId},
+        stage::{StageId, SystemStage},
         system::SystemId,
         system_builder::SystemBuilder,
     };
@@ -313,7 +388,7 @@ fn rc_schedule_stops_on_invalid_published_slot_and_keeps_original_diagnostic() {
         .unwrap();
     let calls = Rc::new(Cell::new(0));
     for index in 0..2 {
-        let mut stage = Stage::new(StageId(index), executor);
+        let mut stage = SystemStage::new(StageId(index), executor);
         let calls = calls.clone();
         stage
             .add_system(
@@ -327,7 +402,14 @@ fn rc_schedule_stops_on_invalid_published_slot_and_keeps_original_diagnostic() {
     schedule.run(&mut world).unwrap();
     assert_eq!(calls.get(), 2);
     // 注入已发布而非候选计划故障；布局不变，阶段复用此计划。
-    schedule.stages[0].ordering.as_mut().unwrap().waves[0].systems = Box::new([0, usize::MAX]);
+    schedule.stages[0]
+        .system_stage_mut()
+        .unwrap()
+        .ordering
+        .as_mut()
+        .unwrap()
+        .waves[0]
+        .systems = Box::new([0, usize::MAX]);
     let error = schedule.run(&mut world).unwrap_err();
     assert!(format!("{error:?}").contains("执行计划包含无效系统槽"));
     assert!(world.is_stopped());
@@ -356,13 +438,18 @@ impl crate::schedule::Schedule {
                     "阶段身份重复",
                 ));
             }
-            if stage.executor.0 >= self.executors.len() {
+            if stage
+                .executor
+                .is_some_and(|id| id.0 >= self.executors.len())
+            {
                 return Err(pi_ecs_types::error::classified_error(
                     pi_ecs_types::error::ErrorKind::NotFound,
                     "阶段执行器未登记",
                 ));
             }
-            stage.validate_configuration()?;
+            if !stage.removing {
+                stage.stage.validate_configuration()?;
+            }
         }
         Ok(())
     }
@@ -379,7 +466,7 @@ impl Schedule {
             .map(|id| {
                 self.stages
                     .iter()
-                    .position(|stage| stage.id == *id)
+                    .position(|stage| stage.id == *id && !stage.removing)
                     .ok_or_else(|| {
                         pi_ecs_types::error::classified_error(
                             pi_ecs_types::error::ErrorKind::NotFound,
@@ -389,11 +476,35 @@ impl Schedule {
             })
             .collect::<Result<Vec<_>, _>>()?;
         _world.schedule_scope(|world| {
+            let world_id =
+                world.parameter_registration_scope(|access| Ok(access.world_binding()))?;
             for index in indices {
                 let stage = &mut self.stages[index];
-                stage.run(&mut *world, &mut self.executors[stage.executor.0])?;
+                stage.run_in(world_id, &mut *world, &mut self.executors)?;
             }
             Ok(())
+        })
+    }
+}
+
+impl crate::schedule::StageSlot {
+    fn run_in(
+        &mut self,
+        world_id: pi_ecs_core::world::WorldBinding,
+        world: WorldRef<'_>,
+        executors: &mut [crate::executor::Executor],
+    ) -> Result<(), EcsError> {
+        if self.world.is_some_and(|owner| owner != world_id) {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "stage belongs to another World",
+            ));
+        }
+        // A failed first entry may already have completed part of registration.
+        self.world = Some(world_id);
+        self.stage.run(&mut crate::stage::StageRun {
+            world,
+            executor: self.executor.map(|id| &mut executors[id.0]),
         })
     }
 }

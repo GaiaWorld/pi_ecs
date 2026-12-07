@@ -114,11 +114,13 @@ mod rc_run_resource_tests {
                         assert_eq!(view.ticks.len(), 1);
                         assert_eq!(view.ticks[0].changed, tick);
                         assert_eq!(view.structure_version, 3);
-                        assert!(access
-                            .multi_resource_parts::<u64>(empty)
-                            .unwrap()
-                            .values
-                            .is_empty());
+                        assert!(
+                            access
+                                .multi_resource_parts::<u64>(empty)
+                                .unwrap()
+                                .values
+                                .is_empty()
+                        );
                         assert!(access.multi_resource_parts::<u64>(id).is_err());
                         assert!(access.producer_mut::<u32>(&last, &binding, tick).is_err());
                     })?;
@@ -222,8 +224,8 @@ fn producer_lookup<T: Send + Sync + 'static>(
 mod multi_resource_producer_batch {
     use crate::world::World;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     struct Payload(u32, Arc<AtomicUsize>);
@@ -251,9 +253,11 @@ mod multi_resource_producer_batch {
                     let first = scope.register_producer(Payload(7, drops.clone()))?;
                     let rollback = scope.register_producer(Payload(11, drops.clone()))?;
                     scope.unregister_producer::<Payload>(rollback)?;
-                    assert!(scope
-                        .register_producer(PayloadMissing(drops.clone()))
-                        .is_err());
+                    assert!(
+                        scope
+                            .register_producer(PayloadMissing(drops.clone()))
+                            .is_err()
+                    );
                     Ok(first)
                 })
             })
@@ -305,53 +309,73 @@ mod multi_resource_producer_batch {
     #[test]
     fn multi_resource_producer_batch_scope_gates_errors_and_unwind() {
         let mut world = World::new().unwrap();
-        assert!(world
-            .schedule_scope::<()>(|_| panic!("未冻结不得调用"))
-            .is_err());
-        assert!(world
-            .parameter_registration_scope::<()>(|_| panic!("无根不得登记"))
-            .is_err());
+        assert!(
+            world
+                .schedule_scope::<()>(|_| panic!("未冻结不得调用"))
+                .is_err()
+        );
+        assert!(
+            world
+                .parameter_registration_scope::<()>(|_| panic!("无根不得登记"))
+                .is_err()
+        );
         world.finish_registration().unwrap();
         let pin = world.pin().unwrap();
         drop(pin);
-        assert!(world
-            .schedule_scope(|world| {
-                assert!(world
-                    .schedule_scope::<()>(|_| panic!("根不可重入"))
-                    .is_err());
-                assert!(world
-                    .parameter_unregistration_scope::<()>(|_| panic!("Running 不可宿主清偿"))
-                    .is_err());
-                assert!(world.pin().is_err());
-                world.parameter_registration_scope::<()>(|_| {
-                    Err(pi_ecs_types::error::classified_error(
-                        pi_ecs_types::error::ErrorKind::InvalidState,
-                        "正常初始化失败",
-                    ))
+        assert!(
+            world
+                .schedule_scope(|world| {
+                    assert!(
+                        world
+                            .schedule_scope::<()>(|_| panic!("根不可重入"))
+                            .is_err()
+                    );
+                    assert!(
+                        world
+                            .parameter_unregistration_scope::<()>(|_| panic!(
+                                "Running 不可宿主清偿"
+                            ))
+                            .is_err()
+                    );
+                    assert!(world.pin().is_err());
+                    world.parameter_registration_scope::<()>(|_| {
+                        Err(pi_ecs_types::error::classified_error(
+                            pi_ecs_types::error::ErrorKind::InvalidState,
+                            "正常初始化失败",
+                        ))
+                    })
                 })
-            })
-            .is_err());
+                .is_err()
+        );
         assert!(!world.is_stopped());
         world.schedule_scope(|_| Ok(())).unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.schedule_scope::<()>(|world| {
-                world.parameter_registration_scope::<()>(|_| panic!("登记展开"))
-            });
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = world.schedule_scope::<()>(|world| {
+                    world.parameter_registration_scope::<()>(|_| panic!("登记展开"))
+                });
+            }))
+            .is_err()
+        );
         assert!(world.is_stopped());
-        assert!(world
-            .schedule_scope::<()>(|_| panic!("Stopped 不运行"))
-            .is_err());
+        assert!(
+            world
+                .schedule_scope::<()>(|_| panic!("Stopped 不运行"))
+                .is_err()
+        );
         world.parameter_unregistration_scope(|_| Ok(())).unwrap();
         assert!(world.is_stopped());
         world.close().unwrap();
-        assert!(world
-            .parameter_unregistration_scope::<()>(|_| panic!("Closed 不清偿"))
-            .is_err());
-        assert!(world
-            .parameter_registration_scope::<()>(|_| panic!("Closed 不登记"))
-            .is_err());
+        assert!(
+            world
+                .parameter_unregistration_scope::<()>(|_| panic!("Closed 不清偿"))
+                .is_err()
+        );
+        assert!(
+            world
+                .parameter_registration_scope::<()>(|_| panic!("Closed 不登记"))
+                .is_err()
+        );
     }
     #[test]
     fn multi_resource_producer_batch_cross_world_token_rejected() {
@@ -369,9 +393,13 @@ mod multi_resource_producer_batch {
                 })
             })
             .unwrap();
-        assert!(other
-            .parameter_unregistration_scope(|mut scope| scope.unregister_producer::<Payload>(token))
-            .is_err());
+        assert!(
+            other
+                .parameter_unregistration_scope(
+                    |mut scope| scope.unregister_producer::<Payload>(token)
+                )
+                .is_err()
+        );
         first
             .read_scope(|pin| assert_eq!(pin.multi_resource::<Payload>().unwrap().len(), 1))
             .unwrap();
@@ -405,11 +433,13 @@ mod multi_resource_producer_batch {
             } else {
                 core.next_producer = u64::MAX;
             }
-            assert!(world
-                .schedule_scope(|world| world.parameter_registration_scope(
-                    |mut scope| scope.register_producer(Payload(11, drops.clone()))
-                ))
-                .is_err());
+            assert!(
+                world
+                    .schedule_scope(|world| world.parameter_registration_scope(
+                        |mut scope| scope.register_producer(Payload(11, drops.clone()))
+                    ))
+                    .is_err()
+            );
             assert!(!world.is_stopped());
             world
                 .read_scope(|pin| {
@@ -450,12 +480,14 @@ mod multi_resource_producer_batch {
                 })
             })
             .unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = world.parameter_unregistration_scope(|mut scope| {
-                scope.unregister_producer::<Panics>(token)
-            });
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = world.parameter_unregistration_scope(|mut scope| {
+                    scope.unregister_producer::<Panics>(token)
+                });
+            }))
+            .is_err()
+        );
         assert!(world.is_stopped());
         world.close().unwrap();
         drop(world);
@@ -518,9 +550,11 @@ mod multi_resource_producer_batch {
             })
             .unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 3);
-        assert!(world
-            .read_scope(|pin| pin.multi_resource::<Payload>().unwrap().is_empty())
-            .unwrap());
+        assert!(
+            world
+                .read_scope(|pin| pin.multi_resource::<Payload>().unwrap().is_empty())
+                .unwrap()
+        );
         world.close().unwrap();
         world.close().unwrap();
         drop(world);
@@ -531,8 +565,8 @@ mod multi_resource_producer_batch {
 mod host_registry_resource_batch {
     use crate::world::World;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     struct Payload(u32, Arc<AtomicUsize>);
     impl Drop for Payload {
@@ -571,11 +605,11 @@ mod host_registry_resource_batch {
                 .unwrap(),
             Some(7)
         );
-        world.change_tick = u32::MAX;
-        assert!(world.write().is_err());
-        assert!(world.insert_resource(11u32).is_err());
-        assert_eq!(world.read_change_tick().get(), u32::MAX);
-        assert_eq!(world.remove_resource::<u32>().unwrap(), Some(7));
+        world.change_tick = crate::change_detection::ChangeTick::new(std::num::NonZeroU32::MAX);
+        world.write().unwrap();
+        assert_eq!(world.read_change_tick().get(), 1);
+        world.insert_resource(11u32).unwrap();
+        assert_eq!(world.remove_resource::<u32>().unwrap(), Some(11));
     }
     #[test]
     fn host_registry_resource_batch_write_unwind_stops() {
@@ -583,11 +617,13 @@ mod host_registry_resource_batch {
         world.register_resource::<u32>().unwrap();
         world.finish_registration().unwrap();
         world.insert_resource(7u32).unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _access = world.write().unwrap();
-            panic!("host write callback");
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _access = world.write().unwrap();
+                panic!("host write callback");
+            }))
+            .is_err()
+        );
         assert!(world.pin().is_err());
         assert!(world.insert_resource(9u32).is_err());
         world.close().unwrap();
@@ -633,7 +669,7 @@ mod host_registry_resource_batch {
             assert!(pin.multi_resource::<u64>().is_none());
         }
         {
-            let access = world.write().unwrap();
+            let access = world.pin().unwrap();
             assert!(access.multi_resource::<u32>().unwrap().is_empty());
             assert!(access.multi_resource::<u64>().is_none());
         }
@@ -666,8 +702,6 @@ mod host_registry_resource_batch {
         let before = world.read_change_tick();
         {
             let mut access = world.write().unwrap();
-            assert_eq!(access.resource::<u32>(), Some(&7));
-            assert!(access.resource::<u64>().is_none());
             assert!(access.resource_mut::<u32>().is_some());
             assert!(access.resource_mut::<u64>().is_none());
         }
@@ -693,10 +727,12 @@ mod host_registry_resource_batch {
         world.finish_registration().unwrap();
         assert_eq!(world.register_resource::<Payload>().unwrap(), id);
         assert!(world.register_resource::<u64>().is_err());
-        assert!(world
-            .insert_resource(Payload(7, count.clone()))
-            .unwrap()
-            .is_none());
+        assert!(
+            world
+                .insert_resource(Payload(7, count.clone()))
+                .unwrap()
+                .is_none()
+        );
         let old = world
             .insert_resource(Payload(9, count.clone()))
             .unwrap()
@@ -709,10 +745,12 @@ mod host_registry_resource_batch {
         assert!(world.remove_resource::<Payload>().unwrap().is_none());
         drop(removed);
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert!(world
-            .insert_resource(Payload(11, count.clone()))
-            .unwrap()
-            .is_none());
+        assert!(
+            world
+                .insert_resource(Payload(11, count.clone()))
+                .unwrap()
+                .is_none()
+        );
         world.close().unwrap();
         world.close().unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 3);
@@ -763,6 +801,9 @@ impl crate::world::World {
                 ticks_root: std::ptr::NonNull::dangling(),
                 producers: Vec::new(),
             }));
+        self.multi_resources
+            .age_ticks
+            .push(super::age_multi_resource_ticks::<T>);
         self.multi_resources.ids.insert(ty, id);
         Ok(id)
     }
@@ -836,16 +877,9 @@ fn idle(world: &World) -> Result<(), EcsError> {
     Ok(())
 }
 fn next_tick(world: &mut World) -> Result<crate::change_detection::ChangeTick, EcsError> {
-    let next = world.change_tick.checked_add(1).ok_or_else(|| {
-        pi_ecs_types::error::classified_error(
-            pi_ecs_types::error::ErrorKind::ResourceExhausted,
-            "变化时钟耗尽",
-        )
-    })?;
-    world.change_tick = next;
-    Ok(crate::change_detection::ChangeTick::new(
-        std::num::NonZeroU32::new(next).expect("非零时钟"),
-    ))
+    unsafe { World::maintain_change_ticks(world) };
+    world.change_tick = world.change_tick.next();
+    Ok(world.change_tick)
 }
 impl World {
     pub(crate) fn register_resource_inner<T: Send + Sync + 'static>(
@@ -911,6 +945,7 @@ impl World {
             })
             .unwrap_or(tick);
         let replacement = super::ResourceEntry {
+            age_ticks: super::age_resource_ticks::<T>,
             value: Box::new(super::ResourceValue {
                 value: std::cell::UnsafeCell::new(_value),
                 ticks: std::cell::UnsafeCell::new(super::ResourceTicks {
@@ -972,24 +1007,6 @@ impl crate::world::WorldPin<'_> {
     }
 }
 impl crate::world::WorldWrite<'_> {
-    pub(crate) fn write_resource_inner<'a, T: Send + Sync + 'static>(
-        _access: &'a crate::world::WorldWrite<'_>,
-    ) -> Option<&'a T> {
-        {
-            _access.require_active();
-            let world = &*_access.world;
-            let id = world.resources.ids.get(&std::any::TypeId::of::<T>())?;
-            let value = world.resources.entries[id.0 as usize]
-                .as_ref()?
-                .value
-                .downcast_ref::<super::ResourceValue<T>>()
-                .expect("资源类型一致");
-            // SAFETY: 独占授权的共享短借，期间不能取资源 Mut。
-            Some(unsafe { &*value.value.get() })
-        }
-    }
-}
-impl crate::world::WorldWrite<'_> {
     pub(crate) fn write_resource_mut_inner<'a, T: Send + Sync + 'static>(
         _access: &'a mut crate::world::WorldWrite<'_>,
     ) -> Option<Mut<'a, T>> {
@@ -1020,19 +1037,7 @@ impl crate::world::WorldPin<'_> {
     pub(crate) fn pin_multi_inner<'a, T: Send + Sync + 'static>(
         _access: &'a crate::world::WorldPin<'_>,
     ) -> Option<crate::resource::MultiResourceRead<'a, T>> {
-        {
-            multi_read::<T>(_access.world)
-        }
-    }
-}
-impl crate::world::WorldWrite<'_> {
-    pub(crate) fn write_multi_inner<'a, T: Send + Sync + 'static>(
-        _access: &'a crate::world::WorldWrite<'_>,
-    ) -> Option<crate::resource::MultiResourceRead<'a, T>> {
-        {
-            _access.require_active();
-            multi_read::<T>(&*_access.world)
-        }
+        { multi_read::<T>(_access.world) }
     }
 }
 impl<T> crate::resource::MultiResourceRead<'_, T> {

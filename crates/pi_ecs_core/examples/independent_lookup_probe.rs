@@ -1,14 +1,14 @@
-//! Steady-state successful sparse lookups; setup is excluded.
-use pi_arr::SegmentedRawArr;
+//! Steady-state successful independent lookups; setup is excluded.
 use pi_ecs_core::{
     bundle::ComponentValue,
     component::{Component, PlainAccess, StoragePolicy},
     world::World,
 };
-use pi_ecs_storage::sparse_set::SparseSetStorage;
+use pi_ecs_storage::independent_storage::IndependentStorage;
+use pi_ecs_storage::raw_arr::SegmentedRawArr;
 use pi_ecs_types::{
     component::ComponentId,
-    entity::{slot_index, AllocationDomain, Entity},
+    entity::{AllocationDomain, Entity, slot_index},
 };
 use std::{alloc::Layout, hint::black_box};
 
@@ -20,7 +20,7 @@ impl Component for Value {
 
 struct Fixture {
     world: World,
-    sparse: SparseSetStorage,
+    independent: IndependentStorage,
     raw: SegmentedRawArr,
     query: pi_ecs_core::query::QueryState<&'static Value>,
     keys: Vec<Entity>,
@@ -34,22 +34,25 @@ impl Fixture {
     fn new() -> Self {
         let mut world = World::new().unwrap();
         let component: ComponentId = world
-            .register_component::<Value>(StoragePolicy::SparseOnly)
+            .register_component::<Value>(StoragePolicy::IndependentOnly)
             .unwrap();
         world.finish_registration().unwrap();
         let layout = Layout::new::<u64>();
-        let mut sparse = SparseSetStorage::sparse_array(component, layout).unwrap();
+        let mut independent = IndependentStorage::new(component, layout).unwrap();
         let mut raw = unsafe { SegmentedRawArr::new(layout, init_slot, None) };
         let mut keys = Vec::with_capacity(ROWS);
         for n in 1..=ROWS as u64 {
             let key = world
-                .insert(AllocationDomain(0), ComponentValue(Value(n)))
-                .unwrap()
-                .forget();
-            sparse.prepare(key).unwrap();
+                .entity_scope(|scope| {
+                    Ok(scope
+                        .insert(AllocationDomain(0), ComponentValue(Value(n)))?
+                        .forget())
+                })
+                .unwrap();
+            independent.prepare(key).unwrap();
             let mut value = n;
             unsafe {
-                sparse.insert_raw(key, std::ptr::from_mut(&mut value).cast(), layout);
+                independent.insert_raw(key, std::ptr::from_mut(&mut value).cast(), layout);
                 raw.alloc(slot_index(&key) as usize)
                     .unwrap()
                     .cast::<u64>()
@@ -57,10 +60,10 @@ impl Fixture {
             }
             keys.push(key);
         }
-        let query = world.query::<&Value>().unwrap();
+        let query = world.query_state::<&Value>().unwrap();
         Self {
             world,
-            sparse,
+            independent,
             raw,
             query,
             keys,
@@ -77,7 +80,7 @@ impl Fixture {
                     .read()
             }),
             1 => sum(&self.keys, repeats, |key| unsafe {
-                black_box(&self.sparse)
+                black_box(&self.independent)
                     .get(key)
                     .unwrap()
                     .as_non_null()
@@ -93,21 +96,48 @@ impl Fixture {
                     })
                 })
                 .unwrap(),
-            3 => {
-                // SAFETY: the fixture exclusively owns the World and issues only shared reads.
-                let query = unsafe { self.query.query(&mut self.world) }.unwrap();
-                sum(&self.keys, repeats, |key| {
-                    black_box(&query).get(key).unwrap().0
+            3 => self
+                .world
+                .entity_scope(|scope| {
+                    let query = scope.bind_read_query(&mut self.query)?;
+                    Ok(sum(&self.keys, repeats, |key| {
+                        black_box(&query).get(key).unwrap().0
+                    }))
                 })
-            }
-            4 => {
-                // SAFETY: the fixture exclusively owns the World and issues only shared reads.
-                let query = unsafe { self.query.query(&mut self.world) }.unwrap();
-                let mut cursor = query.lookup_cursor().unwrap();
-                sum(&self.keys, repeats, |key| {
-                    black_box(&mut cursor).get(key).unwrap().0
+                .unwrap(),
+            4 => self
+                .world
+                .entity_scope(|scope| {
+                    let query = scope.bind_read_query(&mut self.query)?;
+                    let mut cursor = query.lookup_cursor().unwrap();
+                    Ok(sum(&self.keys, repeats, |key| {
+                        black_box(&mut cursor).get(key).unwrap().0
+                    }))
                 })
-            }
+                .unwrap(),
+            5 => self
+                .world
+                .entity_scope(|scope| {
+                    Ok(sum(&self.keys, repeats, |key| {
+                        let mut value = black_box(&mut *scope)
+                            .get_mut::<Value>(key)
+                            .unwrap()
+                            .unwrap();
+                        value.0 = black_box(value.0);
+                        value.0
+                    }))
+                })
+                .unwrap(),
+            6 => self
+                .world
+                .entity_scope(|scope| {
+                    Ok(sum(&self.keys, repeats, |key| {
+                        let mut value = black_box(&mut *scope).query::<&mut Value>(key).unwrap();
+                        value.0 = black_box(value.0);
+                        value.0
+                    }))
+                })
+                .unwrap(),
             _ => unreachable!(),
         }
     }
@@ -149,12 +179,14 @@ fn main() {
     let expected = ROWS as u64 * (ROWS as u64 + 1) / 2 * u64::from(repeats);
     let names = [
         "raw-slot",
-        "sparse-get",
+        "independent-get",
         "world-pin",
         "query-get",
         "query-cursor",
+        "scope-get-mut",
+        "scope-query",
     ];
-    let mut times = [[0.0; 9]; 5];
+    let mut times = [[0.0; 9]; 7];
     for round in 0..10 {
         for n in 0..names.len() {
             let case = (n + round) % names.len();

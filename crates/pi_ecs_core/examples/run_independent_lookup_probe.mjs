@@ -1,11 +1,11 @@
-// node crates/pi_ecs_core/examples/run_sparse_lookup_probe.mjs <sparse_lookup_probe.wasm>
+// node crates/pi_ecs_core/examples/run_independent_lookup_probe.mjs <independent_lookup_probe.wasm>
 import { readFile } from 'node:fs/promises';
 
 const { instance } = await WebAssembly.instantiate(await readFile(process.argv[2]));
 const { prepare, measure } = instance.exports;
 const repeats = 16;
 const expected = 65536n * 65537n / 2n * BigInt(repeats);
-const names = ['raw-slot', 'sparse-get', 'world-pin', 'query-get', 'query-cursor'];
+const names = ['raw-slot', 'independent-get', 'world-pin', 'query-get', 'query-cursor', 'scope-get-mut', 'scope-query'];
 const times = names.map(() => []);
 prepare();
 for (let round = 0; round < 10; round++) {

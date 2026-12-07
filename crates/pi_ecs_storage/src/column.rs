@@ -12,16 +12,26 @@ pub struct Column {
     /// 运行时 Layout 的擦除槽存储，不绑定组件 T；分配槽不等于活组件。
     /// 空槽按 MaybeUninit<C> 的擦除语义初始化，不能构造 C::default 或将空槽读为 C。
     /// RawArr 不承担业务值析构；移出后由 core 登记的释放策略消费，留下合法空槽，防止重复析构。
-    pub(crate) buffer: pi_arr::SegmentedRawArr,
+    pub(crate) buffer: crate::raw_arr::SegmentedRawArr,
+    pub(crate) dirty: std::sync::atomic::AtomicBool,
     /// Added tick 列，与 buffer 行号对齐；未启用追踪时不分配。
-    /// 启用后活行槽为 Some；插入/搬行时复制，settle 与值一起搬移。
-    pub(crate) added: Option<pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    /// 启用后活行槽为 Some；插入/搬行时复制，compact_rows 与值一起搬移。
+    pub(crate) added: Option<pi_arr::Arr<Option<ChangeTick>>>,
     /// Changed tick 列，与 buffer 行号对齐；未启用追踪时不分配。
-    pub(crate) changed: Option<pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    pub(crate) changed: Option<pi_arr::Arr<Option<ChangeTick>>>,
     // 分段增长不移动旧槽；维护整理与活值借用仍互斥。
     // 空槽按擦除 MaybeUninit 语义处理，组件值只由 ECS 释放。
 }
 impl Column {
+    pub fn prepared_slot(&self, row: usize) -> Option<std::ptr::NonNull<u8>> {
+        std::ptr::NonNull::new(self.buffer.get(row)?)
+    }
+    /// Configures tracking on a new, empty column before it is published.
+    pub fn enable_tracking(&mut self, added: bool, changed: bool) {
+        assert!(!*self.dirty.get_mut() && self.buffer.contiguous_len() == 0);
+        self.added = added.then(pi_arr::Arr::new);
+        self.changed = changed.then(pi_arr::Arr::new);
+    }
     /// component 为本 World 登记编号，layout 为已校验单值布局；只准备空槽存储，不持有析构/World 能力。
     /// 分配失败返回错误，不构造业务值；空槽和增长约束沿用本类型契约。
     pub fn new(component: ComponentId, layout: std::alloc::Layout) -> Result<Self, EcsError> {
@@ -43,7 +53,7 @@ impl Column {
     /// RawArr::alloc 的 Result 必须传播并保留原错误类型附件，不能丢弃后返回 Ok。
     /// 部分空容量增长可保留，不发布活值或设置追踪，也不移动已分配槽。
     pub fn prepare(&mut self, row: usize) -> Result<(), EcsError> {
-        Self::prepare_inner(self, row)
+        Self::prepare_inner(self, row, None)
     }
     /// value 组件编号匹配且 row 已准备为空；消费拥有权，执行失败直接 panic。
     /// # Safety
@@ -99,8 +109,8 @@ impl Column {
     /// 独占同步点应用公共填洞计划，保留元数据，不重复析构。
     /// # Safety
     /// plan 源行活、目标洞无值，全部列共用同一计划且无访问者；执行失败直接 panic。
-    pub(crate) unsafe fn settle(&mut self, plan: &crate::settle::SettlePlan) {
-        Self::settle_inner(self, plan)
+    pub(crate) unsafe fn compact_rows(&mut self, plan: &crate::compact::RowCompactionPlan) {
+        Self::compact_rows_inner(self, plan)
     }
 }
 
@@ -111,11 +121,11 @@ pub struct ColumnView<'a> {
     /// 已登记组件身份；与值及 tick 数组同源。
     pub(crate) component: ComponentId,
     /// 内部可变擦除后端，只经 get 定位单槽；分配状态不代表业务活行。
-    pub(crate) values: &'a pi_arr::SegmentedRawArr,
+    pub(crate) values: &'a crate::raw_arr::SegmentedRawArr,
     /// 启用的 Added 数组，仅允许访问已初始化活行槽，不共享整个 tick 切片。
-    pub(crate) added: Option<&'a pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    pub(crate) added: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
     /// 启用的 Changed 数组；写入只经后端单槽内部可变入口。
-    pub(crate) changed: Option<&'a pi_arr::SegmentedArr<Option<ChangeTick>>>,
+    pub(crate) changed: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
     // A scan caches only addresses, never a slice of component values.
     pub(crate) scan: Option<ColumnScan>,
 }
@@ -123,7 +133,7 @@ pub struct ColumnView<'a> {
 pub(crate) struct ColumnScan {
     pub(crate) end: usize,
     pub(crate) stride: usize,
-    pub(crate) segment: std::cell::Cell<Option<pi_arr::RawArrSegment>>,
+    pub(crate) segment: std::cell::Cell<Option<crate::raw_arr::RawArrSegment>>,
 }
 impl Column {
     /// # 用途
@@ -170,7 +180,8 @@ impl<'a> ColumnView<'a> {
 /// 只在全部运行视图/结果结束后构造；缓存地址由原 UnsafeCell 导出，不能从临时维护引用派生。
 pub struct ColumnMaintenance<'a> {
     /// 唯一固定槽借用，槽自身不可替换；方法内部才临时访问容器内容，不向调用方交出对象引用。
-    pub(crate) slot: &'a crate::fixed_slot::FixedSlot<Column>,
+    pub(crate) slot: &'a std::cell::UnsafeCell<Column>,
+    pub(crate) registration: Option<crate::storage::DirtyRegistration<'a>>,
 }
 
 impl ColumnMaintenance<'_> {
@@ -246,7 +257,7 @@ impl ColumnMaintenance<'_> {
 impl ColumnView<'_> {
     /// # 用途
     /// row 为已验证目标，短读并复制该单槽 added/changed；未启用项为 None，不返回 tick 引用。
-    /// 追踪已启用而活值槽未初始化为内部错误；稀疏完整身份缺失才返回外层 None。
+    /// 追踪已启用而活值槽未初始化为内部错误；独立存储完整身份缺失才返回外层 None。
     /// 不调用 load 取得独占 tick，不扫描整数组、不启停追踪或修改状态。
     /// # Safety
     /// 目标已发布且来源/类型正确，调用期间该 tick 槽无活独占引用或并发写入。

@@ -41,7 +41,7 @@ pub unsafe trait SystemParam {
         config: Self::Config,
         registration: &mut ParamRegistration<'_>,
     ) -> Result<Self::State, EcsError>;
-    /// state 属于 world；Stage 全部活动系统初始化完成、登记集合稳定后同步计划。
+    /// state 属于 world；SystemStage 全部活动系统初始化完成、登记集合稳定后同步计划。
     /// 不初始化其他参数、不新增/注销订阅或生产者，不执行用户工厂；缺失必要登记返回 Err。
     /// 可缓存同源冻结容器根地址；不得保存跨运行的可搬移值/tick 缓冲、业务引用或本次授权。
     /// 启动前重新绑定运行视图但不可绕过登记屏障；返回保留参数边界的声明列表。
@@ -49,7 +49,7 @@ pub unsafe trait SystemParam {
     /// 冻结后首次绑定固定相关 Table；新增变体仅扫描各 Table 未检查后缀，失败不推进扫描完成记录。
     /// 系统总量未变可跳过结构匹配扫描，仍执行资源存在性等必要准备；不在这里修改系统执行顺序。
     /// 多例写按 ProducerRegistration 查询 ProducerBinding，首次/版本变化刷新本参数缓存；
-    /// 不遍历其他 Stage，不改稳定 WriteSlot 声明，不重新消费初值，失败使本次准备失效。
+    /// 不遍历其他 SystemStage，不改稳定 WriteSlot 声明，不重新消费初值，失败使本次准备失效。
     /// 多例读实际数组/结构版本于 fetch 绑定；prepare 不推进 previous_version。
     fn prepare(
         state: &mut Self::State,

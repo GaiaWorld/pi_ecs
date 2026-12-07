@@ -4,7 +4,7 @@ mod tests {
     use super::*;
     use crate::{
         executor::ExecutorId,
-        stage::{Stage, StageId},
+        stage::{SystemStage, StageId},
         stage_plan::{StagePlan, StageWave},
         system::SystemId,
         system_builder::SystemBuilder,
@@ -19,7 +19,7 @@ mod tests {
         let mut world = World::new().unwrap();
         world.finish_registration().unwrap();
         let calls = Rc::new(RefCell::new(Vec::new()));
-        let mut stage = Stage::new(StageId(1), ExecutorId(0));
+        let mut stage = SystemStage::new(StageId(1), ExecutorId(0));
         for id in 0..3 {
             let calls = calls.clone();
             stage

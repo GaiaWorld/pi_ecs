@@ -11,11 +11,10 @@ pi_ecs_command.workspace = true
 pi_slotmap.workspace = true
 pi_slot_deque.workspace = true
 pi_key.workspace = true
-pi_arr.workspace = true
 pi_append_vec.workspace = true
 
 [[example]]
 name = "table_scan_probe"
 
 [[example]]
-name = "sparse_lookup_probe"
+name = "independent_lookup_probe"

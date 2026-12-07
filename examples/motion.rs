@@ -3,7 +3,7 @@ use pi_ecs::{
     prelude::*,
     schedule::{
         executor::{ExecutionMode, Executor},
-        stage::{Stage, StageId},
+        stage::{SystemStage, StageId},
         system::SystemId,
         system_builder::SystemBuilder,
     },
@@ -24,6 +24,49 @@ struct Motion {
     entity: Entity,
     position: &'static Position,
     velocity: Option<&'static Velocity>,
+}
+
+#[cfg(test)]
+#[test]
+fn named_write_query_projects_fields_without_changing_matching() {
+    #[derive(QueryData)]
+    struct WriteMotion {
+        position: &'static mut Position,
+        velocity: Option<&'static mut Velocity>,
+    }
+
+    let mut world = World::new().unwrap();
+    world
+        .register_component::<Position>(StoragePolicy::TableEligible)
+        .unwrap();
+    world
+        .register_component::<Velocity>(StoragePolicy::IndependentOnly)
+        .unwrap();
+    world.finish_registration().unwrap();
+    let id = world
+        .entity_scope(|scope| {
+            Ok(scope
+                .insert(AllocationDomain(0), ComponentValue(Position(4)))?
+                .forget())
+        })
+        .unwrap();
+    let mut state = world.query_state::<WriteMotion>().unwrap();
+    world
+        .entity_scope(|scope| {
+            let mut query = scope.bind_query(&mut state)?;
+            let item = query.get(id)?;
+            let position: &Position = item.position;
+            assert_eq!(position.0, 4);
+            assert!(item.velocity.is_none());
+            query.get_mut(id)?.position.0 += 3;
+            let item = query.lookup_cursor()?.get(id)?;
+            assert_eq!(item.position.0, 7);
+            assert!(item.velocity.is_none());
+            Ok(())
+        })
+        .unwrap();
+    state.unregister_tracking(&mut world).unwrap();
+    world.close().unwrap();
 }
 
 fn seed_stationary(mut insert: Insert<'_, ComponentValue<Position>>) {
@@ -52,12 +95,12 @@ fn main() -> Result<(), EcsError> {
     let mut app = App::new(World::new()?).map_err(|rejected| rejected.error)?;
     let mut world = app.world_mut()?;
     let position = world.register_component::<Position>(StoragePolicy::TableEligible)?;
-    world.register_component::<Velocity>(StoragePolicy::SparseOnly)?;
+    world.register_component::<Velocity>(StoragePolicy::IndependentOnly)?;
     world.register_table(&[position])?;
 
     let mut schedule = Schedule::new();
     let executor = schedule.add_executor(Executor::new(ExecutionMode::Serial)?)?;
-    let mut stage = Stage::new(StageId(0), executor);
+    let mut stage = SystemStage::new(StageId(0), executor);
     // Register the reader first to demonstrate the inferred Insert -> reader edge.
     stage
         .add_system(SystemBuilder::new(read_motion).build(SystemId(0))?)

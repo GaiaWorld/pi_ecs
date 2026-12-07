@@ -12,7 +12,7 @@
 use crate::{
     column::Column,
     ptr::{OwningPtr, Ptr, PtrMut},
-    settle::SettlePlan,
+    compact::RowCompactionPlan,
 };
 use pi_ecs_types::{
     change_detection::{ChangeTick, ComponentTicksMut},
@@ -37,7 +37,7 @@ mod view_tests {
             Layout::new::<u32>(),
         )
         .unwrap();
-        column.changed = Some(pi_arr::SegmentedArr::new());
+        column.changed = Some(pi_arr::Arr::new());
         column.prepare(0).unwrap();
         let mut value = 37u32;
         unsafe { column.insert_raw(0, (&mut value as *mut u32).cast(), Layout::new::<u32>()) };
@@ -62,8 +62,8 @@ mod view_tests {
             Layout::new::<u32>(),
         )
         .unwrap();
-        column.added = Some(pi_arr::SegmentedArr::new());
-        column.changed = Some(pi_arr::SegmentedArr::new());
+        column.added = Some(pi_arr::Arr::new());
+        column.changed = Some(pi_arr::Arr::new());
         for row in 0..2 {
             column.prepare(row).unwrap();
             let mut value = 10u32 + row as u32;
@@ -111,15 +111,57 @@ mod view_tests {
 }
 
 impl Column {
+    pub(crate) fn prepare_compacted_buffer(
+        &self,
+        capacity: usize,
+    ) -> Result<crate::raw_arr::SegmentedRawArr, EcsError> {
+        // Raw buffers do not own component destruction. The replacement is still empty.
+        unsafe {
+            crate::raw_arr::SegmentedRawArr::with_capacity(
+                self.buffer.element_layout(),
+                noop_init,
+                None,
+                capacity,
+            )
+        }
+        .map_err(|cause| {
+            pi_ecs_types::error::Report::new(pi_ecs_types::error::ErrorKind::ResourceExhausted)
+                .attach_opaque(cause)
+        })
+    }
+
+    pub(crate) fn install_compacted_buffer(
+        &mut self,
+        len: usize,
+        buffer: crate::raw_arr::SegmentedRawArr,
+    ) {
+        let stride = self.buffer.stride();
+        if stride != 0 && len != 0 {
+            let target = buffer.get(0).expect("已准备压缩列缺失");
+            for segment in self.buffer.segments(0..len) {
+                // The post-settle prefix is live and the replacement is a distinct allocation.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        segment.ptr,
+                        target.add(segment.start * stride),
+                        segment.len * stride,
+                    )
+                };
+            }
+        }
+        self.buffer = buffer;
+        *self.dirty.get_mut() = false;
+    }
     pub(super) fn new_inner(
         component: pi_ecs_types::component::ComponentId,
         layout: std::alloc::Layout,
     ) -> Result<Column, EcsError> {
         // SAFETY: 空槽 init 不构造业务值；drop 为 None，列不自动析构未知类型。
-        let buffer = unsafe { pi_arr::SegmentedRawArr::new(layout, noop_init, None) };
+        let buffer = unsafe { crate::raw_arr::SegmentedRawArr::new(layout, noop_init, None) };
         Ok(Column {
             component,
             buffer,
+            dirty: std::sync::atomic::AtomicBool::new(false),
             added: None,
             changed: None,
         })
@@ -163,25 +205,86 @@ impl Column {
 }
 
 impl Column {
-    pub(super) fn prepare_inner(column: &mut Column, row: usize) -> Result<(), EcsError> {
-        column.buffer.alloc(row).map_err(|error| {
+    pub(crate) fn prepare_inner(
+        column: &Column,
+        row: usize,
+        registration: Option<crate::storage::DirtyRegistration<'_>>,
+    ) -> Result<(), EcsError> {
+        column.buffer.load_alloc_ptr(row).map_err(|error| {
             use pi_ecs_types::error::{ErrorKind, Report};
             let kind = match error {
-                pi_arr::RawArrError::InvalidRange => ErrorKind::InvalidInput,
+                crate::raw_arr::RawArrError::InvalidRange => ErrorKind::InvalidInput,
                 _ => ErrorKind::ResourceExhausted,
             };
             Report::new(kind)
                 .attach_opaque(error)
-                .attach("pi_arr 列准备失败")
+                .attach("本地 raw_arr 列准备失败")
         })?;
-        if let Some(ticks) = column.added.as_mut() {
-            ticks.alloc(row);
+        if row >= column.buffer.contiguous_len() {
+            if let Some((queue, id)) = registration {
+                // Settle owns the queue exclusively and cannot run before all preparations finish.
+                if !column
+                    .dirty
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    queue.push(id);
+                }
+            }
         }
-        if let Some(ticks) = column.changed.as_mut() {
-            ticks.alloc(row);
+        for ticks in [column.added.as_ref(), column.changed.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            ticks.load_alloc_ptr(row);
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn shared_preparation_keeps_live_value_and_tick_borrows() {
+    use pi_ecs_types::{change_detection::ChangeTick, component::ComponentId};
+    use std::alloc::Layout;
+    use std::sync::atomic::Ordering;
+
+    let mut column = Column::new(ComponentId(0), Layout::new::<u64>()).unwrap();
+    column.enable_tracking(true, true);
+    column.prepare(0).unwrap();
+    let mut input = 37u64;
+    unsafe {
+        column.insert_raw(
+            0,
+            std::ptr::from_mut(&mut input).cast(),
+            Layout::new::<u64>(),
+        );
+    }
+    column.set_ticks(0, Some(ChangeTick::INITIAL), Some(ChangeTick::INITIAL));
+    let queue = pi_append_vec::AppendVec::default();
+    let key = crate::storage::DirtyColumn {
+        archetype: pi_ecs_types::entity::ArchetypeId {
+            table: pi_ecs_types::entity::TableId(0),
+            variant: pi_ecs_types::entity::VariantId(0),
+        },
+        column: crate::table::ColumnId(0),
+    };
+    // SAFETY: only row 0 is borrowed; the workers allocate other rows and never compact.
+    let view = unsafe { column.bind_view() };
+    let (value, ticks) = unsafe { view.write(0) };
+    let value = unsafe { value.as_non_null().cast::<u64>().as_mut() };
+    let changed = ticks.changed.unwrap();
+    std::thread::scope(|scope| {
+        let column = &column;
+        let queue = &queue;
+        scope.spawn(move || Column::prepare_inner(column, 64, Some((queue, key))).unwrap());
+        scope.spawn(move || Column::prepare_inner(column, 129, Some((queue, key))).unwrap());
+        *value += 5;
+        *changed = Some(ChangeTick::INITIAL.next());
+    });
+    assert_eq!(*value, 42);
+    assert_eq!(*changed, Some(ChangeTick::INITIAL.next()));
+    assert_eq!(queue.len(), 1);
+    assert!(column.dirty.load(Ordering::Relaxed));
 }
 
 impl Column {
@@ -206,7 +309,7 @@ impl Column {
 }
 
 impl Column {
-    pub(super) fn settle_inner(column: &mut Column, plan: &SettlePlan) {
+    pub(super) fn compact_rows_inner(column: &mut Column, plan: &RowCompactionPlan) {
         // 只移动计划中的活行，不重建分段分配。
         for action in &plan.moves {
             let source = action.source.index() as usize;
@@ -358,7 +461,7 @@ impl<'a> super::ColumnView<'a> {
                 "活列 tick 未初始化"
             );
         }
-        // SAFETY: 调用方保证本行值及 tick 唯一，后端冻结，load 只创建单槽引用。
+        // SAFETY: 调用方保证本行值及 tick 唯一，后端冻结，只创建单槽引用。
         unsafe {
             let added = self
                 .added
@@ -385,7 +488,7 @@ impl super::ColumnMaintenance<'_> {
     }
     pub(super) fn maintenance_prepare(&mut self, row: usize) -> Result<(), EcsError> {
         // SAFETY: 受限维护借用保证独占操作，原槽协议前提沿用；不替换容器。
-        unsafe { (&mut *self.slot.get()).prepare(row) }
+        unsafe { Column::prepare_inner(&*self.slot.get(), row, self.registration) }
     }
     pub(super) unsafe fn maintenance_insert(&mut self, row: usize, value: OwningPtr<'_>) {
         // SAFETY: 受限维护借用保证独占操作，原槽协议前提沿用；不替换容器。
@@ -428,7 +531,7 @@ impl super::ColumnMaintenance<'_> {
 
 impl super::ColumnView<'_> {
     pub(super) fn ticks_inner(&self, row: usize) -> pi_ecs_types::change_detection::ComponentTicks {
-        let read = |array: &pi_arr::SegmentedArr<Option<ChangeTick>>| {
+        let read = |array: &pi_arr::Arr<Option<ChangeTick>>| {
             Some(
                 array
                     .get(row)

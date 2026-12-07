@@ -138,11 +138,13 @@ mod tests {
 
         let mut insert = |world: &mut World| {
             let values = ComponentValue(Tag);
-            let owned = world
-                .insert(pi_ecs_types::entity::AllocationDomain(0), values)
+            let entity = world
+                .entity_scope(|scope| {
+                    Ok(scope
+                        .insert(pi_ecs_types::entity::AllocationDomain(0), values)?
+                        .forget())
+                })
                 .unwrap();
-            let entity = owned.entity();
-            let _ = owned.forget();
             entity
         };
 
@@ -204,17 +206,20 @@ mod tests {
         .build(SystemId(2))
         .unwrap();
         let mut stage =
-            crate::stage::Stage::new(crate::stage::StageId(0), crate::executor::ExecutorId(0));
+            crate::stage::SystemStage::new(crate::stage::StageId(0), crate::executor::ExecutorId(0));
         stage.add_system(system).unwrap();
         world
             .schedule_scope(|world| stage.prepare(world).map(drop))
             .unwrap();
 
         let values = ComponentValue(Tag);
-        let owned = world
-            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
+        let _ = world
+            .entity_scope(|scope| {
+                Ok(scope
+                    .insert(pi_ecs_types::entity::AllocationDomain(0), values)?
+                    .forget())
+            })
             .unwrap();
-        let _ = owned.forget();
 
         let mut executor =
             crate::executor::Executor::new(crate::executor::ExecutionMode::Serial).unwrap();
@@ -255,10 +260,13 @@ mod tests {
             .unwrap();
 
         let values = ComponentValue(Tag);
-        let owned = world
-            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
+        let _ = world
+            .entity_scope(|scope| {
+                Ok(scope
+                    .insert(pi_ecs_types::entity::AllocationDomain(0), values)?
+                    .forget())
+            })
             .unwrap();
-        let _ = owned.forget();
 
         let declaration = AccessDeclaration {
             resources: Box::new([]),
@@ -315,11 +323,13 @@ mod tests {
         let mut state = state;
 
         let values = ComponentValue(Tag);
-        let owned = world
-            .insert(pi_ecs_types::entity::AllocationDomain(0), values)
+        let entity = world
+            .entity_scope(|scope| {
+                Ok(scope
+                    .insert(pi_ecs_types::entity::AllocationDomain(0), values)?
+                    .forget())
+            })
             .unwrap();
-        let entity = owned.entity();
-        let _ = owned.forget();
 
         {
             let mut reader = RemovedReader::<Tag> {
@@ -331,7 +341,7 @@ mod tests {
             assert!(reader.is_empty().unwrap());
         }
 
-        assert!(unsafe { world.delete(entity) }.unwrap());
+        assert!(unsafe { world.entity_scope(|scope| scope.delete(entity)) }.unwrap());
         world.flush_destruction().unwrap();
 
         {

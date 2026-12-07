@@ -24,19 +24,84 @@ pub struct FetchAccess<'w> {
     pub(crate) write_tick: Option<crate::change_detection::ChangeTick>,
     /// Scan hint only; point fetches leave this unset.
     pub(crate) table_scan_end: Option<usize>,
-    // 本访问不持有哈希/节点 guard：稀疏存储已改为两级 SparseArray，papaya 已移除。
+    // 本访问直接定位冻结的独立存储槽，不持有哈希或节点守卫。
     // 结果寿命统一由 'w 约束，禁止在授权结束后保留引用；不据 PhantomData 推导 Send/Sync。
 }
 /// 本次目标实体及其已校验位置，供过滤和取值共用，不跨结构修改保存。
-pub struct FetchEntity {
-    /// 完整身份；稀疏访问须同时校验域位、槽索引与代际，不能只用 index。
+pub struct FetchEntity<'a> {
+    /// 完整身份；独立存储访问须同时校验域位、槽索引与代际，不能只用 index。
     pub(crate) entity: Entity,
     /// 同时包含 Table 行及 archetype_row 的当前位置。
-    pub(crate) location: EntityLocation,
+    position: FetchPosition<'a>,
+}
+
+enum FetchPosition<'a> {
+    Located(EntityLocation),
+    Scan {
+        entities: &'a crate::entity_store::EntityStore,
+        scope: FetchScope,
+        table_row: u32,
+        archetype_row: u32,
+        location: std::cell::OnceCell<EntityLocation>,
+    },
 }
 #[path = "query_fetch_inner.rs"]
 mod query_fetch_inner;
-impl FetchEntity {
+impl<'a> FetchEntity<'a> {
+    pub(crate) fn located(entity: Entity, location: EntityLocation) -> Self {
+        Self {
+            entity,
+            position: FetchPosition::Located(location),
+        }
+    }
+
+    pub(crate) fn scan(
+        entity: Entity,
+        entities: &'a crate::entity_store::EntityStore,
+        scope: FetchScope,
+        table_row: u32,
+        archetype_row: u32,
+    ) -> Self {
+        Self {
+            entity,
+            position: FetchPosition::Scan {
+                entities,
+                scope,
+                table_row,
+                archetype_row,
+                location: std::cell::OnceCell::new(),
+            },
+        }
+    }
+
+    pub(crate) fn table_row(&self) -> u32 {
+        match &self.position {
+            FetchPosition::Located(location) => location.table_row(),
+            FetchPosition::Scan { table_row, .. } => *table_row,
+        }
+    }
+
+    pub(crate) fn archetype_row(&self) -> u32 {
+        match &self.position {
+            FetchPosition::Located(location) => location.archetype_row().index(),
+            FetchPosition::Scan {
+                scope: FetchScope::Archetype { .. },
+                archetype_row,
+                ..
+            } => *archetype_row,
+            FetchPosition::Scan { .. } => self.location().archetype_row().index(),
+        }
+    }
+
+    pub(crate) fn scope(&self) -> FetchScope {
+        match &self.position {
+            FetchPosition::Located(location) => FetchScope::Archetype {
+                archetype: location.archetype(),
+            },
+            FetchPosition::Scan { scope, .. } => *scope,
+        }
+    }
+
     /// 返回完整目标身份，不增持实体，不授予其他实体访问权限。
     pub fn entity(&self) -> Entity {
         Self::entity_inner(self)
@@ -81,7 +146,7 @@ impl<'w> FetchAccess<'w> {
         Self::write_inner::<T>(self, entity)
     }
     // 设计已确认：先验证权限/身份/类型/位置，再只对真实单槽形成引用，委托封闭策略包装。
-    // 绝不为定位后续行重建整个 World/列/稀疏集合的可变引用；元数据共享访问不得覆盖活槽。
+    // 绝不为定位后续行重建整个 World/列/独立存储集合的可变引用；元数据共享访问不得覆盖活槽。
     // None 仅表示可选组件缺失，身份/权限/计划失配不能伪装 None；写包装不先标记。
     // 已确定：无后端 guard 需要保活；写 tick/ChangeMarker 注入与运行窗口仍需接入真实 fetch。
     // read/write 通过配对芯验证原授权；不提供裸 World 或伪造声明入口。
@@ -92,7 +157,7 @@ impl World {
         Self::component_id_inner::<T>(self)
     }
 }
-/// 单个分区原型的可执行 fetch；内部持有列/稀疏访问器，不持有实体结果缓存。
+/// 单个分区原型的可执行 fetch；内部持有列/独立存储访问器，不持有实体结果缓存。
 /// 可由外部 QueryData 关联实现，unsafe 实现必须证明访问不越权且返回引用生命周期正确。
 /// # Safety
 /// 实现的真实读写不得超过 Q 声明，返回值由授权保活且无冲突别名。
@@ -103,7 +168,9 @@ pub unsafe trait QueryFetch<'w, Q: QueryData> {
     /// fetch_at 校验实体 Table 归属而非 variant 相等。Archetype 范围才要求完整原型匹配。
     /// access 必须属于 plan 所属 World；绑定后逐实体不再分派计划或重新搜索容器，错误不修改业务值。
     /// # Safety
-    /// 调用方已校验 Q 内部冲突、World/原型兼容及权限，访问期间排除结构修改。
+    /// 调用方已校验 Q 内部冲突、World/原型兼容及权限。结构操作可以发布其他槽，
+    /// 但不能移动已绑定后端，或迁移、退休、覆盖有活结果的槽。
+    /// 取值器不得缓存成员行、单实体槽地址或业务值引用；游标可在结果结束后迁移上一项，再复用取值器。
     unsafe fn prepare(
         access: &FetchAccess<'w>,
         plan: FetchScope,
@@ -112,13 +179,16 @@ pub unsafe trait QueryFetch<'w, Q: QueryData> {
     ) -> Result<Self, EcsError>
     where
         Self: Sized;
-    /// 按 entity 的当前行取值，Column/Sparse OwningPtr 在此边界才转换为 Q 的引用组合。
+    /// 按 entity 的当前行取值，Column/Independent OwningPtr 在此边界才转换为 Q 的引用组合。
     /// # Safety
     /// entity 属于已准备区/原型、完整键/发布位置有效且匹配；允许 strong=0 但非 Null。
     /// 不把查询有效误作强增持许可；过滤已通过。返回可变值时，调用方必须保证
     /// 在所有仍存活结果及其他访问器间没有冲突；同一实体重复 fetch 不能自动成立。
     /// 结果不得借用 self 内部临时缓冲，应指向由 access 保活的存储。
-    unsafe fn fetch_at(&mut self, entity: &FetchEntity) -> Q::Item<'w, 'w>;
+    /// 调用方选择结果寿命 'a，不得超过授权 'w 或实际单槽借用期。迁移游标将两种结果寿命都缩到本次调用。
+    unsafe fn fetch_at<'a>(&mut self, entity: &FetchEntity) -> Q::Item<'a, 'a>
+    where
+        'w: 'a;
 }
 /// 过滤与数据取值分离；状态不允许偷偷修改业务组件或产生未声明写访问。
 /// # Safety
@@ -127,6 +197,7 @@ pub unsafe trait FilterFetch<'w> {
     /// entity 为已匹配原型内的有效目标，true 表示通过；点查和遍历调用相同语义。
     /// # Safety
     /// 访问器已为目标区/原型准备，访问令牌和过滤上下文有效，不产生冲突引用。
+    /// 不保留单实体槽地址或业务值引用；迁移游标可在两次调用间移走上一项。
     unsafe fn matches(&mut self, entity: &FetchEntity) -> bool;
 }
 /// 同一视图内每个区/原型的已准备访问器；成员行和组件存储不可在此期间搬动。
@@ -143,10 +214,22 @@ pub(crate) struct PreparedFetch<'w, Q: QueryData, F: crate::query::QueryFilter> 
 pub struct FetchBinding<'a> {
     /// 已冻结同源物理目录；只能取得非拥有容器缓存，不得从这里读取业务值。
     pub(crate) storage: &'a pi_ecs_storage::storage::WorldStorage,
-    /// 冻结的原型元数据，供变体绑定按范围解析来源；只共享声明，不暴露业务值。
-    pub(crate) archetypes: &'a [crate::archetype::Archetype],
 }
 impl FetchBinding<'_> {
+    pub fn archetype_column_address(
+        &self,
+        archetype: ArchetypeId,
+        column: pi_ecs_storage::table::ColumnId,
+    ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, EcsError> {
+        self.storage
+            .archetype_column_address(archetype, column)
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
+                    "原型列缺失",
+                )
+            })
+    }
     /// # 用途
     /// table/column 为已解析同源固定列；按编号导出根地址，直接交给字段 FetchState 保存。
     /// 缺失/来源不一致返回错误，不构造组件引用，不登记全局槽号，不修改任何缓存或业务值。
@@ -159,13 +242,14 @@ impl FetchBinding<'_> {
         self.column_address_inner(table, column)
     }
     /// # 用途
-    /// component 是已解析同源稀疏组件；直接导出稳定根地址供对应 FetchState 保存。
+    /// component 是已解析同源独立存储组件；直接导出稳定根地址供对应 FetchState 保存。
     /// 未登记/来源不符为错误，不创建后端、不读取业务值，地址不拥有或延长 World 寿命。
-    pub fn sparse_address(
+    pub fn independent_address(
         &self,
         component: ComponentId,
-    ) -> Result<std::ptr::NonNull<pi_ecs_storage::sparse_set::SparseSetStorage>, EcsError> {
-        self.sparse_address_inner(component)
+    ) -> Result<std::ptr::NonNull<pi_ecs_storage::independent_storage::IndependentStorage>, EcsError>
+    {
+        self.independent_address_inner(component)
     }
 }
 
@@ -191,4 +275,19 @@ impl FetchScope {
     pub fn new(archetype: &crate::archetype::Archetype) -> Self {
         Self::identity_inner(archetype)
     }
+}
+
+/// # 用途
+/// Q/F 对匹配范围的完整状态构造结果；与 Err 分离，不把无法优化当作故障。
+/// 外层 Result 的错误单源为 pi_result 报告；本枚举无错误字段，三个正常分支不创建报告。
+pub enum FetchStateResult<T> {
+    /// 给定范围不匹配；Table 表示所有合法变体均不匹配，Archetype 表示该具体原型不匹配。
+    NotMatched,
+    /// 无法证明全表统一，改用变体匹配；不代表存在任何当前匹配变体。
+    NeedsVariants,
+    /// 已完成范围匹配、来源与地址绑定的长期状态；不含本次借用。
+    Ready(
+        /// 已匹配范围的数据或过滤长期状态，不含未绑定来源。
+        T,
+    ),
 }

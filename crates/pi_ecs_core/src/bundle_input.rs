@@ -90,7 +90,7 @@ pub(crate) struct WeakInputBinding<'s> {
     /// 非复用 World 身份。
 
     /// 每项短借身份表，不跨析构持 RefMut。
-    pub(crate) entities: &'s crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'s crate::entity_store::EntityStore,
     /// 弱归零登记，不直接回收槽。
     pub(crate) pending: &'s crate::destruction::PendingDestruction,
     /// 停止态仍允许交还已有责任。

@@ -2,42 +2,44 @@
 #[path = "registry_inner.rs"]
 mod registry_inner;
 use crate::{
-    archetype::Archetype,
+    archetype::ArchetypeLayout,
     component::{ComponentId, ComponentInfo, StoragePolicy},
 };
 use pi_ecs_storage::table::TableLayout;
-use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
+use pi_ecs_types::{
+    entity::{ArchetypeId, TableId, VariantId},
+    error::EcsError,
+};
 use std::{any::TypeId, collections::HashMap};
 /// 冻结后禁止新增组件与 Table，但仍允许为已登记类型显式声明新原型组合。
 /// 预计算后的待提交原型；只由 plan_archetype 构造，commit 前不修改 registry。
+#[derive(Clone)]
 pub(crate) struct ArchetypePlan {
     /// 已存在或本次将分配的完整原型编号。
     pub(crate) id: ArchetypeId,
     /// 规范化、升序且无重复的完整组件集合。
     pub(crate) canonical: Box<[ComponentId]>,
     /// 新原型的声明；已有集合为 None，commit 不重复写。
-    pub(crate) archetype: Option<Archetype>,
+    pub(crate) archetype: Option<ArchetypeLayout>,
     /// 是否需要在 commit 时追加 registry 记录。
     pub(crate) is_new: bool,
 }
 /// # 用途
 /// 单个 World 的类型、Table 与原型元数据；冻结后仅追加合法变体，不重排既有编号。
 pub struct TypeRegistry {
-    /// 按编号保存的组件元数据；同时为每个类型登记固定稀疏数据源入口。
+    /// 按编号保存的组件元数据；同时为每个类型登记固定独立存储数据源入口。
     pub(crate) components: Vec<ComponentInfo>,
     /// Rust 类型到当前注册表局部组件编号的映射。
     pub(crate) component_ids: HashMap<TypeId, ComponentId>,
     /// 包含零号空 Table 的预设布局，初始化冻结后不增长。
     pub(crate) tables: Vec<TableLayout>,
     /// 规范的组件集合到 Table 的去重索引。
-    pub(crate) table_ids: HashMap<Box<[ComponentId]>, ArchetypeId>,
-    /// 统一编号的基础及增补原型；身份为本 World 的 Table/变体，variant=0 表示基础。
-    pub(crate) archetypes: Vec<Archetype>,
+    pub(crate) table_ids: HashMap<Box<[ComponentId]>, TableId>,
     /// 完整组件集合到唯一原型编号的去重索引。
-    pub(crate) archetype_ids: HashMap<Box<[ComponentId]>, ArchetypeId>,
+    ids_by_table: Vec<std::sync::Mutex<HashMap<Box<[ComponentId]>, VariantId>>>,
     /// 是否已冻结类型和布局；成功冻结不可回退。
     pub(crate) frozen: bool,
-    // 本表只存声明元数据；Table/列/分区后备/共享稀疏/原型成员实例全部由 WorldStorage 持有。
+    // 本表只存声明元数据；Table/列/分区后备/共享独立存储/原型成员实例全部由 WorldStorage 持有。
     // 冻结本身不创建物理存储；World 先构建存储，再提交本 registry 的冻结状态。
 }
 impl TypeRegistry {
@@ -46,7 +48,7 @@ impl TypeRegistry {
         Self::new_inner()
     }
 
-    /// 显式登记 T 的布局、析构与 storage，并登记其稀疏数据源；不复制或构造 T 的业务值。
+    /// 显式登记 T 的布局、析构与 storage，并登记其独立存储数据源；不复制或构造 T 的业务值。
     /// 同类型同策略重复登记返回原编号（冻结后亦幂等）；策略冲突、冻结后新增或编号耗尽返回错误且登记不变。
     /// 内置与普通类型允许交错登记，首次登记按 components 末尾分配稳定编号，不预留前段、不在冻结时重排。
     /// 不同 N/T 特化各按完整 TypeId 登记，插件无须提前收集全部内置特化。
@@ -62,7 +64,7 @@ impl TypeRegistry {
     }
 
     /// 显式登记 components 所列的 Table，同覆盖数量时首次成功登记者优先。
-    /// 输入顺序不影响布局，重复组件、未登记编号、显式稀疏组件均返回错误且登记不变。
+    /// 输入顺序不影响布局，重复组件、未登记编号、显式独立存储组件均返回错误且登记不变。
     /// 相同集合复用首次编号，不改变登记顺序。
     /// 空集合固定 table=0/variant=0，Table 编号在当前 World 内按首次登记分配。
     /// 冻结后任何 Table 登记均错误；不分配运行期动态 Table。
@@ -94,22 +96,40 @@ impl TypeRegistry {
     /// 已存在集合返回 `is_new=false` 的计划；新集合选择最大覆盖 Table 并计算 variant。
     pub(crate) fn plan_archetype(
         &self,
+        storage: &pi_ecs_storage::storage::WorldStorage,
         components: &[ComponentId],
     ) -> Result<ArchetypePlan, EcsError> {
-        Self::plan_archetype_inner(self, components)
+        Self::plan_archetype_inner(self, storage, components)
     }
     /// 显式选择基础 Table 的预计算；base 必须 variant=0 且 components 包含其全部列。
     pub(crate) fn plan_archetype_on(
         &self,
+        storage: &pi_ecs_storage::storage::WorldStorage,
         base: ArchetypeId,
         components: &[ComponentId],
     ) -> Result<ArchetypePlan, EcsError> {
-        Self::plan_archetype_on_inner(self, base, components)
+        Self::plan_archetype_on_inner(self, storage, base, components)
     }
-    /// 提交已通过 plan 校验的原型；调用前必须完成物理 variant 准备。
-    /// 新计划写入 archetype/集合索引；已有计划幂等返回，不改变 registry。
-    pub(crate) fn commit_archetype(&mut self, plan: ArchetypePlan) -> ArchetypeId {
-        Self::commit_archetype_inner(self, plan)
+    /// Revalidates the preview and publishes the physical and logical entries under one writer lock.
+    pub(crate) fn publish_archetype(
+        &self,
+        storage: &pi_ecs_storage::storage::WorldStorage,
+        plan: ArchetypePlan,
+    ) -> Result<ArchetypeId, EcsError> {
+        // The shared append runs under the target Table’s archetype writer lock.
+        self.publish_archetype_inner(storage, plan, |archetype| {
+            let columns = archetype
+                .local_components()
+                .iter()
+                .map(|&id| {
+                    let info = self.component(id).expect("原型列组件未登记");
+                    let mut column = pi_ecs_storage::column::Column::new(id, info.layout)?;
+                    column.enable_tracking(info.tracking.added_tick, info.tracking.changed_tick);
+                    Ok(column)
+                })
+                .collect::<Result<Box<[_]>, EcsError>>()?;
+            Ok(columns)
+        })
     }
 
     /// 返回 id 对应组件元数据；未知编号返回 None，不隐式登记。
@@ -117,11 +137,7 @@ impl TypeRegistry {
         Self::component_inner(self, id)
     }
     /// 返回 id 对应预设布局；未知或尚未登记的编号返回 None。
-    pub(crate) fn table(&self, id: ArchetypeId) -> Option<&TableLayout> {
+    pub(crate) fn table(&self, id: TableId) -> Option<&TableLayout> {
         Self::table_inner(self, id)
-    }
-    /// 返回 id 对应完整原型声明；未知编号返回 None。
-    pub(crate) fn archetype(&self, id: ArchetypeId) -> Option<&Archetype> {
-        Self::archetype_inner(self, id)
     }
 }

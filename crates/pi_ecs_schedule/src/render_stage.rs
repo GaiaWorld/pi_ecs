@@ -1,0 +1,70 @@
+//! Schedule adapter for an application-owned render graph and its runner.
+use crate::{
+    executor::ExecutorId,
+    stage::{Stage, StageId},
+};
+use pi_ecs_core::world::WorldRef;
+use pi_ecs_types::error::EcsError;
+
+/// # 用途
+/// 将应用的渲染图放进 Schedule。图负责资源顺序与 GPU 同步；runner 返回前须归还 World 访问。
+pub struct RenderStage<G, R> {
+    /// # 用途
+    /// 阶段在 Schedule 中的身份。
+    id: StageId,
+    /// # 用途
+    /// 跨帧持有应用构造的渲染图。
+    graph: G,
+    /// # 用途
+    /// 定义一次渲染图执行。
+    run_graph: R,
+}
+
+impl<G, R> RenderStage<G, R>
+where
+    R: FnMut(&mut G, WorldRef<'_>) -> Result<(), EcsError>,
+{
+    /// # 用途
+    /// 绑定渲染图及其执行入口。构造时不访问 World。
+    pub fn new(id: StageId, graph: G, run_graph: R) -> Self {
+        Self {
+            id,
+            graph,
+            run_graph,
+        }
+    }
+
+    /// # 用途
+    /// 只读查看渲染图。
+    pub fn graph(&self) -> &G {
+        &self.graph
+    }
+}
+
+impl<G: 'static, R: 'static> Stage for RenderStage<G, R>
+where
+    R: FnMut(&mut G, WorldRef<'_>) -> Result<(), EcsError>,
+{
+    fn validate_configuration(&self) -> Result<(), EcsError> {
+        Ok(())
+    }
+    fn validate_install(&self) -> Result<(), EcsError> {
+        Ok(())
+    }
+    fn run(&mut self, cx: &mut crate::stage::StageRun<'_>) -> Result<(), EcsError> {
+        let world = &mut *cx.world;
+        (self.run_graph)(&mut self.graph, world)
+    }
+    fn release_world(&mut self, _: &mut crate::stage::StageTeardown<'_>) -> Result<(), EcsError> {
+        Ok(())
+    }
+}
+
+impl<G: 'static, R: 'static> crate::stage::StageRegistration for RenderStage<G, R>
+where
+    R: FnMut(&mut G, WorldRef<'_>) -> Result<(), EcsError>,
+{
+    fn registration(&self) -> (StageId, Option<ExecutorId>) {
+        (self.id, None)
+    }
+}

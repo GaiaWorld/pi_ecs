@@ -115,7 +115,7 @@ mod default_tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert!(world.set_query_default(DefaultValue(3)).is_err());
             world
-                .register_component::<DefaultValue>(StoragePolicy::SparseOnly)
+                .register_component::<DefaultValue>(StoragePolicy::IndependentOnly)
                 .unwrap();
             assert_eq!(world.set_query_default(DefaultValue(7)).unwrap(), None);
             world.finish_registration().unwrap();
@@ -151,16 +151,14 @@ impl<T> ValueRef<'_, T> {
 }
 impl<T> ValueRef<'_, T> {
     pub(super) fn added_inner(_v: &ValueRef<'_, T>) -> bool {
-        _v.ticks.is_some_and(|(added, _)| {
-            added <= _v.window.this_run && _v.window.last_run.is_none_or(|last| added > last)
-        })
+        _v.ticks
+            .is_some_and(|(added, _)| _v.window.contains(Some(added)))
     }
 }
 impl<T> ValueRef<'_, T> {
     pub(super) fn changed_inner(_v: &ValueRef<'_, T>) -> bool {
-        _v.ticks.is_some_and(|(_, changed)| {
-            changed <= _v.window.this_run && _v.window.last_run.is_none_or(|last| changed > last)
-        })
+        _v.ticks
+            .is_some_and(|(_, changed)| _v.window.contains(Some(changed)))
     }
 }
 impl crate::world::World {
@@ -171,10 +169,7 @@ impl crate::world::World {
         _value: T,
     ) -> Result<Option<T>, pi_ecs_types::error::EcsError> {
         {
-            let mode = _world
-                .access
-                .mode
-                .get();
+            let mode = _world.access.mode.get();
             let idle = matches!(mode, crate::world::AccessMode::Idle);
             if !idle || _world.shutdown != crate::shutdown::ShutdownState::Open {
                 return Err(pi_ecs_types::error::classified_error(
@@ -221,11 +216,14 @@ impl crate::world::World {
 }
 
 impl<'w, Q, C: crate::component::Component> super::ComponentFetch<'w, Q, C> {
-    pub(super) fn change_marker_inner(
+    pub(super) fn change_marker_inner<'a>(
         &self,
         _entity: &crate::query_fetch::FetchEntity,
-        _ticks: pi_ecs_types::change_detection::ComponentTicksMut<'w>,
-    ) -> crate::change_detection::ChangeMarker<'w> {
+        _ticks: pi_ecs_types::change_detection::ComponentTicksMut<'a>,
+    ) -> crate::change_detection::ChangeMarker<'a>
+    where
+        'w: 'a,
+    {
         use crate::change_detection::{ChangeMarker, ChangeTarget, NoticeWrite};
         let tick = self.access.write_tick.expect("写访问缺少时钟");
         assert_eq!(_ticks.added.is_some(), self.demand.added_tick);

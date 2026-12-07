@@ -28,7 +28,7 @@ pub struct OwnedEntity<'w> {
     /// 完整实体身份，每个对象拥有一份 strong 责任。
     pub(crate) entity: Entity,
     /// 寿命绑定同步身份表，不提供组件访问权限。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// strong 归零只登记；此引用必须活到拥有对象最后释放。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -52,7 +52,7 @@ impl<'w> OwnedEntity<'w> {
     pub fn entity(&self) -> Entity {
         Self::entity_inner(self)
     }
-    /// 消费引用但不减计数，移交一次 unsafe delete 责任；不得跨 World/分支误释放。
+    /// 消费引用但不减计数，移交一次 由 EntityScope::delete 交还的强引用责任；不得跨 World/分支误释放。
     pub fn forget(self) -> Entity {
         Self::forget_inner(self)
     }
@@ -73,7 +73,7 @@ pub struct StrongEntitiesMut<'a, 'w, const N: usize, T = ()> {
     pub(crate) value: &'a mut StrongEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -105,7 +105,7 @@ pub struct WeakEntitiesMut<'a, 'w, const N: usize, T = ()> {
     pub(crate) value: &'a mut WeakEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -121,7 +121,7 @@ pub struct StrongEntitiesRef<'a, 'w, const N: usize, T = ()> {
     pub(crate) value: &'a StrongEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。
@@ -163,7 +163,7 @@ pub struct WeakEntitiesRef<'a, 'w, const N: usize, T = ()> {
     pub(crate) value: &'a WeakEntities<N, T>,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
-    pub(crate) entities: &'w crate::entity_store::EntityIdentityStore,
+    pub(crate) entities: &'w crate::entity_store::EntityStore,
     /// 归零只登记，禁止访问对象/临时引用隐式物理销毁。
     pub(crate) pending_destruction: &'w crate::destruction::PendingDestruction,
     /// 共享停止状态；新增责任须先拒绝 Stopped，释放已有责任仍允许，不提供解锁能力。

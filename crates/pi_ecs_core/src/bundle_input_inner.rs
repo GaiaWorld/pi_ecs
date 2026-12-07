@@ -31,7 +31,6 @@ mod tests {
             );
             let entity = world
                 .entities
-                .get_mut()
                 .allocate(AllocationDomain(0), location)
                 .unwrap();
             storage.append_member(id, entity, row).unwrap();
@@ -63,15 +62,15 @@ mod tests {
             .unwrap();
         let [first, second] = rejected.values;
         assert!(WeakArrayInput::<2, ()>::new([&first, &second]).is_err());
-        assert_eq!(world.entities.borrow().counts(entity), Some((2, 0)));
+        assert_eq!(world.entities.counts(entity), Some((2, 0)));
         let weak = WeakArrayInput::<2, ()>::new([&first, &first]).unwrap();
-        assert_eq!(world.entities.borrow().counts(entity), Some((2, 2)));
+        assert_eq!(world.entities.counts(entity), Some((2, 2)));
         let source = UnsafeWorldCell::from_ref(&world);
         let wrong = UnsafeWorldCell::from_ref(&other);
         assert!(unsafe { ComponentInput::validate(&weak, wrong) }.is_err());
         unsafe { ComponentInput::validate(&weak, source) }.unwrap();
         drop(weak);
-        assert_eq!(world.entities.borrow().counts(entity), Some((2, 0)));
+        assert_eq!(world.entities.counts(entity), Some((2, 0)));
         drop(first);
         drop(second);
         drop(original);
@@ -85,7 +84,7 @@ use crate::{
 };
 use pi_ecs_types::{
     entity::Entity,
-    error::{classified_error, ErrorKind},
+    error::{ErrorKind, classified_error},
 };
 
 impl<'s> WeakInputBinding<'s> {
@@ -127,11 +126,7 @@ fn invariant_failure(access: &crate::world::AccessState) -> ! {
 }
 
 fn check_strong(value: &OwnedEntity<'_>) {
-    let counts = value
-        .entities
-        .try_borrow()
-        .unwrap_or_else(|_| invariant_failure(value.access))
-        .counts(value.entity);
+    let counts = value.entities.counts(value.entity);
     if !matches!(counts, Some((strong, _)) if strong > 0) {
         invariant_failure(value.access);
     }
@@ -196,11 +191,7 @@ impl<'s, const N: usize, T: 'static> WeakArrayInput<'s, N, T> {
             marker: PhantomData,
         };
         for (slot, value) in input.values.iter_mut().zip(_values) {
-            let acquired = value
-                .entities
-                .try_borrow_mut()
-                .unwrap_or_else(|_| invariant_failure(value.access))
-                .acquire_weak(value.entity);
+            let acquired = value.entities.acquire_weak(value.entity);
             acquired?;
             *slot = Some(value.entity);
         }
@@ -212,11 +203,7 @@ impl<const N: usize, T: 'static> WeakArrayInput<'_, N, T> {
         let Some(binding) = &self.binding else { return };
         for slot in &mut self.values {
             let Some(entity) = slot.take() else { continue };
-            let released = binding
-                .entities
-                .try_borrow_mut()
-                .unwrap_or_else(|_| invariant_failure(binding.access))
-                .release_weak(entity);
+            let released = binding.entities.release_weak(entity);
             match released {
                 Ok(true) => {
                     binding.pending.reclamation.push(entity);

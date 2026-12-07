@@ -30,8 +30,8 @@
 //! Use a named query description to give its results field names:
 //! ```no_run
 //! use pi_ecs::prelude::*;
+//! #[derive(Component)]
 //! struct Position(i32);
-//! impl Component for Position { type Access = PlainAccess; }
 //! #[derive(QueryData)]
 //! struct Motion { entity: Entity, position: &'static Position }
 //! fn print_motion(query: Query<'_, Motion>) {
@@ -59,6 +59,7 @@ pub use pi_ecs_core::{archetype, component};
 pub use pi_ecs_core::{entity_store, partition, snapshot, snapshot_rules, world};
 pub use pi_ecs_partition as partition_systems;
 pub use pi_ecs_schedule as schedule;
+pub use pi_ecs_sim_time as sim_time;
 pub use pi_ecs_schedule::{recovery, snapshot::GameSnapshot};
 pub use pi_ecs_storage::table;
 pub use pi_ecs_types::{entity, error};
@@ -66,6 +67,7 @@ pub use pi_ecs_types::{entity, error};
 pub mod prelude {
     pub use pi_ecs_app::{
         app::{App, ScheduleLabel},
+        defaults,
         plugin::Plugin,
     };
     pub use pi_ecs_core::component::{Component, ComponentId, PlainAccess, StoragePolicy};
@@ -74,13 +76,18 @@ pub mod prelude {
         bundle::{Bundle, ComponentValue, SystemBundle},
         entity_scope::EntityScope,
         owned_entity::OwnedEntity,
-        query::{Query, QueryData, QueryMut},
+        query::{Query, QueryData, QueryFilter},
         world::{World, WorldPin, WorldWrite},
     };
-    pub use pi_ecs_macros::{Bundle, QueryData};
+    pub use pi_ecs_macros::{Bundle, Component, QueryData, QueryFilter, SystemParam};
     pub use pi_ecs_schedule::{
+        behavior::{Behavior, BehaviorStage, GraphStage},
         insert::{Insert, InsertConfig},
+        render_stage::RenderStage,
         schedule::Schedule,
+        stage::{Stage, StageId, SystemStage},
+        stage_compose::SystemGroup,
+        system_param::SystemParam,
     };
     pub use pi_ecs_types::{
         entity::{Entity, PartitionId, TableId, VariantId},

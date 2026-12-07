@@ -82,10 +82,10 @@ pub use pi_ecs_types::component::ComponentId;
 /// 组件的存储约束；实际获取位置由具体原型确定。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoragePolicy {
-    /// 可以进入预设 Table；未覆盖时使用全 World 单组件的全局稀疏后备。
+    /// 可以进入预设 Table；未覆盖时使用原型本地列。
     TableEligible,
-    /// 显式稀疏，禁止进入 Table，使用跨分区共享的组件后端。
-    SparseOnly,
+    /// 显式独立存储，禁止进入 Table，使用跨分区共享的组件后端。
+    IndependentOnly,
 }
 /// 组件类型元数据；由 register_component 从 Rust 类型安全生成，不接受外部拼装描述。
 /// 与保存/派生规则分离，登记本身不承诺值能够复制。
@@ -117,12 +117,19 @@ pub(crate) type ComponentRelease = for<'a, 'w> unsafe fn(
 // 普通与关系组件统一交错登记，访问与释放均由 ComponentPolicy<C> 决定，不保留分类常量。
 // 字段嵌套不能靠 Rust 自动反射检查；只封构造器也不等价于完整 QueryData 安全证明。
 
-// 每组件在初始化冻结时选择 SparseSetStorage；当前唯一后端为两级 SparseArray（SPARSE_PAGE）。
-// papaya 哈希后端已移除；默认后备与显式稀疏共用全 World 单组件后端，工厂校验一致性后构造。
+// 独立存储按出生域和本地槽直寻址，不跟随表行或原型成员行移动。
+// 显式独立存储使用全 World 单组件后端。
+
+impl ComponentInfo {
+    /// 返回注册时选定的存储约束。
+    pub fn storage_policy(&self) -> StoragePolicy {
+        self.storage
+    }
+}
 // 访问与完整释放由 ComponentPolicy 声明，变化标记沿 ChangeMarker；不另提供任意生命周期回调。
 
 /// # 用途
-/// 已定位活值的统一共享包装入口；value 为单槽，不重做 Table/Sparse 定位，不取得额外授权。
+/// 已定位活值的统一共享包装入口；value 为单槽，不重做 Table/Independent 定位，不取得额外授权。
 /// 返回值短借 value，内置结果仅将身份能力保留到原 world 寿命。
 /// # Safety
 /// 调用方已证明同源、真实类型、已初始化、声明读权限及整个结果期无冲突修改/回收。

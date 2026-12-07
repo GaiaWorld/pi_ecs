@@ -3,8 +3,8 @@
 mod builder_tests {
     use crate::resource_param::MultiResConfig;
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     struct Payload(Arc<AtomicUsize>);
     impl Drop for Payload {
@@ -272,6 +272,7 @@ impl<F: SystemFunction<M>, M> SystemBuilder<F, M> {
             function: self.function,
             state: crate::system::FunctionSystemState::Uninitialized(self.config),
             last_run: None,
+            last_run_maintenance_epoch: 0,
         })
     }
 }

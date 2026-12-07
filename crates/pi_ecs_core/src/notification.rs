@@ -5,8 +5,8 @@ use crate::{change_detection::ChangeTick, component::ComponentId};
 pub use pi_ecs_types::notification::{NoticeHeader, NoticeKind, NoticeSequence};
 use pi_ecs_types::{entity::Entity, error::EcsError};
 use std::sync::{
+    Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockResult,
     atomic::{AtomicU64, Ordering},
-    RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockResult,
 };
 
 pub(crate) struct NoticeCursor(AtomicU64);
@@ -22,20 +22,30 @@ impl NoticeCursor {
     }
 }
 
-/// Each stream is independently synchronized; conflicts are authorization failures.
-pub(crate) struct NoticeLock<T>(RwLock<T>);
+/// Each stream queues its publishers independently; readers never join that queue.
+pub(crate) struct NoticeLock<T> {
+    publishers: Mutex<()>,
+    stream: RwLock<T>,
+}
 
 #[derive(Debug)]
 pub(crate) struct NoticeWriteConflict;
 impl<T> NoticeLock<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self(RwLock::new(value))
+        Self {
+            publishers: Mutex::new(()),
+            stream: RwLock::new(value),
+        }
     }
     pub(crate) fn try_borrow(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
-        self.0.try_read()
+        self.stream.try_read()
     }
+    pub(crate) fn borrow_for_publish(&self) -> (MutexGuard<'_, ()>, RwLockWriteGuard<'_, T>) {
+        self.borrow_for_publish_inner()
+    }
+    /// Probe for outstanding batches at an exclusive maintenance point.
     pub(crate) fn try_borrow_mut(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
-        self.0.try_write()
+        self.stream.try_write()
     }
     #[cfg(test)]
     pub(crate) fn borrow(&self) -> RwLockReadGuard<'_, T> {
@@ -43,13 +53,13 @@ impl<T> NoticeLock<T> {
     }
     #[cfg(test)]
     pub(crate) fn into_inner(self) -> T {
-        self.0
+        self.stream
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         // Exclusive maintenance can still release already-published values after a panic.
-        self.0
+        self.stream
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -91,7 +101,7 @@ pub(crate) struct ComponentNoticeStreams {
 /// 只存通知头的追加流；物理槽已分配不代表 NoticeHeader 已初始化或已发布。
 pub(crate) struct NoticeStream {
     /// 通知队列，尾部追加、独占回收点从头弹出；sequence-first 为逻辑下标，不保证单段连续。
-    /// 每个 (ComponentId, NoticeKind) 流独立锁；追加持写守卫，批次持读守卫。
+    /// 每个 (ComponentId, NoticeKind) 流独立锁；发布者先排队再持写守卫，批次持读守卫。
     /// 扩容/弹出会搬移元素，必须结束所有批次与旧值借用后才可执行。
     pub(crate) headers: std::collections::VecDeque<NoticeHeader>,
     /// 已发布逻辑范围，物理整理不改逻辑序号/读者游标。
@@ -147,7 +157,7 @@ impl Notifications {
     }
     /// 追加 Added/Changed 通知头；无订阅者或该流未创建时静默跳过。
     /// 共享目录只读，仅短借目标流的写守卫，发布后即释放。
-    /// 同流借用冲突是授权内部故障，停止并传播，不丢通知；不同流借用不应冲突。
+    /// 同流发布者在短锁内排队；读写借用冲突仍是授权内部故障，停止并传播，不丢通知。
     pub(crate) fn append_change(
         &self,
         component: ComponentId,

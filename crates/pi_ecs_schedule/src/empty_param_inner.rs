@@ -52,11 +52,15 @@ mod tests {
     #[test]
     fn rc_empty_param_ordering_has_no_entities_or_resources() {
         let logical = OrderingArchetypes {
+            independent_components: None,
+            tables: Box::new([pi_ecs_types::entity::TableId(0)]),
             components: vec![Box::new([]) as Box<[_]>].into_boxed_slice(),
         };
-        assert!(<() as SystemParam>::ordering_access(&(), &logical)
-            .unwrap()
-            .is_empty());
+        assert!(
+            <() as SystemParam>::ordering_access(&(), &logical)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 use crate::{

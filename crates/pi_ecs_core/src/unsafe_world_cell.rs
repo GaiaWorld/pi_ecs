@@ -21,6 +21,13 @@ pub struct UnsafeWorldCell<'w> {
 }
 impl<'w> UnsafeWorldCell<'w> {
     /// # 用途
+    /// 读取运行授权期间固定的刻度维护代次。
+    pub fn tick_maintenance_epoch(&self) -> u64 {
+        // SAFETY: the source World is live and clock maintenance excludes runtime borrows.
+        unsafe { std::ptr::addr_of!((*self.pointer.as_ptr()).tick_maintenance_epoch).read() }
+    }
+
+    /// # 用途
     /// 返回 (布局替换代次, 当前已发布原型总量)，仅用于启动前同步，不授予数据权限。
     /// 原型追加只改总量；恢复/替换推进代次，即使数量相同仍重建。系统运行中不自动刷新匹配。
     pub fn archetype_revision(&self) -> (u64, usize) {
@@ -120,14 +127,14 @@ impl World {
         self.is_stopped_inner()
     }
     /// # 用途
-    /// 根执行器在无活参数的 Running 边界因时钟耗尽或运行协议故障单向标停。
+    /// 根执行器在无活参数的 Running 边界因运行协议故障单向标停。
     /// 已停止时幂等；不改变 Idle、维护或关闭状态，不执行清理。
     pub fn stop_in_run(&mut self) -> Result<(), pi_ecs_types::error::EcsError> {
         self.stop_in_run_inner()
     }
     /// # 用途
     /// 运行入口在系统准备/权限校验成功后、构造参数前分配一次非零 tick。
-    /// 必须持根 Running 授权；耗尽返回 Err，不回绕、不修改组件，不推进系统 last_run。
+    /// 必须持根 Running 授权；回绕跳过零，不修改组件或推进系统 last_run。
     /// # Safety
     /// 调用者是唯一串行运行驱动，无活参数引用，不得由用户参数自行分配。
     pub unsafe fn next_system_tick(

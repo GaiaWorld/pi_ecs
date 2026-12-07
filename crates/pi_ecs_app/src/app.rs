@@ -81,7 +81,7 @@ pub struct App {
     /// 直接拥有唯一 World；运行时与 schedules 拆分独占借用，不复制共享所有权。
     /// 长期参数只保留逻辑身份/计划，不保留 World 自引用地址；运行句柄限于本次借用。
     pub(crate) world: World,
-    /// 命名调度；Schedule 当前直接拥有 Stage/Executor，App 不另存重复阶段表。
+    /// 命名调度；Schedule 当前直接拥有 SystemStage/Executor，App 不另存重复阶段表。
     pub(crate) schedules: Vec<(ScheduleLabel, Schedule)>,
     /// App 所有的帧间图；复用唯一 World，关闭时先清偿图再关闭 World。
     pub(crate) inter_frame: SystemFlow,
@@ -92,7 +92,7 @@ pub struct App {
     pub(crate) plugin_types: std::collections::HashMap<TypeId, PluginInstallState>,
     /// 当前生命周期状态。
     pub(crate) state: AppState,
-    // 后备 App 快照恢复与比较细节暂缓，不据此迁移当前 Schedule/Stage 所有权。
+    // 后备 App 快照恢复与比较细节暂缓，不据此迁移当前 Schedule/SystemStage 所有权。
     // 单 World 门禁控制 Running/Maintaining 排他；内部状态可变性与具体授权接线待闭合。
 }
 /// 仅登记类型、表、队列和初始资源；不允许冻结、运行、注销或替换 World。
@@ -205,6 +205,26 @@ impl App {
         self.run_stages_inner(label, stages)
     }
     /// # 用途
+    /// 在 App 的 World 静止时清偿并移除指定阶段，失败保留安装槽。
+    pub fn remove_stage(
+        &mut self,
+        label: ScheduleLabel,
+        stage: pi_ecs_schedule::stage::StageId,
+    ) -> Result<Box<dyn pi_ecs_schedule::stage::Stage>, EcsError> {
+        self.run_guarded(|world, _, schedules| {
+            let (_, schedule) = schedules
+                .iter_mut()
+                .find(|(key, _)| *key == label)
+                .ok_or_else(|| {
+                    pi_ecs_types::error::classified_error(
+                        pi_ecs_types::error::ErrorKind::NotFound,
+                        "schedule is not installed",
+                    )
+                })?;
+            schedule.remove_stage(stage, world)
+        })
+    }
+    /// # 用途
     /// 宿主仅 Ready/World Idle 下补齐或替换已登记 T，返回旧值所有权；不登记新类型。
     /// label/调度无关；错误不自动运行系统，状态/类型前置拒绝不改资源，value 按普通拥有值释放。
     /// tick/恢复能力及替换语义沿 World::insert_resource，不改变稳定编号，不使排序失效。
@@ -217,7 +237,7 @@ impl App {
     }
     /// # 用途
     /// 宿主在 Ready 且 World Idle 时向 label/stage 登记 system；不重新开放类型/Table/插件配置。
-    /// 标签/阶段/状态前置拒绝不改登记，身份冲突由 Stage::add_system 检查；消费 system，不初始化。
+    /// 标签/阶段/状态前置拒绝不改登记，身份冲突由 SystemStage::add_system 检查；消费 system，不初始化。
     /// 只接收未初始化实例；拒绝时返回原 system 及错误。
     /// 成功返回稳定槽位并使阶段排序失效，下一次准备初始化；新参数只能使用已有冻结登记。
     /// 初始化失败遵守 System::initialize 失败协议，不撤销已成功登记，不自动重建实例。
@@ -231,7 +251,7 @@ impl App {
     }
     /// # 用途
     /// 宿主在 Ready 且 World Idle 时注销 label/stage/system，内部拆分借用 World 与 Schedule。
-    /// 标签/阶段/未知系统/状态前置拒绝不改排序；已注销幂等，主体遵守 Stage::unregister_system。
+    /// 标签/阶段/未知系统/状态前置拒绝不改排序；已注销幂等，主体遵守 SystemStage::unregister_system。
     /// 正常清偿诊断返回 Err 但系统已注销，App 可继续；内部故障/panic 停止，不以 Err 隐藏未清责任。
     /// 不返回 &mut World，不运行维护；Failed 下清理使用 close，不从本入口恢复运行。
     pub fn unregister_system(
@@ -300,14 +320,14 @@ impl App {
         Self::world_mut_inner(self)
     }
     /// 仅 Ready 且 World 静止，内部取得维护排他权，不与运行/维护重叠，不隐式等待。
-    /// 覆盖 App 所有 Stage 状态，每 Stage 保存一次，不因图多次引用重复捕获。
+    /// 覆盖 App 所有 SystemStage 状态，每 SystemStage 保存一次，不因图多次引用重复捕获。
     /// 失败不交付半快照、保持当前状态；实际协调委托 GameRecovery，不另写一套复制逻辑。
     pub fn capture_game(&mut self) -> Result<pi_ecs_schedule::snapshot::GameSnapshot, EcsError> {
         Self::capture_game_inner(self)
     }
     /// snapshot 为兼容历史，可用于兼容的空目标 App，不消耗源。
     /// 内部取得维护排他权；校验/准备失败保留当前状态，开始清旧后失败 App/World 停止。
-    /// 覆盖全部 Stage，委托 GameRecovery；不暴露整个可变 World，不自动重演/渲染。
+    /// 覆盖全部 SystemStage，委托 GameRecovery；不暴露整个可变 World，不自动重演/渲染。
     pub fn restore_game(
         &mut self,
         snapshot: &pi_ecs_schedule::snapshot::GameSnapshot,

@@ -1,0 +1,9 @@
+[package]
+name = "pi_ecs_sim_time"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pi_cancel_timer.workspace = true
+pi_slot_wheel = "0.7"

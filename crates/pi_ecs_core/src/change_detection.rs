@@ -24,7 +24,7 @@ pub struct Mut<'a, T> {
 pub struct ChangeMarker<'a> {
     /// 宿主取 WorldWrite 的固定 tick，系统取 this_run；包装不另分配 tick。
     pub(crate) tick: ChangeTick,
-    /// 本次写目标的 tick 槽；Table/Sparse/Resource/Multi 由 fetch 选择，未追踪为 None。
+    /// 本次写目标的 tick 槽；Table/Independent/Resource/Multi 由 fetch 选择，未追踪为 None。
     pub(crate) target: ChangeTarget<'a>,
 }
 impl ChangeMarker<'_> {
@@ -37,7 +37,7 @@ impl ChangeMarker<'_> {
         self.marker_set_changed_inner(marked)
     }
 }
-/// 本次可写的 tick 槽类别；Component 覆盖 Table 列与稀疏槽，Resource/Multi 使用资源 tick。
+/// 本次可写的 tick 槽类别；Component 覆盖 Table 列与独立存储槽，Resource/Multi 使用资源 tick。
 pub(crate) enum ChangeTarget<'a> {
     /// 组件活值及组件专用需求/通知；无 tick 追踪仍保留本分支，可只登记 Changed 通知。
     Component {
@@ -71,7 +71,7 @@ pub(crate) struct NoticeWrite<'a> {
 }
 impl<T> Mut<'_, T> {
     /// # 用途
-    /// window 为调用方提供的有效观察窗口，满足 last_run <= this_run；首次无下界。
+    /// window 为调用方提供的有效观察窗口，下界不得在本次观察之后；首次观察覆盖仍有效的标记。
     /// 短借 self，经原 marker.target 读取当前 added 槽并按窗口比较，不另建持久 tick 引用。
     /// 组件未启用 added 时 false；资源/多例始终有槽。只读，不标变化、不推进观察点。
     pub fn is_added(&self, window: ChangeWindow) -> bool {

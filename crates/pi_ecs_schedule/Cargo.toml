@@ -12,3 +12,5 @@ pi_ecs_core.workspace = true
 pi_graph_core.workspace = true
 pi_graph_storage.workspace = true
 pi_graph_algo.workspace = true
+behavior_graph = { version = "0.5.13", features = ["single"] }
+scoped-tls-hkt = "0.1.5"

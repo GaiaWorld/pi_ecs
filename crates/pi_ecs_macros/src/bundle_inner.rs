@@ -1,7 +1,6 @@
 //! 类型化派生展开和输入诊断。
 use proc_macro::TokenStream;
-#[path = "derive_path_inner.rs"]
-mod derive_path;
+use crate::derive_path;
 
 #[cfg(test)]
 #[test]

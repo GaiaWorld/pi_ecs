@@ -21,8 +21,6 @@ mod shared_maintenance_compile_checks {
             let mut access = world.write()?;
             let value = access.resource_mut::<T>();
             drop(value);
-            let items = access.multi_resource::<T>();
-            drop(items);
         }
         let removed = world.remove_resource::<T>()?;
         drop(removed);
@@ -62,7 +60,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
     archetype::Archetype,
     component::{ComponentId, ComponentInfo, StoragePolicy},
-    partition::PartitionMove,
     registry::TypeRegistry,
 };
 use pi_ecs_storage::table::TableLayout;
@@ -195,12 +192,10 @@ pub struct World {
     /// 长期登记和缓存的不可伪造来源凭证。
     pub(crate) binding: WorldBinding,
     /// 唯一身份定位入口；同步槽表中统一保存位置与强弱计数。
-    /// 身份表借用不得跨业务析构/用户回调或逃逸到组件结果，不共享转可变 World。
-    pub(crate) entities: crate::entity_store::EntityIdentityStore,
+    /// 位置按单槽一致读取；强弱计数原子更新，回收需要维护阶段独占。
+    pub(crate) entities: crate::entity_store::EntityStore,
     /// 统一类型化命令服务，payload 原地延迟可见，外部入口不提供组件权限。
     pub(crate) commands: pi_ecs_command::command::CommandHub,
-    /// 显式推进的模拟时间，不等于 change_tick。
-    pub(crate) simulation_tick: pi_ecs_command::command::SimulationTick,
     /// 全 World 唯一资源实例。
     pub(crate) resources: crate::resource::ResourceStore,
     /// 每 World 的查询默认来源，独占维护修改，查询仅共享读取。
@@ -214,21 +209,23 @@ pub struct World {
     /// 构造后固定的分区数，默认1；上限为 MAX_PARTITIONS，当前分区编号须小于该值。
     pub(crate) partition_count: usize,
     /// Host-owned nonzero change clock; workers receive ticks before dispatch.
-    pub(crate) change_tick: u32,
+    pub(crate) change_tick: crate::change_detection::ChangeTick,
+    pub(crate) last_tick_maintenance: crate::change_detection::ChangeTick,
+    pub(crate) tick_maintenance_epoch: u64,
     /// Added/Changed/Removed 的可靠多读者通知及历史旧值所有权。
     pub(crate) notifications: crate::notification::Notifications,
     /// 本 World 恢复后递增，所有布局相关派生计划须失效重建。
     pub(crate) layout_epoch: u64,
     /// 本 World 独占的类型、Table 布局及动态原型登记；不与另一 World 共用可变登记状态。
     pub(crate) registry: TypeRegistry,
-    /// 冻结前为 None；全局 Table/稀疏/原型成员准备成功后一次安装。
+    /// 冻结前为 None；全局 Table/独立存储/原型成员准备成功后一次安装。
     pub(crate) storage: Option<pi_ecs_storage::storage::WorldStorage>,
     // 单一内部门禁：Idle 可进入多个宿主只读 pin 或 Running/Maintaining 排他态。
     // pin 存活时拒绝运行、组件写与维护；全部读授权释放后才可转入冲突状态。
     // 子 Schedule 复用根运行授权；完成任务/借用/提交收束后才回 Idle，不可恢复失败进停止态。
-    // 宿主运行后使用具体资源/flush/settle/恢复入口，不返回整个 &mut World，也不共享转可变。
+    // 宿主运行后使用具体资源/flush/compact_storage/恢复入口，不返回整个 &mut World，也不共享转可变。
     // 停止态传播：entity_scope/write/pin/query/try_acquire/insert/change_archetype、
-    // 资源/默认值修改、通知订阅/回收、原型登记、flush/settle/迁区以及阶段运行均不得重新进入。
+    // 资源/默认值修改、通知订阅/回收、原型登记、flush/compact_storage/迁区以及阶段运行均不得重新进入。
     // 各自 Result 入口须在数据访问与时钟分配前返回错误；停止不解释为缺组件/空集合。
     // 允许只读诊断元数据、拥有责任释放和整体关闭清理；禁止新增强/弱责任或重置停止状态。
     // EntityScope 与 WorldWrite 的组件访问先检查本次授权；本地通知失败不能被闭包捕获后解除。
@@ -237,13 +234,29 @@ pub struct World {
     /// 共享授权门禁及停止状态；不授予业务值访问，转换受宿主或根运行协议约束。
     pub(crate) access: AccessState,
 }
-// 依赖 storage 的 RowCell、SparseArray/RawArr 自身 Sync 不变量；运行期协议仍待实现验证。
+// 依赖 storage 的 RowCell、IndependentArray/RawArr 自身 Sync 不变量；运行期协议仍待实现验证。
 const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<World>();
 };
+/// 独占维护的内部退出保护；只借门禁，不借业务字段。
+pub(crate) struct MaintenanceGuard<'a> {
+    pub(crate) access: &'a AccessState,
+    pub(crate) completed: bool,
+    pub(crate) running: bool,
+}
+impl MaintenanceGuard<'_> {
+    pub(crate) fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        self.drop_inner()
+    }
+}
 /// 宿主只读访问授权，不是 std::pin::Pin，也不增加实体强计数；无 Copy/Clone/提前解锁接口。
-/// 可并存多个只读 pin；首版排斥系统运行、组件写、结构修改/销毁/settle/恢复。
+/// 可并存多个只读 pin；首版排斥系统运行、组件写、结构修改/销毁/compact_storage/恢复。
 /// Drop 归还一份授权；forget 只泄漏授权使冲突操作持续拒绝，不得失去旧借用保护。
 pub struct WorldPin<'w> {
     /// World 保活借用，不向调用者暴露未经授权的组件入口；Drop 经 AccessState 归还读计数。
@@ -266,40 +279,13 @@ impl Drop for WorldPin<'_> {
         Self::drop_pin_inner(self)
     }
 }
-/// 宿主独占组件访问，不是整个可变 World；不开放结构维护，无 Copy/Clone/提前解锁。
+/// 宿主独占资源写入，不是整个可变 World；不开放结构维护，无 Copy/Clone/提前解锁。
 /// 与 pin、运行、其他写访问和维护互斥，Drop 释放，forget 只泄漏授权使冲突持续拒绝。
 pub struct WorldWrite<'w> {
     /// 持有从 &mut World 取得的独占借用；普通安全代码直接写，不靠内部可变性。
     pub(crate) world: &'w mut World,
     /// 成功取得写授权后分配的非零时间，全部组件/资源/容器标记共用，不在每项写入时重新分配。
     pub(crate) tick: crate::change_detection::ChangeTick,
-    /// 本次点查已验证的声明；结果独占短借令牌，期间声明不能替换或释放。
-    pub(super) point_declaration: Option<crate::access::AccessDeclaration>,
-}
-impl<'w> WorldWrite<'w> {
-    /// 共享读取借用本访问对象；结果只能绑定本次借用，不能越过 &mut World。
-    pub fn get<C: crate::component::Component>(
-        &self,
-        entity: Entity,
-    ) -> Option<crate::component::ComponentRead<'_, '_, C>> {
-        Self::write_get_inner::<C>(self, entity)
-    }
-    /// 短借用防止冲突结果并存；从独占 World 重借，结果绑定 &mut self。
-    pub fn get_mut<C: crate::component::Component>(
-        &mut self,
-        entity: Entity,
-    ) -> Option<crate::component::ComponentWrite<'_, '_, C>> {
-        Self::write_get_mut_inner::<C>(self, entity)
-    }
-    /// 只准备本实体的组合点查，先检查 Q 内部别名/类型及目标，失败不改值、不创建全局缓存。
-    /// 非法组件访问组合报 InvalidInput；无实体为 NotFound/NoSuchEntity，不匹配为 InvalidInput/NotMatched。
-    /// 已停止的授权报 InvalidState。结果绑定 &mut self；不开放任意结构操作。
-    pub fn query_one_mut<Q: crate::query::QueryData>(
-        &mut self,
-        entity: Entity,
-    ) -> Result<Q::Item<'_, '_>, EcsError> {
-        Self::write_query_one_inner::<Q>(self, entity)
-    }
 }
 impl Drop for WorldWrite<'_> {
     /// 仅释放独占授权，不分配 tick、不延迟标记/发布、不隐式维护；展开亦需释放，致命失败不能解除停止态。
@@ -322,8 +308,18 @@ impl World {
     }
 
     /// # 用途
+    /// 无活值视图且持有独占宿主授权时推进一次变化时钟。
+    /// # Safety
+    /// cell 必须是同源独占来源，维护可重借组件和资源的 tick。
+    pub(crate) unsafe fn advance_scope_tick(
+        cell: crate::unsafe_world_cell::UnsafeWorldCell<'_>,
+    ) -> crate::change_detection::ChangeTick {
+        unsafe { Self::advance_scope_tick_inner(cell) }
+    }
+
+    /// # 用途
     /// 为作用域内 entity 的 C 绑定独占短结果；缺组件不分配 tick，命中分配一次。
-    /// cell 和 location 必须同源；时钟耗尽标停并 panic，结果保留 'w 的身份责任能力。
+    /// cell 和 location 必须同源；结果保留 'w 的身份责任能力。
     /// # Safety
     /// 调用者持 Maintaining，保证 location 当前有效且整个 'a 无冲突槽或结构访问。
     pub(crate) unsafe fn scope_write_component_at<'a, 'w: 'a, C: crate::component::Component>(
@@ -352,6 +348,23 @@ impl World {
     }
 
     /// # 用途
+    /// 使用已经验证的同源计划执行宿主创建；域和值仍逐次校验。
+    /// # Safety
+    /// cell 来自独占 EntityScope，计划与当前 World 及布局代次相符。
+    pub(crate) unsafe fn install_prepared_insert<'w, B, I>(
+        cell: crate::unsafe_world_cell::UnsafeWorldCell<'w>,
+        plan: &crate::insert::InsertPlan<B>,
+        domain: pi_ecs_types::entity::AllocationDomain,
+        values: I,
+    ) -> Result<crate::owned_entity::OwnedEntity<'w>, EcsError>
+    where
+        B: crate::bundle::SystemBundle<Shape = B> + 'static,
+        I: crate::bundle::SystemBundle<Shape = B>,
+    {
+        unsafe { Self::install_prepared_insert_inner(cell, plan, domain, values) }
+    }
+
+    /// # 用途
     /// 对 entity 严格增删组件：values 是新增 Bundle，removed 是待移除编号，均先校验。
     /// 空操作不分配 tick；成功发布一次修改，普通错误保留源实体与原门禁。
     /// # Safety
@@ -375,9 +388,9 @@ impl World {
     /// 在独占实体操作作用域中运行 run；返回 R 不得携带本作用域拥有引用或组件借用。
     /// run 可跨操作保存 OwnedEntity，但组件借用须在下一次冲突操作前结束。
     /// 普通入口错误不调用 run；闭包错误原样返回，已完成操作不回滚；panic 不得捕获后继续使用 World。
-    /// 正常/展开退出释放局部拥有责任和授权；不自动 flush_destruction、settle 或推进模拟时间。
+    /// 正常/展开退出释放局部拥有责任和授权；不自动 flush_destruction、compact_storage 或推进模拟时间。
     /// 仅在 Idle、registry 已冻结且 storage 已安装时执行 run；拒绝不取 tick、不修改状态。
-    /// 入口从宿主独占根派生同源能力，进入 Maintaining 并由私有 EntityScopeSession 管理退出。
+    /// 入口从宿主独占根派生同源能力，进入 Maintaining 并由私有维护守卫 管理退出。
     /// run 返回 Ok/普通 Err 后结束字段借用并归还会话；已停止的状态不得因正常返回恢复 Idle。
     /// panic 展开由外层会话置 Stopped；局部引用只交还责任，不隐式物理销毁，不吞掉 panic。
     /// EntityScope 本身不持有门禁 guard，forget 访问对象不能跳过外层退出保护。
@@ -389,7 +402,7 @@ impl World {
     ) -> Result<R, EcsError> {
         /* 设计已确认：
         只读检查冻结/存储/Idle，失败不执行 run、不分配 tick。
-        建立外层 EntityScopeSession 并进入 Maintaining；门禁字段与业务字段分开借用。
+        建立外层 维护守卫并进入 Maintaining；门禁字段与业务字段分开借用。
         用同源受限能力建立高阶寿命 EntityScope，执行 run；组件短借用不得外逃，拥有责任只在会话内。
         返回 Ok/普通 Err：结束 EntityScope 字段借用，完成会话；保持已停止状态，否则返回 Idle。
         panic 展开：局部拥有责任正常释放，外层会话 Drop 置 Stopped，继续展开，不回滚。
@@ -406,18 +419,18 @@ impl World {
     /// # 用途
     /// 静态独占不替代状态检查：仅 Idle/未关闭且无遗留授权时取得写授权。
     /// Running/Pinning/Maintaining/Stopped/关闭均在数据访问和分配 tick 前拒绝。
-    /// 成功后 checked 分配一次非零 tick；耗尽不交付对象，释放本次授权，不回绕。
-    /// 之后写包装共用该 tick，实际标记才产生变化；展开由原守卫标停，不能恢复运行。
+    /// 成功后分配一次非零 tick，回绕跳过零。
+    /// 之后资源写包装共用该 tick，实际标记才产生变化；展开由原守卫标停，不能恢复运行。
     pub fn write(&mut self) -> Result<WorldWrite<'_>, EcsError> {
         Self::write_inner(self)
     }
-    /// 取得授权后分配一次非零 ChangeTick；耗尽报错并释放本次授权，不返回写对象、不回绕。
-    /// 成功但未修改值可消耗 tick，不产生值变化或通知；普通/内置/资源全部写包装共用该 tick。
+    /// 取得授权后分配一次非零 ChangeTick，回绕跳过零。
+    /// 成功但未修改值可消耗 tick，不产生值变化或通知；资源写包装共用该 tick。
     /// # 用途
     /// 完整复用 World::write 的状态检查与一次 tick 分配；前置拒绝不调用 run。
     /// run 仅短借写对象，R 不得含本次组件引用；正常结束释放授权，panic 标停并原样传播。
     /// Changed 发布失败局部标停，闭包内捕获 panic 后仍拒绝组件与资源访问，退出不恢复 Idle。
-    /// 已发布写入不回滚，不补 finish，不自动 flush/settle。
+    /// 已发布写入不回滚，不补 finish，不自动 flush/compact_storage。
     pub fn write_scope<'w, R>(
         &'w mut self,
         run: impl for<'a> FnOnce(&'a mut WorldWrite<'w>) -> R,
@@ -439,73 +452,50 @@ impl World {
         Self::read_scope_inner(self, run)
     }
     /// 申请拒绝不执行闭包，闭包 panic 展开释放授权；闭包内冲突维护应拒绝，不能提前解锁。
-    /// 增持身份：&mut 独占，计数更新无需原子。
-    pub fn try_acquire(
-        &mut self,
-        entity: Entity,
-    ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
-        Self::try_acquire_inner(self, entity)
-    }
-    /// 未知键/代际失效/PendingDestroy/Dead/计数溢出拒绝，不改变计数、不复活。
-
     // 宿主共享单组件读取迁入 WorldPin::get，不保留脱离读授权的 World::get。
-    // 宿主写点查迁入 WorldWrite，禁止脱离独占组件授权取得写结果。
+    // 宿主实体写入位于 EntityScope，禁止脱离独占组件授权取得写结果。
+    /// # 用途
+    /// 为当前冻结 World 创建可复用的严格增删状态；added 和 removed 是本 World 的组件编号。
+    pub fn alter_state(
+        &self,
+        added: &[ComponentId],
+        removed: &[ComponentId],
+    ) -> Result<crate::alter::AlterState, EcsError> {
+        crate::alter::AlterState::new(self, added, removed)
+    }
+
+    /// # 用途
+    /// 为 B 解析并发布目标原型，返回可在同源 EntityScope 中反复使用的创建计划。
+    /// 仅冻结的 Idle World 可创建计划；不创建实体或推进写 tick。
+    pub fn insert_plan<B: crate::bundle::SystemBundle<Shape = B> + 'static>(
+        &mut self,
+    ) -> Result<crate::insert::InsertPlan<B>, EcsError> {
+        Self::insert_plan_inner(self)
+    }
+
     /// 创建无额外过滤的长期准备态；self 须完成登记，不持有组件引用或隐式注册类型。
     /// 查询组合冲突或未登记类型返回错误；本态只与所属兼容 World 使用。
-    pub fn query<Q: crate::query::QueryData>(
+    pub fn query_state<Q: crate::query::QueryData>(
         &mut self,
     ) -> Result<crate::query::QueryState<Q>, EcsError> {
-        Self::query_inner::<Q>(self)
+        Self::query_state_inner::<Q>(self)
     }
     /// 创建带 F 过滤的长期准备态；要求与 query 相同，不产生实体结果快照。
-    pub fn query_filtered<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
+    pub fn query_state_filtered<Q: crate::query::QueryData, F: crate::query::QueryFilter>(
         &mut self,
     ) -> Result<crate::query::QueryState<Q, F>, EcsError> {
-        Self::query_filtered_inner::<Q, F>(self)
+        Self::query_state_filtered_inner::<Q, F>(self)
     }
-
-    /// # 用途
-    /// 从 values 的完整组件类型集合推导原型并创建实体，不要求调用者预登记原型。
-    /// domain 是出生分区，同时决定初始当前分区；必须小于本 World 的分区数。
-    /// values 为保留具体值/寿命的 Bundle，包含普通叶子及内置输入；所有类型及 Table 已登记冻结。
-    /// 先只读校验类型、域、请求归属及容量边界；非法输入返回错误并释放未安装输入。
-    /// 校验后自动复用或登记原型，按最大覆盖 Table（同分首次登记）确定数据源；
-    /// 自首次原型/物理创建修改起失败 panic，不回滚、不捕获后继续使用 World。
-    /// 成功返回初始 strong=1 的拥有引用；初始分区为 domain，组件 Added/Changed 共用本次 tick。
-    /// 宿主入口仅 Idle 进入 Maintaining，正常退出回 Idle，修改后展开保持 Stopped，不在 Running 内重入。
-    /// 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
-    pub fn insert<B: crate::bundle::Bundle>(
-        &mut self,
-        domain: pi_ecs_types::entity::AllocationDomain,
-        values: B,
-    ) -> Result<crate::owned_entity::OwnedEntity<'_>, EcsError> {
-        /* 设计已确认：
-        读取 B::component_types 并校验 domain、重复、登记和 B::validate 来源；不做值擦除。
-        推导规范组件集合；在排他准备点复用或登记原型，不新增组件/Table。
-        首次创建修改后失败 panic；以 domain 同时分配身份和设置当前分区。
-        安装值与引用责任，发布成员和位置，最后发布 Added/Changed，返回初始拥有引用。
-        */
-        Self::insert_inner(self, domain, values)
-    }
-    /// # 用途
-    /// 从 values 的完整组件类型集合推导原型并创建实体，不要求调用者预登记原型。
-    /// domain 是出生分区，同时决定初始当前分区；必须小于本 World 的分区数。
-    /// values 拥有普通组件与内置请求；所有类型及 Table 必须预先登记并完成冻结。
-    /// 先只读校验类型、域、请求归属及容量边界；非法输入返回错误并释放未安装输入。
-    /// 校验后自动复用或登记原型，按最大覆盖 Table（同分首次登记）确定数据源；
-    /// 自首次原型/物理创建修改起失败 panic，不回滚、不捕获后继续使用 World。
-    /// 成功返回初始 strong=1 的拥有引用；初始分区为 domain，组件 Added/Changed 共用本次 tick。
-    /// 返回值借住本次 World；需保留引用继续修改时使用 World::entity_scope。
 
     /// # 用途
     /// 在已有系统运行结构授权下创建实体；access 是本 Insert 位置的同源叶子，partition 为其固定分区。
     /// ordered_components 是该位置授权的有序完整清单；输入的 Shape 不构成安全证明。
     /// 逐项核对实际输入类型和来源，且只用授权清单计划目标与发布通知；前置拒绝不发布实体。
-    /// 安装及发布顺序复用 World::insert：默认不创建新 Table，直接写空槽，再发布成员、位置和 Added/Changed。
+    /// 安装及发布顺序复用 EntityScope::insert：默认不创建新 Table，直接写空槽，再发布成员、位置和 Added/Changed。
     /// 出生域与初始位置取 partition 的同一编号，tick 使用系统 this_run；不重入 Idle 门禁、不分配新 tick。
     /// 成功返回初始 strong，同系统授权寿命；展开沿已有停止和责任清理规则。
     /// # Safety
-    /// 调用者须持完整目标的排他结构写授权，排除会被表/稀疏值搬移失效的活视图。
+    /// 调用者须持完整目标的排他结构写授权，排除会被表/独立存储值搬移失效的活视图。
     pub(crate) unsafe fn insert_from_system<'w, B: crate::bundle::Bundle>(
         access: &crate::access::RunAccess<'w>,
         partition: pi_ecs_types::entity::PartitionId,
@@ -516,61 +506,11 @@ impl World {
         Self::insert_from_system_inner(access, partition, ordered_components, tick, values)
     }
 
-    /// 交还 forget 转出的外部强引用，不无视其他持有者强制销毁。
-    /// 返回是否触发 strong 归零登记；false 也已释放一份引用，不得重试。
-    /// 归零后禁止增持/升级，仅登记 PendingDestroy；本阶段查询仍可见，flush_destruction 才物理销毁。
-    /// weak 尚存则保留身份槽，销毁收束且 weak=0 才回收，不能立即覆盖 link。
-    /// # Safety
-    /// entity 必须属于本 World，且调用者拥有一份 forget 转出的未释放强引用责任。
-    /// 每份责任只调用一次，复制裸 Entity 不增加责任；重复释放不是幂等操作。
-    pub unsafe fn delete(&mut self, entity: Entity) -> Result<bool, EcsError> {
-        /* 设计流程：
-        中文伪码：
-          校验外部责任，交还一份 strong；非零返回 false。
-          归零禁止增持/升级，登记 PendingDestroy 并返回 true，不隐藏本阶段组件。
-          阶段末或宿主显式 flush_destruction 才收束物理销毁。
-        */
-        Self::delete_inner(self, entity)
-    }
-
     /// # 用途
-    /// 按严格增删修改 entity 的组件组合；目标为（源集合 − removed）∪ added 的类型集合。
-    /// entity 为本 World 活键；added 是类型化 Bundle，新增类型已登记且源中全缺，值直接写槽。
-    /// removed 是本 World 的组件编号切片，必须无重复、全在源中，且与 added 不相交；空增删为无操作。
-    /// 普通输入校验错误在修改前返回，原实体不变；输入被消费，未安装责任正常释放。
-    /// 校验后自动复用/登记目标原型，不要求调用者预登记；不新增组件或 Table。
-    /// 自首次原型/物理创建修改起失败 panic，不回滚；成功返回时新组合与位置已发布。
-    /// 保留共有值及变化 tick；移除值按订阅转交 Removed 或释放，新增/移除共用本次结构 tick。
-    /// 宿主仅 Idle 认领 Maintaining，正常退出回 Idle，修改后展开保持 Stopped。
-    /// 调用前必须结束冲突组件借用；保留拥有引用时从 EntityScope 调用，Running 内使用 QueryAlter 而非重入宿主入口。
-    pub fn change_archetype<B: crate::bundle::Bundle>(
-        &mut self,
-        entity: Entity,
-        added: B,
-        removed: &[ComponentId],
-    ) -> Result<(), EcsError> {
-        /* 设计已确认：
-        校验完整身份和严格增删；空增删返回，不分配 tick、不发通知。
-        计算目标规范集合，排他准备并自动登记缺少的原型。
-        首次修改后失败 panic；按 structural_change::ArchetypeChange 搬共有值和 tick，
-        安装新增责任，转交/释放移除值，发布成员与位置后追加通知；旧 Table 行仅退休。
-        同 Table 保留行，Sparse→Sparse 不搬值，其他来源互转不得丢变化 tick。
-        */
-        Self::change_archetype_inner(self, entity, added, removed)
-    }
-    /// # 用途
-    /// 按严格增删修改 entity 的组件组合；目标为（源集合 − removed）∪ added 的类型集合。
-    /// entity 必须为本 World 的存活完整键；added 拥有新增值/内置请求，类型必须已登记且源中不存在。
-    /// removed 是本 World 的组件编号切片，必须无重复、全在源中，且与 added 不相交；空增删为无操作。
-    /// 普通输入校验错误在修改前返回，原实体不变；输入被消费，未安装责任正常释放。
-    /// 校验后自动复用/登记目标原型，不要求调用者预登记；不新增组件或 Table。
-    /// 自首次原型/物理创建修改起失败 panic，不回滚；成功返回时新组合与位置已发布。
-    /// 保留共有值及变化 tick；移除值按订阅转交 Removed 或释放，新增/移除共用本次结构 tick。
-    /// 调用前必须结束冲突组件借用；保留拥有引用时从 EntityScope 调用。
     /// 在初始化登记阶段显式登记 T 与 storage；不要求 Clone 或 Default。
     /// 同类型同策略返回原 ComponentId，冲突或冻结后登记错误且登记不变。
     /// T 显式实现 Component，框架从 T::Access 生成一致的分类/释放元数据；不构造业务值。
-    /// 不提供 static 类型自动普通组件适配，实际稀疏存储初始化由冻结阶段协调。
+    /// 不提供 static 类型自动普通组件适配，实际独立存储初始化由冻结阶段协调。
     pub fn register_component<T: crate::component::Component>(
         &mut self,
         storage: StoragePolicy,
@@ -579,7 +519,7 @@ impl World {
     }
 
     /// 登记 components 对应的 Table；覆盖数量相同时，首次成功登记者优先。
-    /// 输入必须是本 World 已登记且非显式稀疏的无重复组件；顺序不影响规范布局。
+    /// 输入必须是本 World 已登记且非显式独立存储的无重复组件；顺序不影响规范布局。
     /// 相同集合复用首次编号且不改变顺序；非法集合或冻结后登记错误，现有登记不变。
     /// 每 World 一个零号空 Table，基础身份 variant=0，不声明恢复域。
     pub fn register_table(&mut self, components: &[ComponentId]) -> Result<ArchetypeId, EcsError> {
@@ -589,7 +529,7 @@ impl World {
     /// 完成类型和 Table 登记、同号基础原型及各分区存储初始化；冻结后不再新增类型或布局。
     /// 在系统参数初始化和实体创建之前调用；重复成功冻结无副作用。
     /// 校验或准备失败不冻结，不发布部分可运行状态。
-    /// 顺序：若已安装存储则幂等返回；先按当前登记构建全部 Table/列/稀疏/原型成员，
+    /// 顺序：若已安装存储则幂等返回；先按当前登记构建全部 Table/列/独立存储/原型成员，
     /// 再提交 registry.freeze（失败保持未冻结），最后一次性安装 storage。
     /// 构建失败丢弃局部存储、不修改 registry；提交后发布可运行状态，不回滚。
     /// 分配失败/panic 由分配器或展开直接终止，不暴露半 World。
@@ -660,7 +600,7 @@ impl World {
     /// # 用途
     /// 返回全部已发布完整原型声明，未冻结返回 InvalidState，不含逻辑待建目标。
     /// 供阶段闭包和外部查询准备读取，不访问实体成员，不分配或推进版本。
-    pub fn archetypes(&self) -> Result<&[Archetype], EcsError> {
+    pub fn archetypes(&self) -> Result<crate::archetype::ArchetypeIter<'_>, EcsError> {
         self.archetypes_inner()
     }
     /// 只读取得公共 Table 布局，未知编号返回 None，不暴露分区数据。
@@ -697,29 +637,6 @@ impl World {
         Self::locate_inner(self, entity)
     }
 
-    /// # 用途
-    /// 宿主静止点执行单个纯迁区请求；组件全局不动，只提交 EntityLocation.partition。
-    /// self 必须已冻结且为 Idle，无活宿主授权、查询结果或存储视图；&mut World 不代替状态检查。
-    /// Running/Stopped/Closing/Closed 拒绝；系统不能重入本入口，首轮不提供系统内迁区能力。
-    /// request.entity 必须属于本 World、完整身份有效且位置非 Null；strong 必须大于零。
-    /// request.target 必须小于本 World 固定 partition_count；出生域、完整键与计数保持。
-    /// 在全部前提检查后，同区请求幂等返回，不改任何位置或分配 tick。
-    /// 所有值及 added/changed tick 保持，不认领/搬移/移除物理行，不登记 settle 工作。
-    /// 当前查询与排序均不按分区收窄，首轮没有额外“分区系统实体集合”需要同步。
-    /// 后续宿主 locate/查询观察新分区；不发 Added/Removed/Changed，不触发自动判区插件。
-    /// # Errors
-    /// 状态、授权、身份/strong 或目标检查失败返回分类错误，保留完整原状态。
-    /// Idle 认领 Maintaining 后经 EntityStore::relocate 更新位置，正常回 Idle；
-    /// 提交前普通错误释放门禁并回 Idle，提交中意外展开标 Stopped，不宣称事务回滚。
-    pub fn move_partition(&mut self, request: PartitionMove) -> Result<(), EcsError> {
-        /* 设计已确认：
-        检查冻结、Idle 与无活授权，认领 Maintaining；校验完整身份、非 Null、strong>0 与目标范围。
-        全部校验后同区直接释放门禁返回；否则复制当前位置，仅改 partition。
-        通过 EntityStore::relocate 提交位置，不触碰物理行、tick 或通知；释放门禁回 Idle。
-        普通失败保留原位置并回 Idle；提交期展开标 Stopped，不能从 Running 重入。
-        */
-        Self::move_partition_inner(self, request)
-    }
     /// 回收通知系统中已无读者借用且通过最小游标的 Removed 旧值；统一经 release_value 选择特殊释放。
     /// 调用者须处于无通知批次/旧值借用的收束点；普通 Added/Changed 头不在此释放。
     /// 仅宿主 Idle 进入 Maintaining，成功回 Idle，异常标停；不在 Running 内嵌套调用。
@@ -733,28 +650,36 @@ impl World {
     /// self 必须处于无其他线程、查询、组件引用或存储视图访问的独占同步点。
     /// 整理本身不改变实体身份和逻辑组件集合，不伪造 Added/Removed/Changed。
     /// 成功后待整理行已处理，所有存活实体指向正确的当前分区、Table 和行。
-    /// settle 负责物理填洞及位置修复，不作为结构修改首次可见的发布点。
+    /// compact_storage 负责物理填洞及位置修复，不作为结构修改首次可见的发布点。
     /// 已移出或已析构的值不得再次析构；移除值的处理在对应修改提交路径完成。
     /// 按 ArchetypeId 升序处理；同 Table 用尾部存活行填前方洞，全部列共用动作表。
     /// 每次移动修复对应来源域的位置，之后按新长度合并 pi_arr 桶并重置认领/发布长度。
     /// 无待移除行时仍可合并扩展桶；重复调用不产生逻辑状态变化。
     /// Table 整理须同步修正原型成员的 table_row；原型成员填洞须修正 EntityLocation::archetype_row。
-    /// SparseSet 不参与阶段末整理；其 remove 只返回 OwningPtr，不搬动其他实体。
+    /// IndependentStore 不参与阶段末整理；其 remove 只返回 OwningPtr，不搬动其他实体。
     /// 整理前准备动作表和所需空间；开始搬行后失败直接 panic，不回滚。
     /// 当前公开入口仅宿主 Idle 认领 Maintaining，正常返回回 Idle，搬行后展开保持 Stopped。
     /// 调度不得在 Running 内直接重入此宿主入口；需要运行内整理时另有显式设计后才提供能力。
     /// 不随每个 Stage 自动执行，避免隐式搬行。
-    /// 委托 WorldStorage::settle，接收 SettledLocation 后经身份表无分配修正全部位置；
+    /// 委托 WorldStorage::compact，接收 CompactedLocation 后经身份表无分配修正全部位置；
     /// 应用时保留当前分区，交接完成前不可返回 Idle 或恢复业务读取，失败保持 Stopped。
-    pub fn settle(&mut self) -> Result<(), EcsError> {
+    pub fn compact_storage(&mut self) -> Result<(), EcsError> {
         /* 设计已确认：沿用 pi_world 的阶段末整理，先准备动作表再执行。
         中文伪码：
-          在独占同步点处理待移除行；不对纯迁区的共享稀疏值执行操作。
+          在独占同步点处理待移除行；不对纯迁区的共享独立存储值执行操作。
           按区号和 ArchetypeId 升序生成尾部存活行到前洞的动作表；全部列应用同表。
           更新行标记和各来源域的位置；无活值区截尾，按新长度合并 pi_arr 桶。
           清理待整理记录并重置认领/发布长度；中途失败直接 panic，不恢复或继续使用 World。
-          整理原型成员并修正 archetype_row；不调用 SparseSet 整理。
+          整理原型成员并修正 archetype_row；不调用 IndependentStore 整理。
         */
-        Self::settle_inner(self)
+        Self::compact_storage_inner(self)
+    }
+}
+
+impl World {
+    /// # 用途
+    /// 返回刻度清扫代次，供调度器判断长时间未运行的游标是否已过期。
+    pub fn tick_maintenance_epoch(&self) -> u64 {
+        self.tick_maintenance_epoch
     }
 }

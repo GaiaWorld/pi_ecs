@@ -179,7 +179,7 @@ fn completion_sent_during_frame_waits_for_a_non_yielding_inter_frame_round() {
         executor::{ExecutionMode, Executor},
         inter_frame::{FrameBudget, ReadyRun},
         schedule::Schedule,
-        stage::{Stage, StageId},
+        stage::{SystemStage, StageId},
         system::SystemId,
         system_builder::SystemBuilder,
     };
@@ -213,7 +213,7 @@ fn completion_sent_during_frame_waits_for_a_non_yielding_inter_frame_round() {
     let executor = schedule
         .add_executor(Executor::new(ExecutionMode::Serial).unwrap())
         .unwrap();
-    let mut stage = Stage::new(StageId(1), executor);
+    let mut stage = SystemStage::new(StageId(1), executor);
     let seen = consumed.clone();
     stage
         .add_system(
