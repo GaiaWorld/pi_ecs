@@ -180,12 +180,19 @@ impl StageConfig<'_> {
         self.stage.after(system, predecessor);
     }
     /// # 用途
-    /// 在原阶段中追加普通系统。
-    pub fn add_system<S: crate::stage::StageSystemBound + 'static>(
+    /// 将 system（函数、带配置构建器或既有实例）追加到原阶段。
+    /// 身份分配、稳定槽位与拒绝归还遵循 SystemStage::add_system。
+    pub fn add_system<S: crate::stage::StageSystemSource<M>, M>(
         &mut self,
         system: S,
     ) -> Result<usize, crate::stage::InstallError<S>> {
         self.stage.add_system(system)
+    }
+    /// # 用途
+    /// 返回 slot 对应的历史系统身份，越界返回 None，注销空槽仍可查询。
+    /// App 宿主可在配置借用内记录此 ID，再用宿主注销入口；此视图只读查询身份。
+    pub fn system_id_at(&self, slot: usize) -> Option<crate::system::SystemId> {
+        self.stage.system_id_at(slot)
     }
     /// # 用途
     /// 安装阶段入口图；拒绝时连同错误归还原图。

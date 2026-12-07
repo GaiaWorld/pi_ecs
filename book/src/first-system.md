@@ -13,7 +13,6 @@ use pi_ecs::{
     app::defaults::{Main, POST_UPDATE, PRE_UPDATE, UPDATE},
     core::query_filter::With,
     prelude::*,
-    schedule::{system::SystemId, system_builder::SystemBuilder},
 };
 
 #[derive(Component)]
@@ -49,16 +48,16 @@ fn main() -> Result<(), EcsError> {
     {
         let mut schedule = app.schedule_mut(main)?;
         schedule.stage_mut(PRE_UPDATE)?
-            .add_system(SystemBuilder::new(hello).build(SystemId(3))?)
+            .add_system(hello)
             .map_err(|e| e.error)?;
         schedule.stage_mut(PRE_UPDATE)?
-            .add_system(SystemBuilder::new(spawn).build(SystemId(0))?)
+            .add_system(spawn)
             .map_err(|e| e.error)?;
         schedule.stage_mut(UPDATE)?
-            .add_system(SystemBuilder::new(update).build(SystemId(1))?)
+            .add_system(update)
             .map_err(|e| e.error)?;
         schedule.stage_mut(POST_UPDATE)?
-            .add_system(SystemBuilder::new(report).build(SystemId(2))?)
+            .add_system(report)
             .map_err(|e| e.error)?;
     }
     app.finish()?;
@@ -67,7 +66,7 @@ fn main() -> Result<(), EcsError> {
 }
 ~~~
 
-`SystemBuilder` 从函数签名获得系统参数的访问声明。`&'static mut Position` 是查询描述中的类型；取出的引用只活在本次借用内。`run(main)` 只推进一次，依次打印 `系统已启动` 和 `位置：[5]`。
+`add_system` 从函数签名获得系统参数的访问声明，并由阶段自动分配系统 ID。`&'static mut Position` 是查询描述中的类型；取出的引用只活在本次借用内。`run(main)` 只推进一次，依次打印 `系统已启动` 和 `位置：[5]`。
 
 ## 继续阅读
 

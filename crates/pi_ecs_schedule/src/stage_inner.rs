@@ -3,10 +3,15 @@
 mod configuration_tests {
     use crate::{
         executor::ExecutorId,
+        local::Local,
         stage::{StageId, SystemStage},
-        system::SystemId,
+        system::{System, SystemFunction, SystemId, SystemPorts},
         system_builder::SystemBuilder,
+        system_param::ParamRegistration,
     };
+    use pi_ecs_core::world::World;
+    use pi_ecs_types::error::ErrorKind;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     // Seam: 执行器通过 StageSystem::system_mut 借用活动实例，注销空槽不可派发。
     #[test]
     fn configuration_stage_active_slot_borrow_skips_empty_slot() {
@@ -40,17 +45,146 @@ mod configuration_tests {
         stage.systems[0].id = SystemId(13);
         assert!(stage.validate_configuration().is_err());
     }
+
+    #[test]
+    fn auto_registration_commits_only_after_user_hooks_and_never_wraps() {
+        struct PortPanic;
+        impl SystemFunction<()> for PortPanic {
+            type Param = ();
+
+            fn call<'run>(&mut self, _: ()) {}
+
+            fn ports(&self) -> SystemPorts {
+                panic!("port hook");
+            }
+        }
+        struct DefaultPanic;
+        impl Default for DefaultPanic {
+            fn default() -> Self {
+                panic!("default hook");
+            }
+        }
+
+        let mut stage = SystemStage::new(StageId(4), ExecutorId(0));
+        stage.next_auto_system_id = Some(0);
+        let mut world = World::new().unwrap();
+        world.finish_registration().unwrap();
+        world
+            .schedule_scope(|world| stage.prepare(world).map(drop))
+            .unwrap();
+        let snapshot = stage.ordering_snapshot.unwrap();
+        let ports = catch_unwind(AssertUnwindSafe(|| stage.add_system(PortPanic))).unwrap_err();
+        assert_eq!(ports.downcast_ref::<&str>(), Some(&"port hook"));
+        let default = catch_unwind(AssertUnwindSafe(|| {
+            stage.add_system(|_: Local<'_, DefaultPanic>| {})
+        }))
+        .unwrap_err();
+        assert_eq!(default.downcast_ref::<&str>(), Some(&"default hook"));
+        assert!(stage.systems.is_empty());
+        assert_eq!(stage.next_auto_system_id, Some(0));
+        assert_eq!(stage.ordering_snapshot, Some(snapshot));
+        assert!(stage.ordering.is_some());
+
+        assert_eq!(stage.add_system(|| {}).unwrap(), 0);
+        assert_eq!(stage.system_id_at(0), Some(SystemId(0)));
+        assert_eq!(stage.next_auto_system_id, None);
+        assert!(stage.ordering_snapshot.is_none());
+        assert!(stage.ordering.is_none());
+        world
+            .schedule_scope(|world| stage.prepare(world).map(drop))
+            .unwrap();
+        let snapshot = stage.ordering_snapshot.unwrap();
+        let rejected = stage.add_system(|_: Local<'_, DefaultPanic>| {}).unwrap_err();
+        assert_eq!(
+            *rejected.error.current_context(),
+            ErrorKind::ResourceExhausted
+        );
+        assert_eq!(stage.next_auto_system_id, None);
+        assert_eq!(stage.system_id_at(1), None);
+        assert_eq!(stage.ordering_snapshot, Some(snapshot));
+        assert!(stage.ordering.is_some());
+        stage.unregister(&mut world).unwrap();
+        world.close().unwrap();
+    }
+
+    #[test]
+    fn registration_returns_initialized_instance_without_consuming_its_state() {
+        let mut world = World::new().unwrap();
+        world.finish_registration().unwrap();
+        let mut existing = SystemBuilder::new(|| {}).build(SystemId(11)).unwrap();
+        world
+            .schedule_scope(|world| {
+                world.parameter_registration_scope(|access| {
+                    existing.initialize(&mut ParamRegistration::new(access))
+                })
+            })
+            .unwrap();
+
+        let mut stage = SystemStage::new(StageId(4), ExecutorId(0));
+        let mut rejected = stage.add_system(existing).unwrap_err();
+        assert_eq!(*rejected.error.current_context(), ErrorKind::InvalidState);
+        assert_eq!(rejected.value.id(), SystemId(11));
+        assert!(!rejected.value.is_uninitialized());
+        assert!(stage.systems.is_empty());
+        world
+            .parameter_unregistration_scope(|access| {
+                rejected.value.unregister(&mut ParamRegistration::new(access))
+            })
+            .unwrap();
+        world.close().unwrap();
+    }
 }
 
 use crate::{
     executor::{Executor, ExecutorId},
-    stage::{PreparedStage, StageId, SystemStage},
+    stage::{InstallError, PreparedStage, StageId, StageSystemBound, SystemStage},
     stage_plan::StagePlan,
-    system_param::ParamRegistration,
+    system::{FunctionSystem, SystemFunction, SystemId, SystemInputKind, SystemPorts},
+    system_builder::SystemBuilder,
+    system_param::{ParamRegistration, SystemParam},
 };
 use pi_ecs_core::world::WorldRef;
-use pi_ecs_types::error::EcsError;
+use pi_ecs_types::error::{classified_error, EcsError, ErrorKind};
+
+impl<S: StageSystemBound + 'static> super::system_source::Sealed<super::ExistingSystem> for S {
+    fn install(self, stage: &mut SystemStage) -> Result<usize, InstallError<Self>> {
+        SystemStage::add_system_slot(stage, self, false)
+    }
+}
+
+impl<F, M> super::system_source::Sealed<super::DefaultSystem<M>> for F
+where
+    F: SystemFunction<M> + 'static,
+    <F::Param as SystemParam>::Config: Default,
+    FunctionSystem<F, F::Param, M>: StageSystemBound + 'static,
+{
+    fn install(self, stage: &mut SystemStage) -> Result<usize, InstallError<Self>> {
+        stage.add_auto_system_slot(
+            self,
+            <F as SystemFunction<M>>::ports,
+            |function, id, ports| SystemBuilder::<F, M>::new(function).build_with_ports(id, ports),
+        )
+    }
+}
+
+impl<F, M> super::system_source::Sealed<super::ConfiguredSystem<M>> for SystemBuilder<F, M>
+where
+    F: SystemFunction<M> + 'static,
+    FunctionSystem<F, F::Param, M>: StageSystemBound + 'static,
+{
+    fn install(self, stage: &mut SystemStage) -> Result<usize, InstallError<Self>> {
+        stage.add_auto_system_slot(
+            self,
+            |builder| <F as SystemFunction<M>>::ports(&builder.function),
+            Self::build_with_ports,
+        )
+    }
+}
 impl SystemStage {
+    pub(super) fn system_id_at_inner(&self, slot: usize) -> Option<SystemId> {
+        self.systems.get(slot).map(|entry| entry.id)
+    }
+
     pub(super) fn set_write_policy_inner(&mut self, policy: crate::stage::StageWritePolicy) {
         if self.write_policy != policy {
             self.write_policy = policy;
@@ -65,6 +199,7 @@ impl SystemStage {
             executor,
             write_policy: crate::stage::StageWritePolicy::default(),
             systems: Vec::new(),
+            next_auto_system_id: Some(u64::MAX),
             entry_flow: None,
             graph: None,
             composition: Default::default(),
@@ -116,64 +251,127 @@ impl SystemStage {
         }
         Ok(())
     }
-    pub(crate) fn add_system_inner<S: crate::stage::StageSystemBound + 'static>(
+    pub(super) fn add_system_inner<S: crate::stage::StageSystemSource<M>, M>(
         stage: &mut SystemStage,
         system: S,
     ) -> Result<usize, crate::stage::InstallError<S>> {
-        Self::add_system_slot(stage, system, false)
+        system.install(stage)
     }
 
-    pub(crate) fn add_system_slot<S: crate::stage::StageSystemBound + 'static>(
+    pub(crate) fn add_system_slot<S: StageSystemBound + 'static>(
         stage: &mut SystemStage,
         system: S,
         condition: bool,
-    ) -> Result<usize, crate::stage::InstallError<S>> {
-        use crate::stage::InstallError;
-        if stage.graph.is_some() {
+    ) -> Result<usize, InstallError<S>> {
+        if let Err(error) = stage.check_slot_mode() {
             return Err(InstallError {
-                error: pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::Unsupported,
-                    "register graph systems through graph_config",
-                ),
+                error,
                 value: system,
             });
         }
         if !system.is_uninitialized() {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::InvalidState,
-                    "只接管未初始化系统",
-                ),
+                error: classified_error(ErrorKind::InvalidState, "只接管未初始化系统"),
             });
         }
         let id = system.id();
-        let ports = system.ports();
-        let ordinary = !(ports.requires_flow
-            || ports.output.is_some()
-            || ports.input != crate::system::SystemInputKind::Unit);
-        if !(if condition {
-            crate::stage_compose::is_condition(&system)
+        let ports_check = if condition {
+            if crate::stage_compose::is_condition(&system) {
+                Ok(())
+            } else {
+                Err(Self::slot_ports_error())
+            }
         } else {
-            ordinary
-        }) {
+            Self::check_ordinary_ports(system.ports())
+        };
+        if let Err(error) = ports_check {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::InvalidInput,
-                    "带端口的系统须登记到阶段入口图或帧间图",
-                ),
+                error,
             });
         }
-        if stage.systems.iter().any(|slot| slot.id == id) {
+        if stage.has_system_history(id) {
             return Err(InstallError {
                 value: system,
-                error: pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::AlreadyExists,
-                    "系统历史身份重复",
-                ),
+                error: classified_error(ErrorKind::AlreadyExists, "系统历史身份重复"),
             });
         }
+        Ok(Self::append_system_slot(stage, id, system))
+    }
+
+    fn add_auto_system_slot<S, T: StageSystemBound + 'static>(
+        &mut self,
+        source: S,
+        read_ports: impl FnOnce(&S) -> SystemPorts,
+        build: impl FnOnce(S, SystemId, SystemPorts) -> T,
+    ) -> Result<usize, InstallError<S>> {
+        let preflight = (|| {
+            self.check_slot_mode()?;
+            let ports = read_ports(&source);
+            Self::check_ordinary_ports(ports)?;
+            let id = self.auto_system_id_candidate()?;
+            Ok((id, ports))
+        })();
+        let (id, ports) = match preflight {
+            Ok(checked) => checked,
+            Err(error) => return Err(InstallError { value: source, error }),
+        };
+        // 默认配置可能展开；构建完成之前不改阶段，也不推进编号。
+        let system = build(source, id, ports);
+        let slot = Self::append_system_slot(self, id, system);
+        self.next_auto_system_id = id.0.checked_sub(1);
+        Ok(slot)
+    }
+
+    fn check_slot_mode(&self) -> Result<(), EcsError> {
+        if self.graph.is_some() {
+            return Err(classified_error(
+                ErrorKind::Unsupported,
+                "register graph systems through graph_config",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_ordinary_ports(ports: SystemPorts) -> Result<(), EcsError> {
+        if ports.requires_flow || ports.output.is_some() || ports.input != SystemInputKind::Unit {
+            return Err(Self::slot_ports_error());
+        }
+        Ok(())
+    }
+
+    fn slot_ports_error() -> EcsError {
+        classified_error(
+            ErrorKind::InvalidInput,
+            "带端口的系统须登记到阶段入口图或帧间图",
+        )
+    }
+
+    fn has_system_history(&self, id: SystemId) -> bool {
+        self.systems.iter().any(|slot| slot.id == id)
+    }
+
+    fn auto_system_id_candidate(&self) -> Result<SystemId, EcsError> {
+        let mut candidate = self.next_auto_system_id;
+        while let Some(number) = candidate {
+            let id = SystemId(number);
+            if !self.has_system_history(id) {
+                return Ok(id);
+            }
+            candidate = number.checked_sub(1);
+        }
+        Err(classified_error(
+            ErrorKind::ResourceExhausted,
+            "自动系统编号耗尽",
+        ))
+    }
+
+    fn append_system_slot<S: StageSystemBound + 'static>(
+        stage: &mut SystemStage,
+        id: SystemId,
+        system: S,
+    ) -> usize {
         let index = stage.systems.len();
         stage.systems.push(crate::stage::StageSystem {
             id,
@@ -182,7 +380,7 @@ impl SystemStage {
         });
         stage.ordering = None;
         stage.ordering_snapshot = None;
-        Ok(index)
+        index
     }
 }
 impl<T> crate::stage::InstallError<T> {

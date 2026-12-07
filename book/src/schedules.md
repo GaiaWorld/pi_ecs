@@ -18,8 +18,6 @@ use pi_ecs::{
     schedule::{
         executor::{ExecutionMode, Executor},
         resource_param::ResMut,
-        system::SystemId,
-        system_builder::SystemBuilder,
     },
 };
 
@@ -37,7 +35,7 @@ fn main() -> Result<(), EcsError> {
     let mut schedule = Schedule::new();
     let executor = schedule.add_executor(Executor::new(ExecutionMode::Serial)?)?;
     let mut stage = SystemStage::new(StageId(0), executor);
-    stage.add_system(SystemBuilder::new(increment).build(SystemId(0))?)
+    stage.add_system(increment)
         .map_err(|e| e.error)?;
     schedule.add_stage(stage).map_err(|e| e.error)?;
     schedule.run(&mut world)?;
@@ -47,7 +45,7 @@ fn main() -> Result<(), EcsError> {
 }
 ~~~
 
-程序会确认一轮之后计数为 1，然后正常退出。
+程序会确认一轮之后计数为 1，然后正常退出。`add_system` 返回的槽位可直接用来排序。若宿主稍后只想注销这一个系统，可在阶段或配置视图上用 `system_id_at(slot)` 找到其 ID，再调用宿主的 `unregister_system`。
 
 ## 阶段内发生什么
 

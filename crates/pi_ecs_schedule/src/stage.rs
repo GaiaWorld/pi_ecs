@@ -169,6 +169,9 @@ pub struct SystemStage {
     pub(crate) write_policy: StageWritePolicy,
     /// 系统槽按登记顺序排列；下标即执行计划中的系统序号，运行期不重排或移除。
     pub(crate) systems: Vec<StageSystem>,
+    /// # 用途
+    /// 自动登记从此候选向下找历史未用编号；None 表示已耗尽，拒绝时不推进。
+    next_auto_system_id: Option<u64>,
     /// 本阶段专用数据流：每次进入先派发，不与其他阶段或帧间图匹配。
     pub(crate) entry_flow: Option<crate::inter_frame::SystemFlow>,
     /// # 用途
@@ -188,6 +191,47 @@ pub(crate) type SystemObject = Box<dyn System>;
 /// 单线程构建不附加 Send；并行与否由阶段准备的计划决定。
 pub trait StageSystemBound: System {}
 impl<T: System> StageSystemBound for T {}
+
+/// # 用途
+/// 普通阶段可接管的输入。M 区分实例、默认配置函数及已配置构建器，由编译器推导。
+pub trait StageSystemSource<M>: system_source::Sealed<M> {}
+
+impl<S: system_source::Sealed<M>, M> StageSystemSource<M> for S {}
+
+/// # 用途
+/// 携带既有 SystemId 的系统实例登记标记；调用侧自动推导。
+#[doc(hidden)]
+pub struct ExistingSystem;
+
+/// # 用途
+/// 使用默认配置的函数登记标记；调用侧自动推导 M。
+#[doc(hidden)]
+pub struct DefaultSystem<M>(
+    /// # 用途
+    /// 仅携带函数签名，不拥有值。
+    std::marker::PhantomData<fn() -> M>,
+);
+
+/// # 用途
+/// 已配置的构建器登记标记；调用侧自动推导 M。
+#[doc(hidden)]
+pub struct ConfiguredSystem<M>(
+    /// # 用途
+    /// 仅携带函数签名，不拥有值。
+    std::marker::PhantomData<fn() -> M>,
+);
+
+mod system_source {
+    use super::{InstallError, SystemStage};
+
+    /// # 用途
+    /// 按输入类别实现同一个普通登记流程，外部不能扩展登记路径。
+    pub trait Sealed<M>: Sized {
+        /// # 用途
+        /// self 是待接管输入，stage 是静止阶段。成功返回稳定槽位；拒绝归还 self。
+        fn install(self, stage: &mut SystemStage) -> Result<usize, InstallError<Self>>;
+    }
+}
 /// 阶段内一个系统槽：实例及最近一次准备的展开权限。
 pub(crate) struct StageSystem {
     /// 本阶段已使用身份；注销后仍保留，不允许重新登记同一身份。
@@ -338,6 +382,12 @@ impl SystemStage {
         self.unregister_system_inner(id, world)
     }
     /// # 用途
+    /// 返回 slot 对应的历史身份，供宿主调用 unregister_system；注销空槽仍返回原 ID，越界返回 None。
+    /// 只读，不提供图节点身份，不验证 World，也不改变组合引用；注销仍按原入口校验。
+    pub fn system_id_at(&self, slot: usize) -> Option<crate::system::SystemId> {
+        self.system_id_at_inner(slot)
+    }
+    /// # 用途
     /// 静止点注销全部系统，按登记顺序清偿；world 是原绑定 World，Idle/Stopped 且无活参数。
     /// 先通过 SystemFlow::close 清偿入口图，仅在图达到 Closed 时解除关联。图的清偿作用域负责展开标停。
     /// 图返回正常诊断时也继续注销普通系统，按清偿顺序返回首个诊断。
@@ -351,17 +401,23 @@ impl SystemStage {
     pub fn new(id: StageId, executor: ExecutorId) -> Self {
         Self::new_inner(id, executor)
     }
-    /// system 按登记顺序追加到本阶段，返回稳定槽位下标，不初始化或访问 World。
-    /// 只接收未初始化的实例；拒绝返回 InstallError，原实例及其清偿责任不转移。
-    /// 是否实际并行由阶段准备基于真实原型与 Alter 目标计算的计划决定，不在此登记。
-    /// 系统身份曾在本阶段使用（包括已注销）即返回错误且不加入；只追加，不复用空槽或热替换。
-    /// 登记成功撤销排序缓存，前置拒绝不改变缓存；宿主仅在两次运行之间调用，不提供运行中请求队列。
-    /// 注销由 SystemStage 在静止点管理，先撤销缓存再消费状态；正常诊断也代表状态已消费。
-    /// 注销槽仍占位但不再参与准备/排序/运行。
-    pub fn add_system<S: StageSystemBound + 'static>(
+    /// # 用途
+    /// system 可为默认配置的函数/闭包、已配置的 SystemBuilder 或未初始化的普通系统实例。
+    /// 仅于阶段静止时追加，成功返回稳定槽位，可用于 before/after；不访问 World 或运行函数。
+    /// 函数和构建器自动分配阶段内 ID；已构建实例保留 ID，历史 ID 与槽位在注销后仍不复用。
+    /// 拒绝归还原输入，不构造默认配置，不占编号或槽位，不撤销排序缓存；成功才撤销缓存。
+    /// 输入、参数描述、拥有型配置与签名标记必须满足存入阶段的静态寿命。
+    /// 图阶段返回 Unsupported；已构建实例不是未初始化状态时返回 InvalidState。
+    /// 非普通端口返回 InvalidInput；已构建实例的历史 ID 冲突返回 AlreadyExists；
+    /// 自动来源没有可用编号时返回 ResourceExhausted。按此顺序检查适用项。
+    /// 端口声明与 Default 的 panic 原样传播，未提交阶段状态，不以 InstallError 归还输入。
+    pub fn add_system<S: StageSystemSource<M>, M>(
         &mut self,
         system: S,
     ) -> Result<usize, InstallError<S>> {
+        // 设计已确认：自动来源先拒绝图阶段，再读取一次端口、拒绝非普通端口，再只读选 ID；
+        // 任一 Err 都归还原输入。校验完成才创建默认配置/消费原输入，以同一端口值构造实例，
+        // 经 append_system_slot 追加并失效两项缓存，之后才推进编号游标。预构建实例保留原检查并共用追加。
         Self::add_system_inner(self, system)
     }
     /// # 用途

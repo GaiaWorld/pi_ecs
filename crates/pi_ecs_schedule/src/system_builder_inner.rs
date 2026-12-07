@@ -259,20 +259,29 @@ impl<F: SystemFunction<M>, M> SystemBuilder<F, M> {
     }
 }
 impl<F: SystemFunction<M>, M> SystemBuilder<F, M> {
-    pub(super) fn build_inner(
+    pub(super) fn build_with_ports_inner(
         self,
-        _id: SystemId,
-    ) -> Result<FunctionSystem<F, F::Param, M>, EcsError> {
-        Ok(FunctionSystem {
-            ports: self.function.ports(),
+        id: SystemId,
+        ports: crate::system::SystemPorts,
+    ) -> FunctionSystem<F, F::Param, M> {
+        FunctionSystem {
+            ports,
             matched_revision: None,
             prepared_access: None,
             signature: std::marker::PhantomData,
-            id: _id,
+            id,
             function: self.function,
             state: crate::system::FunctionSystemState::Uninitialized(self.config),
             last_run: None,
             last_run_maintenance_epoch: 0,
-        })
+        }
+    }
+
+    pub(super) fn build_inner(
+        self,
+        id: SystemId,
+    ) -> Result<FunctionSystem<F, F::Param, M>, EcsError> {
+        let ports = self.function.ports();
+        Ok(self.build_with_ports(id, ports))
     }
 }

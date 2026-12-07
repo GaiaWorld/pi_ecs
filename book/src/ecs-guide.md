@@ -16,8 +16,6 @@ use pi_ecs::{
     schedule::{
         local::Local,
         resource_param::{Res, ResMut},
-        system::SystemId,
-        system_builder::SystemBuilder,
     },
 };
 
@@ -74,15 +72,15 @@ fn main() -> Result<(), EcsError> {
     let startup = ScheduleLabel::of::<Startup>();
     let main = ScheduleLabel::of::<Main>();
     app.schedule_mut(startup)?.stage_mut(STARTUP)?
-        .add_system(SystemBuilder::new(seed_active).build(SystemId(0))?).map_err(|e| e.error)?;
+        .add_system(seed_active).map_err(|e| e.error)?;
     app.schedule_mut(startup)?.stage_mut(STARTUP)?
-        .add_system(SystemBuilder::new(seed_reserve).build(SystemId(4))?).map_err(|e| e.error)?;
+        .add_system(seed_reserve).map_err(|e| e.error)?;
     let mut schedule = app.schedule_mut(main)?;
     schedule.stage_mut(UPDATE)?
-        .add_system(SystemBuilder::new(award).build(SystemId(1))?).map_err(|e| e.error)?;
+        .add_system(award).map_err(|e| e.error)?;
     let mut post = schedule.stage_mut(POST_UPDATE)?;
-    let tally = post.add_system(SystemBuilder::new(tally).build(SystemId(2))?).map_err(|e| e.error)?;
-    let announce = post.add_system(SystemBuilder::new(announce).build(SystemId(3))?).map_err(|e| e.error)?;
+    let tally = post.add_system(tally).map_err(|e| e.error)?;
+    let announce = post.add_system(announce).map_err(|e| e.error)?;
     post.before(tally, announce);
     app.finish()?;
     app.insert_resource(Total(0))?;
@@ -96,7 +94,7 @@ fn main() -> Result<(), EcsError> {
 
 打印 `总分：1` 与 `总分：3`。同一 POST_UPDATE 用 `before` 明确规定汇总先于输出；更新与汇总之间的业务顺序由两个阶段保证。
 
-`ActiveScores` 为过滤条件取了一个名字。`Award` 把可写查询和记住回合号的 `Local` 组合为一个参数，`SystemBuilder::new(award)` 使用两个字段的默认配置。
+`ActiveScores` 为过滤条件取了一个名字。`Award` 把可写查询和记住回合号的 `Local` 组合为一个参数，`add_system(award)` 使用两个字段的默认配置。
 
 ## 把 Bevy 示例扩展到本程序
 

@@ -104,4 +104,13 @@ impl<F: SystemFunction<Marker>, Marker> SystemBuilder<F, Marker> {
     pub fn build(self, id: SystemId) -> Result<FunctionSystem<F, F::Param, Marker>, EcsError> {
         self.build_inner(id)
     }
+    /// # 用途
+    /// 使用阶段已校验的 id 与 ports 构造未初始化实例；不再次读取端口或接触 World。
+    pub(crate) fn build_with_ports(
+        self,
+        id: SystemId,
+        ports: crate::system::SystemPorts,
+    ) -> FunctionSystem<F, F::Param, Marker> {
+        self.build_with_ports_inner(id, ports)
+    }
 }

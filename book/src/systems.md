@@ -4,8 +4,8 @@
 
 ## 怎么用
 
-- 用 `SystemBuilder::new(function).build(SystemId(...))` 构建实例，再交给 `SystemStage::add_system`。
-- 用 `SystemBuilder::with_config(function, (...))` 指定参数配置。元组位置对应函数参数，例如 `((), LocalConfig::new(0))` 给第二个参数的 Local 提供初值。
+- 有默认参数配置时，直接用 `stage.add_system(function)` 登记普通函数或闭包。阶段自动分配系统 ID，返回供 `before` / `after` 使用的稳定槽位。
+- 把 `SystemBuilder::with_config(function, (...))` 直接传给 `stage.add_system`，即可指定参数配置。元组位置对应函数参数，例如 `((), LocalConfig::new(0))` 给第二个参数的 Local 提供初值。
 - 普通适配器提供单位输入、无输出；传递业务值时用[系统端口](flows.md)。`SystemParam` 的声明、注册、准备、取值和清偿由调度统一管理。
 
 | 想访问 | 参数入口 |
@@ -18,7 +18,7 @@
 
 ## 给参数组合起名字
 
-`#[derive(SystemParam)]` 可把查询、资源和 Local 等合进一个具名结构体。首版支持一个运行借用生命周期和最多八个命名字段。例如 `struct Step<'w> { config: Res<'w, Config>, count: Local<'w, u32> }` 派生后，普通系统函数可接收 `Step<'_>`。显式配置用 `SystemBuilder::with_config(step, (((), LocalConfig::new(0)),))`：外层对应函数参数，内层对应派生字段。配置可用默认值时直接调用 `SystemBuilder::new(step)`。
+`#[derive(SystemParam)]` 可把查询、资源和 Local 等合进一个具名结构体。首版支持一个运行借用生命周期和最多八个命名字段。例如 `struct Step<'w> { config: Res<'w, Config>, count: Local<'w, u32> }` 派生后，普通系统函数可接收 `Step<'_>`。显式配置用 `SystemBuilder::with_config(step, (((), LocalConfig::new(0)),))`：外层对应函数参数，内层对应派生字段。配置可用默认值时直接调用 `stage.add_system(step)`。
 
 命名组合中的字段是同时借用，冲突仍会被拒绝。`ParamSet` 的声明类型和运行时视图不同，不能直接写成派生字段；需要并列使用时沿用手写 `SystemFunction` 的适配入口。
 
