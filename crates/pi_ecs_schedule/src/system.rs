@@ -400,6 +400,8 @@ pub struct FunctionSystem<F, P: SystemParam, Marker = P> {
     pub(crate) state: FunctionSystemState<P>,
     /// 仅成功执行及完成提交后推进；None 表示尚未成功运行。
     pub(crate) last_run: Option<ChangeTick>,
+    /// # 用途
+    /// 上次成功运行时观察到的 tick 维护代次。
     pub(crate) last_run_maintenance_epoch: u64,
     // 使用 core::unsafe_world_cell 的统一句柄与 SystemSession；普通参数不持独立字段能力包。
     // panic 按 Rust 展开释放拥有型工作区；擦除存储仍须记录初始化责任，不另造通用恢复状态机。

@@ -505,3 +505,10 @@ impl crate::unsafe_world_cell::ScheduleSession<'_> {
         }
     }
 }
+
+impl UnsafeWorldCell<'_> {
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_id_inner(&self) -> u64 {
+        self.world_binding_inner().debug_id()
+    }
+}

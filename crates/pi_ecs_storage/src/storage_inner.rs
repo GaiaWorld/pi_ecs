@@ -1,4 +1,7 @@
 //! 物理所有权组装配对芯；不依赖逻辑注册表或其他配对芯。
+use super::DirtyColumn;
+use crate::column::Column;
+
 #[cfg(test)]
 mod shutdown_take_tests {
     use super::*;
@@ -610,18 +613,28 @@ impl WorldStorage {
             }
             let plan = RowCompactionPlan::build(&table.rows).map_err(|_| exhausted())?;
             for (variant_index, variant) in table.variants.iter().enumerate() {
-                if plan.moves.is_empty() && !variant.rows.has_removals() { continue; }
+                if plan.moves.is_empty() && !variant.rows.has_removals() {
+                    continue;
+                }
                 let members = RowCompactionPlan::build(&variant.rows).map_err(|_| exhausted())?;
                 let mut record = |old_row: usize, new_row: usize| -> Result<(), EcsError> {
                     let entity = variant.rows.entity(old_row).expect("活成员缺失");
                     let table_row = *variant.table_rows.get(old_row).expect("成员表行缺失");
                     if table.rows.entity(table_row.index() as usize) != Some(entity) {
-                        return Err(error(pi_ecs_types::error::ErrorKind::Internal, "成员与 Table 完整身份不一致"));
+                        return Err(error(
+                            pi_ecs_types::error::ErrorKind::Internal,
+                            "成员与 Table 完整身份不一致",
+                        ));
                     }
                     let final_row = plan.relocated(table_row);
                     if old_row != new_row || final_row != table_row {
                         result.try_reserve(1).map_err(|_| exhausted())?;
-                        result.push(CompactedLocation { entity, archetype: variant.id(), table_row: final_row, archetype_row: new_row as u32 });
+                        result.push(CompactedLocation {
+                            entity,
+                            archetype: variant.id(),
+                            table_row: final_row,
+                            archetype_row: new_row as u32,
+                        });
                     }
                     Ok(())
                 };
@@ -629,7 +642,10 @@ impl WorldStorage {
                     // Shared Table rows may be referenced by any variant.
                     let mut moves = members.moves.iter().peekable();
                     for row in 0..members.len {
-                        if moves.peek().is_some_and(|step| step.target.index() as usize == row) {
+                        if moves
+                            .peek()
+                            .is_some_and(|step| step.target.index() as usize == row)
+                        {
                             let step = moves.next().expect("target checked");
                             record(step.source.index() as usize, row)?;
                         } else {
@@ -637,7 +653,9 @@ impl WorldStorage {
                         }
                     }
                 } else {
-                    for step in &members.moves { record(step.source.index() as usize, step.target.index() as usize)?; }
+                    for step in &members.moves {
+                        record(step.source.index() as usize, step.target.index() as usize)?;
+                    }
                 }
                 member_plans.try_reserve(1).map_err(|_| exhausted())?;
                 member_plans.push((table_index, variant_index, members));
@@ -715,9 +733,14 @@ impl WorldStorage {
         }
         for repair in &result {
             let variant = self.tables[usize::from(repair.archetype.table)]
-                .get_mut().variants.get_mut(usize::from(repair.archetype.variant))
+                .get_mut()
+                .variants
+                .get_mut(usize::from(repair.archetype.variant))
                 .expect("已计划原型缺失");
-            *variant.table_rows.get_mut(repair.archetype_row as usize).expect("成员表行缺失") = repair.table_row;
+            *variant
+                .table_rows
+                .get_mut(repair.archetype_row as usize)
+                .expect("成员表行缺失") = repair.table_row;
         }
         for (dirty, len, buffer) in compactions {
             let column = unsafe {
@@ -1282,5 +1305,118 @@ impl WorldStorage {
             slot,
             registration: Some((queue, super::DirtyColumn { archetype, column })),
         })
+    }
+}
+
+impl WorldStorage {
+    pub(super) unsafe fn detach_independent_slot_storage_inner(
+        &self,
+        component: pi_ecs_types::component::ComponentId,
+        entity: pi_ecs_types::entity::Entity,
+    ) -> Option<(
+        std::ptr::NonNull<u8>,
+        pi_ecs_types::change_detection::ComponentTicks,
+    )> {
+        let backend = self.independent_address(component)?;
+        unsafe { backend.as_ref().detach_slot(entity) }
+    }
+
+    pub(super) unsafe fn claim_independent_insert_storage_inner(
+        &self,
+        component: pi_ecs_types::component::ComponentId,
+        entity: pi_ecs_types::entity::Entity,
+    ) -> Result<crate::independent_storage::IndependentInsertSlot<'_>, pi_ecs_types::error::EcsError>
+    {
+        let backend = self.independent_address(component).expect("独立后端缺失");
+        unsafe { backend.as_ref().claim_insert(entity) }
+    }
+
+    pub(super) fn tables_storage_inner(&self) -> impl Iterator<Item = &Table> {
+        self.tables.iter().map(|slot| unsafe { &*slot.get() })
+    }
+
+    fn independent_slot(&self, index: usize) -> Option<&std::cell::UnsafeCell<IndependentStorage>> {
+        let slot = self.independent_indices.get(index)?.as_ref()?.get() - 1;
+        self.independent.get(slot)
+    }
+
+    pub(super) fn column_slot_storage_inner(
+        &self,
+        id: pi_ecs_types::entity::ArchetypeId,
+        column: usize,
+    ) -> Option<&std::cell::UnsafeCell<Column>> {
+        if id.variant.0 == 0 {
+            self.table(id.table)?.rows.columns.get(column)
+        } else {
+            self.table(id.table)?
+                .variants
+                .get(usize::from(id.variant))?
+                .rows
+                .columns
+                .get(column)
+        }
+    }
+
+    pub(super) fn archetype_storage_inner(
+        &self,
+        id: pi_ecs_types::entity::ArchetypeId,
+    ) -> Option<&crate::archetype::Archetype> {
+        self.table(id.table)?.variants.get(usize::from(id.variant))
+    }
+
+    pub(super) fn variant_count_storage_inner(
+        &self,
+        table: pi_ecs_types::entity::TableId,
+    ) -> usize {
+        self.table(table).map_or(0, |table| table.variants.len())
+    }
+
+    pub(super) fn archetype_column_address_storage_inner(
+        &self,
+        id: pi_ecs_types::entity::ArchetypeId,
+        column: crate::table::ColumnId,
+    ) -> Option<std::ptr::NonNull<Column>> {
+        let slot = self
+            .table(id.table)?
+            .variants
+            .get(usize::from(id.variant))?
+            .rows
+            .columns
+            .get(column.0 as usize)?;
+        std::ptr::NonNull::new(slot.get())
+    }
+
+    pub(super) fn archetype_column_mut_storage_inner(
+        &mut self,
+        id: pi_ecs_types::entity::ArchetypeId,
+        column: crate::table::ColumnId,
+    ) -> Option<crate::column::ColumnMaintenance<'_>> {
+        let table = self.tables.get_mut(usize::from(id.table))?.get_mut();
+        Self::variant_column_maintenance(table, &self.dirty_columns, id.variant, column)
+    }
+
+    pub(super) fn prepare_archetype_row_storage_inner(
+        &mut self,
+        id: pi_ecs_types::entity::ArchetypeId,
+        row: usize,
+    ) -> Result<(), pi_ecs_types::error::EcsError> {
+        self.table_mut(id.table)
+            .expect("原型未登记")
+            .prepare_variant_row(id.variant, row)
+    }
+}
+
+impl super::TableMaintenance<'_> {
+    pub(super) fn column_mut_storage_inner(
+        &mut self,
+        column: crate::table::ColumnId,
+    ) -> Option<crate::column::ColumnMaintenance<'_>> {
+        let archetype = pi_ecs_types::entity::ArchetypeId {
+            table: self.table.layout.id(),
+            variant: pi_ecs_types::entity::VariantId(0),
+        };
+        let mut maintenance = self.table.column_mut(column)?;
+        maintenance.registration = Some((self.dirty_columns, DirtyColumn { archetype, column }));
+        Some(maintenance)
     }
 }

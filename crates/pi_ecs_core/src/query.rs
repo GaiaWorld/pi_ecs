@@ -287,17 +287,13 @@ impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
     /// 按完整键 entity 点查；不存在或未通过过滤时返回分类错误。
     /// 结果仅借用 self，按 Q::ReadOnly 取值，不标记变化；结果存活时不能独占借用查询。
     pub fn get(&self, entity: Entity) -> Result<ReadOnlyItem<'_, '_, Q>, EcsError> {
-        self.binding.get(entity)
+        self.get_shell_inner(entity)
     }
+    /// # 用途
     /// 为一批只读点查复用最近一次匹配范围的访问器。
     /// 每次仍检查实体当前位置并执行动态过滤；切换范围时重新绑定。
     pub fn lookup_cursor(&self) -> Result<QueryLookupCursor<'_, Q, F>, EcsError> {
-        let access = self.binding.read_access()?;
-        Ok(QueryLookupCursor {
-            access,
-            state: self.binding.state,
-            current: None,
-        })
+        self.lookup_cursor_shell_inner()
     }
     /// 遍历紧凑匹配原型成员，跳过洞且每实体最多一次；不承诺稳定顺序。
     pub fn iter(&self) -> Result<crate::query_iter::QueryIter<'_, Q, F, Q::ReadOnly>, EcsError> {
@@ -327,7 +323,7 @@ impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
     /// entity 完整有效；通过压缩偏移选择已准备条目，不重复解析组合或建立临时 View。
     /// 返回短借用防止同实体重复可变取值并存，缺失/过滤失败返回错误。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        self.binding.get_mut(entity)
+        self.get_mut_shell_inner(entity)
     }
     /// 每实体只产出一次，可同时保留不同实体结果；创建失败返回错误，next 内部失败 panic。
     pub fn iter_mut(&mut self) -> Result<crate::query_iter::QueryIter<'_, Q, F>, EcsError> {
@@ -411,7 +407,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Query<'w, Q, F> {
         &self,
         entities: [Entity; N],
     ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], BatchQueryError> {
-        self.binding.get_many(entities)
+        self.get_many_shell_inner(entities)
     }
 
     /// # 用途
@@ -434,7 +430,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Query<'w, Q, F> {
         &mut self,
         entities: [Entity; N],
     ) -> Result<[Q::Item<'_, '_>; N], BatchQueryError> {
-        self.binding.get_many_mut(entities)
+        self.get_many_mut_shell_inner(entities)
     }
 
     /// # 用途

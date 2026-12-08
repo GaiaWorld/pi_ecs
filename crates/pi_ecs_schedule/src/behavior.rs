@@ -2,15 +2,74 @@
 #[path = "behavior_inner.rs"]
 mod behavior_inner;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 pub use behavior_graph as graph;
-use graph::{BehaviorContext, BehaviorGraph, GraphResult, NodeId, NodeKind};
+use graph::{BehaviorContext, BehaviorGraph, GraphResult, NodeId};
 use pi_ecs_core::component::{Component, PlainAccess};
 use pi_ecs_types::entity::Entity;
 
+use crate::system::System;
+use crate::{executor::ExecutorId, stage::StageId};
+use behavior_graph::BehaviorGraphImpl;
 pub(crate) use behavior_inner::call as run_system;
-pub use behavior_inner::{BehaviorStage, GraphStage};
+use pi_ecs_types::error::EcsError;
+use std::{any::Any, collections::HashMap};
+
+type NativeGraph = BehaviorGraphImpl<BehaviorGraphContext, graph::NoPersistence, false>;
+type CollectWake = fn(Box<dyn Any>) -> Result<Vec<WakeResult>, EcsError>;
+
+struct Action {
+    system: Box<dyn System>,
+    wake: Option<usize>,
+}
+
+struct Wake {
+    id: WakeId,
+    system: Box<dyn System>,
+    collect: CollectWake,
+    pending: usize,
+}
+
+struct Wait {
+    wake: usize,
+    node: NodeId,
+    event: String,
+}
+
+struct Instance {
+    binding: u64,
+    generation: u64,
+    graph: Box<NativeGraph>,
+    waits: HashMap<WaitId, Wait>,
+}
+
+/// # 用途
+/// 为绑定实体执行独立的行为图。
+pub struct BehaviorStage {
+    id: StageId,
+    executor: ExecutorId,
+    templates: HashMap<TemplateId, Template>,
+    actions: HashMap<ActionId, Action>,
+    action_order: Vec<ActionId>,
+    wakes: Vec<Wake>,
+    scan: Box<dyn System>,
+    probe: Box<dyn System>,
+    instances: HashMap<Entity, Instance>,
+    ready: Vec<(usize, WakeResult)>,
+    closed: bool,
+}
+
+type Template = Box<dyn Fn(&mut TemplateBuilder<'_>) -> GraphResult<()>>;
+
+/// # 用途
+/// 用行为图控制节点组织单位输入系统；当前按串行方式执行图中的独立分支。
+pub struct GraphStage {
+    id: crate::stage::StageId,
+    executor: crate::executor::ExecutorId,
+    template: Option<Template>,
+    systems: Vec<(ActionId, Box<dyn crate::system::System>)>,
+    started: bool,
+    closed: bool,
+}
 
 /// # 用途
 /// 选择行为阶段中已登记的一张模板。
@@ -50,12 +109,6 @@ impl WaitId {
     }
 }
 
-fn next_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .expect("behavior identity space exhausted")
-}
-
 /// # 用途
 /// 选择实体的行为模板。运行状态由阶段按实体及绑定保存。
 pub struct Behavior {
@@ -71,10 +124,7 @@ impl Behavior {
     /// # 用途
     /// 为当前实体建立一份新绑定，旧绑定的等待作废。
     pub fn new(template: TemplateId) -> Self {
-        Self {
-            template,
-            binding: next_id(),
-        }
+        Self::new_inner(template)
     }
 
     /// # 用途
@@ -130,13 +180,21 @@ pub struct BehaviorGraphContext {
 }
 
 impl BehaviorContext for BehaviorGraphContext {
+    /// # 用途
+    /// 派生一个同样无状态的图上下文。
     fn fork(&self) -> Self {
         Self { _private: () }
     }
+    /// # 用途
+    /// 图没有内部时钟，返回固定的零值。
     fn now(&self) -> u64 {
         0
     }
+    /// # 用途
+    /// 唤醒由 ECS 驱动，此入口不记录命名事件。
     fn set_event(&mut self, _: &str) {}
+    /// # 用途
+    /// 图不保存命名事件，清除操作无状态。
     fn clear_event(&mut self, _: &str) {}
 }
 
@@ -162,14 +220,7 @@ impl TemplateBuilder<'_> {
         action: ActionId,
         parent: Option<NodeId>,
     ) -> GraphResult<NodeId> {
-        let node = self.graph.add_node(
-            name,
-            NodeKind::Base,
-            behavior_inner::ActionNode(action),
-            parent,
-        )?;
-        self.actions.push(action);
-        Ok(node)
+        self.add_action_inner(name, action, parent)
     }
 
     /// # 用途
@@ -179,12 +230,7 @@ impl TemplateBuilder<'_> {
         name: impl Into<String>,
         parent: Option<NodeId>,
     ) -> GraphResult<NodeId> {
-        self.graph.add_node(
-            name,
-            NodeKind::Base,
-            behavior_inner::BranchNode { otherwise: true },
-            parent,
-        )
+        self.add_branch_inner(name, parent, true)
     }
 
     /// # 用途
@@ -194,11 +240,6 @@ impl TemplateBuilder<'_> {
         name: impl Into<String>,
         parent: Option<NodeId>,
     ) -> GraphResult<NodeId> {
-        self.graph.add_node(
-            name,
-            NodeKind::Base,
-            behavior_inner::BranchNode { otherwise: false },
-            parent,
-        )
+        self.add_branch_inner(name, parent, false)
     }
 }

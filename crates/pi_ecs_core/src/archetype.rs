@@ -1,9 +1,8 @@
 #[path = "archetype_inner.rs"]
-#[cfg(test)]
 mod archetype_inner;
 pub use pi_ecs_storage::archetype::{Archetype, ArchetypeLayout, ComponentStorage};
 use pi_ecs_storage::storage::WorldStorage;
-use pi_ecs_types::entity::{ArchetypeId, TableId, VariantId};
+use pi_ecs_types::entity::ArchetypeId;
 
 /// Snapshot of the published variant prefix of every Table.
 #[derive(Clone)]
@@ -16,65 +15,42 @@ pub struct ArchetypeIter<'a> {
 }
 
 impl<'a> ArchetypeIter<'a> {
+    /// # 用途
+    /// 记录每张 Table 当前已发布的原型前缀。
     pub(crate) fn new(storage: &'a WorldStorage) -> Self {
-        let ends: std::sync::Arc<[_]> = (0..storage.table_count())
-            .map(|table| storage.variant_count(TableId(table as u16)))
-            .collect();
-        let remaining = ends.iter().sum();
-        Self {
-            storage,
-            ends,
-            table: 0,
-            variant: 0,
-            remaining,
-        }
+        Self::new_inner(storage)
     }
 
-    pub fn get(&self, mut offset: usize) -> Option<&'a Archetype> {
-        for table in self.table..self.ends.len() {
-            let start = if table == self.table { self.variant } else { 0 };
-            if offset < self.ends[table] - start {
-                return self.find(ArchetypeId {
-                    table: TableId(table as u16),
-                    variant: VariantId((start + offset) as u16),
-                });
-            }
-            offset -= self.ends[table] - start;
-        }
-        None
+    /// # 用途
+    /// 按相对当前游标的偏移读取原型，不推进遍历。
+    pub fn get(&self, offset: usize) -> Option<&'a Archetype> {
+        self.get_inner(offset)
     }
 
+    /// # 用途
+    /// 在本次快照范围内按完整编号查找原型。
     pub(crate) fn find(&self, id: ArchetypeId) -> Option<&'a Archetype> {
-        (usize::from(id.variant) < *self.ends.get(usize::from(id.table))?)
-            .then(|| self.storage.archetype(id))
-            .flatten()
+        self.find_inner(id)
     }
 
+    /// # 用途
+    /// 从当前游标复制一个独立的遍历器。
     pub fn iter(&self) -> Self {
-        self.clone()
+        self.iter_inner()
     }
 }
 
 impl<'a> Iterator for ArchetypeIter<'a> {
     type Item = &'a Archetype;
 
+    /// # 用途
+    /// 返回下一个快照内原型并推进游标。
     fn next(&mut self) -> Option<Self::Item> {
-        while self.table < self.ends.len() && self.variant == self.ends[self.table] {
-            self.table += 1;
-            self.variant = 0;
-        }
-        if self.remaining == 0 {
-            return None;
-        }
-        let id = ArchetypeId {
-            table: TableId(self.table as u16),
-            variant: VariantId(self.variant as u16),
-        };
-        self.variant += 1;
-        self.remaining -= 1;
-        Some(self.storage.archetype(id).expect("已发布原型缺失"))
+        self.next_inner()
     }
 
+    /// # 用途
+    /// 返回准确的剩余项数。
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }

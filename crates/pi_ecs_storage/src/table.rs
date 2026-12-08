@@ -45,8 +45,14 @@ pub struct TableRow(
 );
 /// One physical Table owns its shared rows and all of its archetypes.
 pub struct Table {
+    /// # 用途
+    /// 与共享物理列对应的固定布局。
     pub(crate) layout: TableLayout,
+    /// # 用途
+    /// Table 拥有的共享物理行和列。
     pub(crate) rows: crate::entity_columns::EntityColumns,
+    /// # 用途
+    /// 属于此 Table 的原型；首项为基础原型。
     pub(crate) variants: pi_append_vec::AppendVec<crate::archetype::Archetype>,
 }
 impl Table {
@@ -72,19 +78,22 @@ impl TableRow {
 }
 
 impl Table {
+    /// # 用途
+    /// 借用固定列布局，不访问物理数据。
     pub fn layout(&self) -> &TableLayout {
         &self.layout
     }
 
+    /// # 用途
+    /// 返回已发布前缀的行数，包含尚未整理的退休行。
     pub fn published_rows(&self) -> usize {
         self.rows.members.len()
     }
 
+    /// # 用途
+    /// 从给定行起遍历已发布成员；已退休行返回 None。
     pub fn entities_from(&self, row: usize) -> impl Iterator<Item = Option<Entity>> + '_ {
-        self.rows
-            .members
-            .slice(row..self.published_rows())
-            .map(crate::entity_columns::EntityColumns::decode_member)
+        self.entities_from_inner(row)
     }
 }
 impl Table {

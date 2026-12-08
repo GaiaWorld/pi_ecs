@@ -31,7 +31,7 @@ use super::*;
 use crate::raw_arr::RawArrError;
 use pi_ecs_types::{
     entity::{Key, KeyData, LOCAL_SLOT_BITS, LOCAL_SLOT_MASK},
-    error::{ErrorKind, Report, classified_error},
+    error::{classified_error, ErrorKind, Report},
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -677,10 +677,9 @@ mod tests {
         for (key, expected) in [(entity(0, 64), 9), (entity(8, 33), 13)] {
             assert_eq!(unsafe { *set.get(key).unwrap().as_ref::<u32>() }, expected);
         }
-        assert!(
-            set.get(Entity::from(KeyData::new(upcoming.data().index(), 3)))
-                .is_none()
-        );
+        assert!(set
+            .get(Entity::from(KeyData::new(upcoming.data().index(), 3)))
+            .is_none());
     }
 
     #[test]
@@ -748,11 +747,9 @@ mod tests {
             let first = storage.bind_view();
             let second = storage.bind_view();
             assert_eq!(*first.read(entity(1, 2)).unwrap().as_ref::<u32>(), 2);
-            assert!(
-                first
-                    .read(Entity::from(KeyData::new((1 << 20) | 2, 2)))
-                    .is_none()
-            );
+            assert!(first
+                .read(Entity::from(KeyData::new((1 << 20) | 2, 2)))
+                .is_none());
             assert!(first.read(entity(1, 3)).is_none());
             assert_eq!(first.ticks(entity(1, 2)).unwrap().added, Some(tick(4)));
             let (mut a, at) = first.write(entity(1, 2)).unwrap();

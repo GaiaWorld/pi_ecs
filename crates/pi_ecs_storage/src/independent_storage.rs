@@ -31,6 +31,8 @@ use pi_arr::Arr;
 use pi_ecs_types::change_detection::{ChangeTick, ComponentTicks, ComponentTicksMut};
 use std::{alloc::Layout, ptr::NonNull, sync::OnceLock};
 
+/// # 用途
+/// 每个实体域独立分配并按需初始化的存储数组。
 pub(crate) struct IndependentDomains<A>(DomainArrays<OnceLock<Box<A>>>);
 type TickArrays = IndependentDomains<Arr<Option<ChangeTick>>>;
 
@@ -40,7 +42,11 @@ pub struct IndependentStorage {
     value_layout: Layout,
     value_offset: usize,
     values: IndependentDomains<SegmentedRawArr>,
+    /// # 用途
+    /// 启用 Added 追踪时按实体域保存插入 tick。
     pub(crate) added: Option<TickArrays>,
+    /// # 用途
+    /// 启用 Changed 追踪时按实体域保存修改 tick。
     pub(crate) changed: Option<TickArrays>,
     shutdown_next: Option<u32>,
 }

@@ -115,14 +115,18 @@ mod configuration_tests {
                 .unwrap(),
             0
         );
-        assert!(stage
-            .add_system(SystemBuilder::new(|| {}).build(SystemId(7)).unwrap())
-            .is_err());
-        assert!(schedule
-            .stage_mut(StageId(19))
-            .unwrap()
-            .add_system(SystemBuilder::new(|| {}).build(SystemId(7)).unwrap())
-            .is_ok());
+        assert!(
+            stage
+                .add_system(SystemBuilder::new(|| {}).build(SystemId(7)).unwrap())
+                .is_err()
+        );
+        assert!(
+            schedule
+                .stage_mut(StageId(19))
+                .unwrap()
+                .add_system(SystemBuilder::new(|| {}).build(SystemId(7)).unwrap())
+                .is_ok()
+        );
     }
 }
 
@@ -506,5 +510,96 @@ impl crate::schedule::StageSlot {
             world,
             executor: self.executor.map(|id| &mut executors[id.0]),
         })
+    }
+}
+
+use super::{BehaviorStageConfig, StageSlot};
+
+impl StageSlot {
+    pub(super) fn system_stage_mut_config_inner(
+        &mut self,
+    ) -> Option<&mut crate::stage::SystemStage> {
+        (self.stage.as_mut() as &mut dyn std::any::Any).downcast_mut()
+    }
+}
+
+impl BehaviorStageConfig<'_> {
+    pub(super) fn add_wake_config_inner<
+        I: IntoIterator<Item = crate::behavior::WakeResult> + 'static,
+        S: crate::system::System + 'static,
+    >(
+        &mut self,
+        system: S,
+    ) -> Result<crate::behavior::WakeId, crate::stage::InstallError<S>> {
+        self.stage.add_wake::<I, S>(system)
+    }
+}
+
+impl BehaviorStageConfig<'_> {
+    pub(super) fn add_action_config_inner<S: crate::system::System + 'static>(
+        &mut self,
+        system: S,
+        wake: Option<crate::behavior::WakeId>,
+    ) -> Result<crate::behavior::ActionId, crate::stage::InstallError<S>> {
+        self.stage.add_action(system, wake)
+    }
+}
+
+impl BehaviorStageConfig<'_> {
+    pub(super) fn add_template_config_inner(
+        &mut self,
+        build: impl Fn(
+            &mut crate::behavior::TemplateBuilder<'_>,
+        ) -> crate::behavior::graph::GraphResult<()>
+        + 'static,
+    ) -> Result<crate::behavior::TemplateId, EcsError> {
+        self.stage.add_template(build)
+    }
+}
+
+impl Schedule {
+    pub(super) fn behavior_stage_mut_config_inner(
+        &mut self,
+        id: crate::stage::StageId,
+    ) -> Result<BehaviorStageConfig<'_>, EcsError> {
+        let slot = self
+            .stages
+            .iter_mut()
+            .find(|slot| slot.id == id && !slot.removing)
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
+                    "stage is not installed",
+                )
+            })?;
+        let stage = (slot.stage.as_mut() as &mut dyn std::any::Any)
+            .downcast_mut()
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::Unsupported,
+                    "stage is not a BehaviorStage",
+                )
+            })?;
+        Ok(BehaviorStageConfig { stage })
+    }
+}
+
+impl Schedule {
+    pub(super) fn stage_config_inner<S: crate::stage::Stage>(
+        &self,
+        id: crate::stage::StageId,
+    ) -> Option<&S> {
+        let slot = self.stages.iter().find(|slot| slot.id == id)?;
+        (slot.stage.as_ref() as &dyn std::any::Any).downcast_ref()
+    }
+}
+
+impl Schedule {
+    pub(super) fn add_stage_config_inner<S: crate::stage::StageRegistration>(
+        &mut self,
+        stage: S,
+    ) -> Result<(), crate::stage::InstallError<S>> {
+        let (id, executor) = stage.registration();
+        self.add_stage_inner(id, executor, stage)
     }
 }

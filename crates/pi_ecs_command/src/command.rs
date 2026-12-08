@@ -167,10 +167,16 @@ pub enum CommandCapacity {
 /// # 用途
 /// 生命周期读锁可共享；宿主独占关闭。
 pub(crate) struct CommandControl {
+    /// # 用途
+    /// 队列操作持共享读锁，宿主关闭持独占写锁，避免操作越过关闭边界。
     pub(crate) lifecycle: RwLock<CommandLifecycle>,
 }
 
+/// # 用途
+/// 同一命令目录及其队列共享的关闭状态，由生命周期锁保护。
 pub(crate) struct CommandLifecycle {
+    /// # 用途
+    /// 为 true 时拒绝后续队列操作；宿主关闭后不重新打开。
     pub(crate) closed: bool,
 }
 /// # 用途

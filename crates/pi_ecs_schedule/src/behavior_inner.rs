@@ -10,74 +10,20 @@ use crate::{
     system_param::ParamRegistration,
 };
 use graph::{
-    BehaviorGraphImpl, BuildInfo, EntryStatus, EventPayload, EventType, Node, NodeInfo, NodeResult,
-    Style,
+    BehaviorGraphImpl, BuildInfo, EntryStatus, EventPayload, EventType, Node, NodeInfo, NodeKind,
+    NodeResult, Style,
 };
 use pi_ecs_core::{
     query::{Query, QueryEntityContext},
     world::World,
 };
-use pi_ecs_types::error::{classified_error, EcsError, ErrorKind};
+use pi_ecs_types::error::{EcsError, ErrorKind, classified_error};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
 };
 
-type NativeGraph = BehaviorGraphImpl<BehaviorGraphContext, graph::NoPersistence, false>;
 type Bindings = Vec<(Entity, TemplateId, u64)>;
-type Template = Box<dyn Fn(&mut TemplateBuilder<'_>) -> GraphResult<()>>;
-type CollectWake = fn(Box<dyn Any>) -> Result<Vec<WakeResult>, EcsError>;
-
-struct Action {
-    system: Box<dyn System>,
-    wake: Option<usize>,
-}
-
-struct Wake {
-    id: WakeId,
-    system: Box<dyn System>,
-    collect: CollectWake,
-    pending: usize,
-}
-
-struct Wait {
-    wake: usize,
-    node: NodeId,
-    event: String,
-}
-
-struct Instance {
-    binding: u64,
-    generation: u64,
-    graph: Box<NativeGraph>,
-    waits: HashMap<WaitId, Wait>,
-}
-
-/// Runs one native behavior graph per bound entity using ordinary ECS Systems.
-pub struct BehaviorStage {
-    id: StageId,
-    executor: ExecutorId,
-    templates: HashMap<TemplateId, Template>,
-    actions: HashMap<ActionId, Action>,
-    action_order: Vec<ActionId>,
-    wakes: Vec<Wake>,
-    scan: Box<dyn System>,
-    probe: Box<dyn System>,
-    instances: HashMap<Entity, Instance>,
-    ready: Vec<(usize, WakeResult)>,
-    closed: bool,
-}
-
-/// A stage whose unit-input Systems are arranged with behavior_graph control nodes.
-/// Graph parallel nodes express independent branches; the current ECS build runs them serially.
-pub struct GraphStage {
-    id: StageId,
-    executor: ExecutorId,
-    template: Option<Template>,
-    systems: Vec<(ActionId, Box<dyn System>)>,
-    started: bool,
-    closed: bool,
-}
 
 impl GraphStage {
     pub fn new(id: StageId, executor: ExecutorId) -> Self {
@@ -366,7 +312,7 @@ impl BehaviorStage {
                     return Err(InstallError {
                         error: invalid("wake System belongs to another stage"),
                         value: system,
-                    })
+                    });
                 }
             },
             None => None,
@@ -862,6 +808,48 @@ impl Node<BehaviorGraphContext> for BranchNode {
 impl crate::stage::StageRegistration for GraphStage {
     fn registration(&self) -> (StageId, Option<ExecutorId>) {
         (self.id, Some(self.executor))
+    }
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("behavior identity space exhausted")
+}
+
+impl Behavior {
+    pub(super) fn new_inner(template: TemplateId) -> Self {
+        Self {
+            template,
+            binding: next_id(),
+        }
+    }
+}
+
+impl TemplateBuilder<'_> {
+    pub(super) fn add_branch_inner(
+        &self,
+        name: impl Into<String>,
+        parent: Option<NodeId>,
+        otherwise: bool,
+    ) -> GraphResult<NodeId> {
+        self.graph
+            .add_node(name, NodeKind::Base, BranchNode { otherwise }, parent)
+    }
+
+    pub(super) fn add_action_inner(
+        &mut self,
+        name: impl Into<String>,
+        action: ActionId,
+        parent: Option<NodeId>,
+    ) -> GraphResult<NodeId> {
+        let node = self
+            .graph
+            .add_node(name, NodeKind::Base, ActionNode(action), parent)?;
+        self.actions.push(action);
+        Ok(node)
     }
 }
 

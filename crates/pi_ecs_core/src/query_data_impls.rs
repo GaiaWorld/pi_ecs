@@ -17,23 +17,7 @@ use pi_ecs_types::{
 use std::marker::PhantomData;
 #[path = "query_data_impls_inner.rs"]
 mod query_data_impls_inner;
-macro_rules! data_protocol {
-    () => {
-        fn init_state(world: &World) -> Result<Self::State, EcsError> {
-            QueryDataBinding::<Self>::init_inner(world)
-        }
-        fn init_fetch_state(
-            state: &Self::State,
-            scope: FetchScope,
-            binding: &FetchBinding<'_>,
-        ) -> Result<crate::query::FetchStateResult<Self::FetchState>, EcsError> {
-            QueryDataBinding::<Self>::init_fetch_inner(state, scope, binding)
-        }
-        fn declare_access(state: &Self::State) -> Result<QueryDataDeclaration, EcsError> {
-            QueryDataBinding::<Self>::declare_inner(state)
-        }
-    };
-}
+use query_data_impls_inner::data_protocol;
 
 impl DataSealed for Entity {}
 unsafe impl QueryData for Entity {

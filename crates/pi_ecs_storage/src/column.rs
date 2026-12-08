@@ -13,6 +13,8 @@ pub struct Column {
     /// 空槽按 MaybeUninit<C> 的擦除语义初始化，不能构造 C::default 或将空槽读为 C。
     /// RawArr 不承担业务值析构；移出后由 core 登记的释放策略消费，留下合法空槽，防止重复析构。
     pub(crate) buffer: crate::raw_arr::SegmentedRawArr,
+    /// # 用途
+    /// 记录列是否已标记为待维护。
     pub(crate) dirty: std::sync::atomic::AtomicBool,
     /// Added tick 列，与 buffer 行号对齐；未启用追踪时不分配。
     /// 启用后活行槽为 Some；插入/搬行时复制，compact_rows 与值一起搬移。
@@ -23,14 +25,15 @@ pub struct Column {
     // 空槽按擦除 MaybeUninit 语义处理，组件值只由 ECS 释放。
 }
 impl Column {
+    /// # 用途
+    /// 返回已分配槽的擦除地址；不保证槽内有活值。
     pub fn prepared_slot(&self, row: usize) -> Option<std::ptr::NonNull<u8>> {
         std::ptr::NonNull::new(self.buffer.get(row)?)
     }
-    /// Configures tracking on a new, empty column before it is published.
+    /// # 用途
+    /// 在新建空列发布前配置 Added 和 Changed 追踪。
     pub fn enable_tracking(&mut self, added: bool, changed: bool) {
-        assert!(!*self.dirty.get_mut() && self.buffer.contiguous_len() == 0);
-        self.added = added.then(pi_arr::Arr::new);
-        self.changed = changed.then(pi_arr::Arr::new);
+        self.enable_tracking_inner(added, changed)
     }
     /// component 为本 World 登记编号，layout 为已校验单值布局；只准备空槽存储，不持有析构/World 能力。
     /// 分配失败返回错误，不构造业务值；空槽和增长约束沿用本类型契约。
@@ -126,13 +129,22 @@ pub struct ColumnView<'a> {
     pub(crate) added: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
     /// 启用的 Changed 数组；写入只经后端单槽内部可变入口。
     pub(crate) changed: Option<&'a pi_arr::Arr<Option<ChangeTick>>>,
-    // A scan caches only addresses, never a slice of component values.
+    /// # 用途
+    /// 顺序扫描的可选地址缓存，不借用组件值切片。
     pub(crate) scan: Option<ColumnScan>,
 }
 
+/// # 用途
+/// 在冻结列的已发布前缀内复用分段地址。
 pub(crate) struct ColumnScan {
+    /// # 用途
+    /// 扫描前缀的尾后行号。
     pub(crate) end: usize,
+    /// # 用途
+    /// 相邻值槽之间的字节距离。
     pub(crate) stride: usize,
+    /// # 用途
+    /// 最近一次定位的分段地址和边界。
     pub(crate) segment: std::cell::Cell<Option<crate::raw_arr::RawArrSegment>>,
 }
 impl Column {
@@ -147,15 +159,10 @@ impl Column {
     }
 }
 impl<'a> ColumnView<'a> {
-    /// Reuse slot addresses during a sequential scan of the frozen published prefix.
-    /// Slot liveness and all read/write requirements are still checked or proven by the caller.
-    pub fn scan_prefix(mut self, end: usize) -> Self {
-        self.scan = Some(ColumnScan {
-            end,
-            stride: self.values.stride(),
-            segment: std::cell::Cell::new(None),
-        });
-        self
+    /// # 用途
+    /// 顺序扫描冻结的已发布前缀时复用槽地址；槽存活和访问权限仍由调用方保证。
+    pub fn scan_prefix(self, end: usize) -> Self {
+        self.scan_prefix_inner(end)
     }
 
     /// # 用途
@@ -181,6 +188,8 @@ impl<'a> ColumnView<'a> {
 pub struct ColumnMaintenance<'a> {
     /// 唯一固定槽借用，槽自身不可替换；方法内部才临时访问容器内容，不向调用方交出对象引用。
     pub(crate) slot: &'a std::cell::UnsafeCell<Column>,
+    /// # 用途
+    /// 本次维护可用的脏列登记句柄；缺席时不登记。
     pub(crate) registration: Option<crate::storage::DirtyRegistration<'a>>,
 }
 

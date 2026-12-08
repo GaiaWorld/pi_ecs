@@ -11,14 +11,33 @@
 //! ```
 use crate::{
     column::Column,
-    ptr::{OwningPtr, Ptr, PtrMut},
     compact::RowCompactionPlan,
+    ptr::{OwningPtr, Ptr, PtrMut},
 };
 use pi_ecs_types::{
     change_detection::{ChangeTick, ComponentTicksMut},
     error::EcsError,
 };
 use std::ptr::NonNull;
+
+impl Column {
+    pub(super) fn enable_tracking_inner(&mut self, added: bool, changed: bool) {
+        assert!(!*self.dirty.get_mut() && self.buffer.contiguous_len() == 0);
+        self.added = added.then(pi_arr::Arr::new);
+        self.changed = changed.then(pi_arr::Arr::new);
+    }
+}
+
+impl super::ColumnView<'_> {
+    pub(super) fn scan_prefix_inner(mut self, end: usize) -> Self {
+        self.scan = Some(super::ColumnScan {
+            end,
+            stride: self.values.stride(),
+            segment: std::cell::Cell::new(None),
+        });
+        self
+    }
+}
 
 unsafe fn noop_init(_value: *mut u8) {}
 

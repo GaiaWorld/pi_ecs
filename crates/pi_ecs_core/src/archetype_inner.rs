@@ -75,3 +75,63 @@ mod tests {
         world.close().unwrap();
     }
 }
+
+use super::{Archetype, ArchetypeIter, WorldStorage};
+use pi_ecs_types::entity::{ArchetypeId, TableId, VariantId};
+
+impl<'a> ArchetypeIter<'a> {
+    pub(super) fn new_inner(storage: &'a WorldStorage) -> Self {
+        let ends: std::sync::Arc<[_]> = (0..storage.table_count())
+            .map(|table| storage.variant_count(TableId(table as u16)))
+            .collect();
+        let remaining = ends.iter().sum();
+        Self {
+            storage,
+            ends,
+            table: 0,
+            variant: 0,
+            remaining,
+        }
+    }
+
+    pub(super) fn get_inner(&self, mut offset: usize) -> Option<&'a Archetype> {
+        for table in self.table..self.ends.len() {
+            let start = if table == self.table { self.variant } else { 0 };
+            if offset < self.ends[table] - start {
+                return self.find_inner(ArchetypeId {
+                    table: TableId(table as u16),
+                    variant: VariantId((start + offset) as u16),
+                });
+            }
+            offset -= self.ends[table] - start;
+        }
+        None
+    }
+
+    pub(super) fn find_inner(&self, id: ArchetypeId) -> Option<&'a Archetype> {
+        (usize::from(id.variant) < *self.ends.get(usize::from(id.table))?)
+            .then(|| self.storage.archetype(id))
+            .flatten()
+    }
+
+    pub(super) fn iter_inner(&self) -> Self {
+        self.clone()
+    }
+
+    pub(super) fn next_inner(&mut self) -> Option<&'a Archetype> {
+        while self.table < self.ends.len() && self.variant == self.ends[self.table] {
+            self.table += 1;
+            self.variant = 0;
+        }
+        if self.remaining == 0 {
+            return None;
+        }
+        let id = ArchetypeId {
+            table: TableId(self.table as u16),
+            variant: VariantId(self.variant as u16),
+        };
+        self.variant += 1;
+        self.remaining -= 1;
+        Some(self.storage.archetype(id).expect("已发布原型缺失"))
+    }
+}

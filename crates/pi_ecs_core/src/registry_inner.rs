@@ -622,3 +622,26 @@ impl TypeRegistry {
         registry.tables.get(usize::from(id))
     }
 }
+
+impl TypeRegistry {
+    pub(super) fn publish_archetype_with_columns_inner(
+        &self,
+        storage: &pi_ecs_storage::storage::WorldStorage,
+        plan: crate::registry::ArchetypePlan,
+    ) -> Result<ArchetypeId, EcsError> {
+        // The shared append runs under the target Table’s archetype writer lock.
+        self.publish_archetype_inner(storage, plan, |archetype| {
+            let columns = archetype
+                .local_components()
+                .iter()
+                .map(|&id| {
+                    let info = self.component(id).expect("原型列组件未登记");
+                    let mut column = pi_ecs_storage::column::Column::new(id, info.layout)?;
+                    column.enable_tracking(info.tracking.added_tick, info.tracking.changed_tick);
+                    Ok(column)
+                })
+                .collect::<Result<Box<[_]>, EcsError>>()?;
+            Ok(columns)
+        })
+    }
+}

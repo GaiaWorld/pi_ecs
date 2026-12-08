@@ -9,6 +9,31 @@ use crate::{
 use FetchStateResult::{NeedsVariants, NotMatched, Ready};
 use pi_ecs_types::error::{ErrorKind, classified_error};
 
+macro_rules! data_protocol {
+    () => {
+        /// # 用途
+        /// 根据 World 注册信息初始化本查询描述的长期状态。
+        fn init_state(world: &World) -> Result<Self::State, EcsError> {
+            QueryDataBinding::<Self>::init_inner(world)
+        }
+        /// # 用途
+        /// 在给定范围与绑定约束下准备取值状态。
+        fn init_fetch_state(
+            state: &Self::State,
+            scope: FetchScope,
+            binding: &FetchBinding<'_>,
+        ) -> Result<crate::query::FetchStateResult<Self::FetchState>, EcsError> {
+            QueryDataBinding::<Self>::init_fetch_inner(state, scope, binding)
+        }
+        /// # 用途
+        /// 声明本查询描述所需的访问权限。
+        fn declare_access(state: &Self::State) -> Result<QueryDataDeclaration, EcsError> {
+            QueryDataBinding::<Self>::declare_inner(state)
+        }
+    };
+}
+pub(super) use data_protocol;
+
 pub(super) trait DataParts: QueryData {
     fn init(world: &World) -> Result<Self::State, EcsError>;
     fn declare(state: &Self::State) -> Result<QueryDataDeclaration, EcsError>;

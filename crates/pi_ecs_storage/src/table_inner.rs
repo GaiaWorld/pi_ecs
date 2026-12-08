@@ -45,8 +45,22 @@ mod capacity_tests {
 }
 
 use crate::table::{Table, TableLayout};
-use pi_ecs_types::{component::ComponentId, entity::ArchetypeId, error::EcsError};
+use pi_ecs_types::{
+    component::ComponentId,
+    entity::{ArchetypeId, Entity},
+    error::EcsError,
+};
 impl Table {
+    pub(super) fn entities_from_inner(
+        &self,
+        row: usize,
+    ) -> impl Iterator<Item = Option<Entity>> + '_ {
+        self.rows
+            .members
+            .slice(row..self.published_rows())
+            .map(crate::entity_columns::EntityColumns::decode_member)
+    }
+
     pub(super) fn new_inner(
         layout: &TableLayout,
         columns: Box<[crate::column::Column]>,

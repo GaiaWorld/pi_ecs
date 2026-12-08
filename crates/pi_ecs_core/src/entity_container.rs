@@ -348,6 +348,8 @@ pub(crate) struct EntityNodePools {
 }
 
 impl Default for EntityNodePools {
+    /// # 用途
+    /// 建立空单链节点池和空双端节点池。
     fn default() -> Self {
         Self {
             links: NodePoolLock::new(NodePool {
@@ -364,16 +366,22 @@ impl Default for EntityNodePools {
 pub(crate) struct NodePoolDirectory(std::collections::HashMap<std::any::TypeId, EntityNodePools>);
 
 impl NodePoolDirectory {
+    /// # 用途
+    /// 按完整容器类型登记节点池；重复登记复用原池。
     pub(crate) fn register<C: 'static>(&mut self) {
         self.0.entry(std::any::TypeId::of::<C>()).or_default();
     }
 
+    /// # 用途
+    /// 借用已登记的节点池；尚未登记时 panic。
     pub(crate) fn get<C: 'static>(&self) -> &EntityNodePools {
         self.0
             .get(&std::any::TypeId::of::<C>())
             .expect("registered container node pool")
     }
 
+    /// # 用途
+    /// 检查目录中的所有节点池是否均为空。
     pub(crate) fn all_empty(&self) -> bool {
         self.0
             .values()
@@ -381,25 +389,35 @@ impl NodePoolDirectory {
     }
 }
 
+/// # 用途
+/// 在共享读和独占写之间隔离同一类型的节点池。
 pub(crate) struct NodePoolLock<T>(std::sync::RwLock<T>);
 
 impl<T> NodePoolLock<T> {
+    /// # 用途
+    /// 使用给定节点池初始化锁。
     pub(crate) fn new(value: T) -> Self {
         Self(std::sync::RwLock::new(value))
     }
 
+    /// # 用途
+    /// 尝试共享借用节点池，不等待写者。
     pub(crate) fn try_borrow(&self) -> std::sync::TryLockResult<std::sync::RwLockReadGuard<'_, T>> {
         self.0.try_read()
     }
 
+    /// # 用途
+    /// 尝试独占借用节点池，不等待其他借用。
     pub(crate) fn try_borrow_mut(
         &self,
     ) -> std::sync::TryLockResult<std::sync::RwLockWriteGuard<'_, T>> {
         self.0.try_write()
     }
 
+    /// # 用途
+    /// 共享借用节点池；发生冲突或中毒时 panic。
     pub(crate) fn borrow(&self) -> std::sync::RwLockReadGuard<'_, T> {
-        self.try_borrow().expect("node pool read conflict")
+        self.borrow_inner()
     }
 
     #[cfg(test)]
@@ -429,6 +447,8 @@ pub struct EntityList<T: 'static> {
 pub struct EntityListMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityList<T>,
+    /// # 用途
+    /// 与此容器类型对应的节点池。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
@@ -483,6 +503,8 @@ pub struct EntityQueue<T: 'static> {
 pub struct EntityQueueMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityQueue<T>,
+    /// # 用途
+    /// 与此容器类型对应的节点池。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。
@@ -533,6 +555,8 @@ pub struct EntityDeque<T: 'static> {
 pub struct EntityDequeMut<'a, 'w, T: 'static> {
     /// 当前实体实例的头写借用，已确定 owner，无需方法再传 Entity。
     pub(crate) value: &'a mut EntityDeque<T>,
+    /// # 用途
+    /// 与此容器类型对应的节点池。
     pub(crate) nodes: &'a EntityNodePools,
     /// 所属 World 唯一身份；跨域输入前置拒绝。
     /// 只用于身份及 strong/weak 短借用，不携带组件权限；结果可保留到 'w。

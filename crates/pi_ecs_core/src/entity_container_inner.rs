@@ -3045,3 +3045,9 @@ fn pop_link<'w>(
     drop(pool);
     Some(value)
 }
+
+impl<T> super::NodePoolLock<T> {
+    pub(super) fn borrow_inner(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.try_borrow().expect("node pool read conflict")
+    }
+}

@@ -51,7 +51,11 @@ pub trait Stage: std::any::Any {
 /// # 用途
 /// 在 Schedule 的根运行授权下借出阶段所需能力；不能由外部构造。
 pub struct StageRun<'a> {
+    /// # 用途
+    /// 本次阶段继承的 World 运行授权。
     pub(crate) world: WorldRef<'a>,
+    /// # 用途
+    /// 可选的已绑定执行器借用。
     pub(crate) executor: Option<&'a mut Executor>,
 }
 
@@ -80,13 +84,15 @@ impl StageRun<'_> {
         system: &mut dyn System,
         input: crate::system::SystemInput<'_>,
     ) -> Result<Option<Box<dyn std::any::Any>>, EcsError> {
-        crate::behavior::run_system(system, self.world, input)
+        self.run_system_dispatch_inner(system, input)
     }
 }
 
 /// # 用途
 /// 由 Schedule 在静止点发放的 World 清偿上下文。
 pub struct StageTeardown<'a> {
+    /// # 用途
+    /// 用于清偿登记的独占 World。
     pub(crate) world: &'a mut World,
 }
 
@@ -106,37 +112,37 @@ impl StageTeardown<'_> {
 /// # 用途
 /// 旧构造器的安装默认值；自定义阶段可直接使用 Schedule::install_stage。
 pub trait StageRegistration: Stage {
+    /// # 用途
+    /// 返回默认安装时使用的阶段和执行器身份。
     fn registration(&self) -> (StageId, Option<ExecutorId>);
 }
 
 impl StageRegistration for SystemStage {
+    /// # 用途
+    /// 返回 SystemStage 构造时绑定的阶段和执行器。
     fn registration(&self) -> (StageId, Option<ExecutorId>) {
         (self.id, Some(self.executor))
     }
 }
 
 impl Stage for SystemStage {
+    /// # 用途
+    /// 校验系统阶段的配置。
     fn validate_configuration(&self) -> Result<(), EcsError> {
         SystemStage::validate_configuration(self)
     }
+    /// # 用途
+    /// 校验系统阶段是否可安装。
     fn validate_install(&self) -> Result<(), EcsError> {
         SystemStage::validate_install(self)
     }
+    /// # 用途
+    /// 按阶段模式执行图或普通系统。
     fn run(&mut self, cx: &mut StageRun<'_>) -> Result<(), EcsError> {
-        if self.graph.is_some() {
-            if let Some(flow) = &mut self.entry_flow {
-                flow.run_stage_entry(cx.world)?;
-            }
-            return self.graph.as_mut().expect("graph mode selected").run(cx);
-        }
-        let executor = cx.executor.as_deref_mut().ok_or_else(|| {
-            pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::InvalidInput,
-                "SystemStage requires an executor",
-            )
-        })?;
-        SystemStage::run(self, &mut *cx.world, executor)
+        self.run_dispatch_inner(cx)
     }
+    /// # 用途
+    /// 清偿系统阶段在原 World 上的登记。
     fn release_world(&mut self, cx: &mut StageTeardown<'_>) -> Result<(), EcsError> {
         SystemStage::unregister(self, cx.world)
     }
@@ -177,6 +183,8 @@ pub struct SystemStage {
     /// # 用途
     /// 显式图模式；普通波次与图模式不混用系统登记槽。
     pub(crate) graph: Option<crate::behavior::GraphStage>,
+    /// # 用途
+    /// 保存本阶段的显式组合与顺序约束。
     pub(crate) composition: crate::stage_compose::Composition,
     /// 排序缓存所属 (World 身份, 布局替换代次, 已发布原型总量)，与系统匹配扫描进度职责不同。
     /// 首次/登记变化/注销时 None；仅潜在权限展开及排序全部成功才更新，运行中不推进。
@@ -268,21 +276,7 @@ impl SystemStage {
         system: usize,
         group: crate::stage_compose::SystemGroup,
     ) -> Result<(), EcsError> {
-        if self
-            .systems
-            .get(system)
-            .is_none_or(|slot| slot.system.is_none())
-        {
-            return Err(pi_ecs_types::error::classified_error(
-                pi_ecs_types::error::ErrorKind::NotFound,
-                "System slot is not active",
-            ));
-        }
-        let members = self.composition.groups.entry(group).or_default();
-        if !members.contains(&system) {
-            members.push(system);
-        }
-        Ok(())
+        self.in_group_dispatch_inner(system, group)
     }
 
     /// # 用途
@@ -302,7 +296,7 @@ impl SystemStage {
         group: crate::stage_compose::SystemGroup,
         predecessor: crate::stage_compose::SystemGroup,
     ) {
-        self.group_before(predecessor, group);
+        self.composition.group_edges.push((predecessor, group));
     }
     /// # 用途
     /// 登记单位输入、bool 输出的条件 System，随后用组合将其绑定到分支。
@@ -329,14 +323,12 @@ impl SystemStage {
     /// 让 system 在 predecessor 之后执行；等价于 before(predecessor, system)。
     /// 只增加顺序约束，不激活未选中的分支。
     pub fn after(&mut self, system: usize, predecessor: usize) {
-        self.before(predecessor, system);
+        self.composition.before.push((predecessor, system));
     }
     /// # 用途
     /// 采用显式控制图编排普通 System、条件和分支。
     pub fn new_graph(id: StageId, executor: ExecutorId) -> Self {
-        let mut stage = Self::new(id, executor);
-        stage.graph = Some(crate::behavior::GraphStage::new(id, executor));
-        stage
+        Self::new_graph_dispatch_inner(id, executor)
     }
 
     /// # 用途

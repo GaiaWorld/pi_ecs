@@ -23,6 +23,8 @@ pub(crate) enum OrderingRelation {
     LaterFirst,
 }
 impl StagePlan {
+    /// # 用途
+    /// 按阶段的写入策略判断两个系统之间的排序关系。
     pub(crate) fn relation_with_policy(
         logical: &OrderingArchetypes,
         left: &[pi_ecs_core::access::OrderingAccess],

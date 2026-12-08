@@ -1210,3 +1210,39 @@ impl<'w> crate::access::RunAccess<'w> {
         })
     }
 }
+
+use super::{MultiResourceCore, ResourceOwner, ResourceTicks, ResourceValue};
+use crate::change_detection::ChangeTick;
+
+impl ResourceTicks {
+    fn rebase(&mut self, now: ChangeTick) {
+        now.rebase_expired(&mut self.added);
+        now.rebase_expired(&mut self.changed);
+    }
+}
+
+pub(super) fn age_resource_ticks_shell_inner<T: Send + Sync + 'static>(
+    value: &mut ResourceOwner,
+    now: ChangeTick,
+) {
+    value
+        .downcast_mut::<ResourceValue<T>>()
+        .expect("资源类型一致")
+        .ticks
+        .get_mut()
+        .rebase(now);
+}
+
+pub(super) fn age_multi_resource_ticks_shell_inner<T: Send + Sync + 'static>(
+    value: &mut ResourceOwner,
+    now: ChangeTick,
+) {
+    for ticks in value
+        .downcast_mut::<MultiResourceCore<T>>()
+        .expect("多例资源类型一致")
+        .ticks
+        .get_mut()
+    {
+        ticks.rebase(now);
+    }
+}

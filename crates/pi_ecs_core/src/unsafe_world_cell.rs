@@ -48,7 +48,7 @@ impl<'w> UnsafeWorldCell<'w> {
     /// 读取诊断用 World ID；仅在调试断言启用时提供。
     #[cfg(debug_assertions)]
     pub fn id(&self) -> u64 {
-        self.world_binding().debug_id()
+        self.debug_id_inner()
     }
 
     /// 为生命周期独立的缓存读取来源凭证。

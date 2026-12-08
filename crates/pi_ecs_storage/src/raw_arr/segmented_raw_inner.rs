@@ -3,6 +3,12 @@ use crate::raw_arr::buckets::{Location, MAX_ENTRIES, SKIP};
 use crate::raw_arr::raw_types::{settle_target, PreparedStorage, RawMetadata};
 
 impl SegmentedRawArr {
+    pub(super) fn has_segmented_buckets_impl(&self) -> bool {
+        let start = self.contiguous_len();
+        let end = start.saturating_add(MAX_ENTRIES + 1);
+        self.segments(start..end).next().is_some()
+    }
+
     /// 仅从桶的唯一元数据源读取临时副本，不持久保存或借用 self。
     fn metadata(&self) -> RawMetadata {
         RawMetadata {

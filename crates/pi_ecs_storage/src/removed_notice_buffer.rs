@@ -1,4 +1,6 @@
 //! 配对存放 Removed 通知头和擦除旧值；不执行组件析构。
+#[path = "removed_notice_buffer_inner.rs"]
+mod removed_notice_buffer_inner;
 use crate::{
     ptr::{OwningPtr, Ptr},
     raw_vec_deque::RawVecDeque,
@@ -10,9 +12,17 @@ use pi_ecs_types::{
 };
 use std::{alloc::Layout, collections::VecDeque};
 
+/// # 用途
+/// 通知头和旧值按同一索引保存，移出的旧值由调用者负责释放。
 pub struct RemovedNoticeBuffer {
+    /// # 用途
+    /// 按序号存放通知头，与 values 等长。
     headers: VecDeque<NoticeHeader>,
+    /// # 用途
+    /// 以擦除布局保存与通知头一一对应的旧值。
     values: RawVecDeque,
+    /// # 用途
+    /// 下一次追加使用的序号；只在成对写入后推进。
     end: NoticeSequence,
 }
 
@@ -22,35 +32,41 @@ unsafe impl Send for RemovedNoticeBuffer {}
 unsafe impl Sync for RemovedNoticeBuffer {}
 
 impl RemovedNoticeBuffer {
+    /// # 用途
     /// 创建从指定序号开始的空缓冲。
     ///
     /// # Safety
     /// 布局对应可字节搬移的 Send + Sync 类型；调用者负责移出并释放所有旧值。
     pub unsafe fn new(layout: Layout, start: NoticeSequence) -> Self {
-        Self {
-            headers: VecDeque::new(),
-            values: unsafe { RawVecDeque::new(layout) },
-            end: start,
-        }
+        unsafe { Self::new_inner(layout, start) }
     }
 
+    /// # 用途
+    /// 返回下一次追加使用的序号。
     pub fn end(&self) -> NoticeSequence {
         self.end
     }
 
+    /// # 用途
+    /// 返回最旧通知的序号；为空时等于尾界。
     pub fn first(&self) -> NoticeSequence {
-        NoticeSequence(self.end.0 - self.len() as u64)
+        self.first_inner()
     }
 
+    /// # 用途
+    /// 返回尚未移出的通知数。
     pub fn len(&self) -> usize {
         self.headers.len()
     }
 
+    /// # 用途
+    /// 检查是否没有可读通知。
     pub fn is_empty(&self) -> bool {
         self.headers.is_empty()
     }
 
-    /// 头和值都安装后才推进尾界。
+    /// # 用途
+    /// 以 entity 和 tick 记录被移除组件；头和值都安装后才推进尾界。
     ///
     /// # Safety
     /// value 必须是构造时约定的 Send + Sync 类型，且在移入期间有效、与缓冲不别名。
@@ -60,34 +76,19 @@ impl RemovedNoticeBuffer {
         tick: ChangeTick,
         value: OwningPtr<'_>,
     ) -> NoticeSequence {
-        let sequence = self.end;
-        let next = sequence.0.checked_add(1).expect("通知序号耗尽");
-        // 所有可能失败的扩容都在接管旧值前完成。
-        self.headers.reserve(1);
-        unsafe { self.values.push_back(value) };
-        self.headers.push_back(NoticeHeader {
-            entity,
-            tick,
-            sequence,
-        });
-        self.end = NoticeSequence(next);
-        sequence
+        unsafe { self.append_inner(entity, tick, value) }
     }
 
+    /// # 用途
+    /// 共享借用 sequence 对应的通知头和旧值；序号不在缓冲区时返回 None。
     pub fn get(&self, sequence: NoticeSequence) -> Option<(NoticeHeader, Ptr<'_>)> {
-        let index = usize::try_from(sequence.0.checked_sub(self.first().0)?).ok()?;
-        let header = *self.headers.get(index)?;
-        Some((header, self.values.get(index).expect("Removed 旧值缺失")))
+        self.get_inner(sequence)
     }
 
-    /// 成对移出队首；不搬移或释放分配。返回的值责任由调用者接管。
+    /// # 用途
+    /// 成对移出队首，只有序号小于 end 时才移出。值的释放责任交给调用者。
     pub fn pop_before(&mut self, end: NoticeSequence) -> Option<OwningPtr<'_>> {
-        if self.first().0 >= end.0 || self.is_empty() {
-            return None;
-        }
-        let value = self.values.pop_front().expect("Removed 旧值缺失");
-        self.headers.pop_front();
-        Some(value)
+        self.pop_before_inner(end)
     }
 }
 

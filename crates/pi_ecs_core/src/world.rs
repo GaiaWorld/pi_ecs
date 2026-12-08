@@ -89,14 +89,22 @@ pub(crate) enum AccessMode {
 }
 /// Shared runtime gate. The root host loan remains exclusive.
 pub(crate) struct AccessState {
+    /// # 用途
+    /// 共享门禁的原子状态；仅在对应访问协议下转换。
     pub(crate) mode: AtomicAccessMode,
 }
 
+/// # 用途
+/// 原子保存访问模式与只读 pin 计数。
 pub(crate) struct AtomicAccessMode(AtomicUsize);
 impl AtomicAccessMode {
+    /// # 用途
+    /// 按给定模式初始化门禁。
     pub(crate) const fn new(mode: AccessMode) -> Self {
         Self(AtomicUsize::new(Self::encode(mode)))
     }
+    /// # 用途
+    /// 把访问模式编码为单个原子整数。
     const fn encode(mode: AccessMode) -> usize {
         match mode {
             AccessMode::Idle => 0,
@@ -109,6 +117,8 @@ impl AtomicAccessMode {
             }
         }
     }
+    /// # 用途
+    /// 把原子整数解码为访问模式和 pin 计数。
     fn decode(bits: usize) -> AccessMode {
         match bits {
             0 => AccessMode::Idle,
@@ -118,9 +128,13 @@ impl AtomicAccessMode {
             n => AccessMode::Pinning(n - 4),
         }
     }
+    /// # 用途
+    /// 以 Acquire 顺序读取当前模式。
     pub(crate) fn get(&self) -> AccessMode {
         Self::decode(self.0.load(Ordering::Acquire))
     }
+    /// # 用途
+    /// 设置门禁模式；一旦停止，普通设置不能恢复运行。
     pub(crate) fn set(&self, next: AccessMode) {
         if next == AccessMode::Stopped {
             self.0.store(3, Ordering::Release);
@@ -132,6 +146,8 @@ impl AtomicAccessMode {
                 });
         }
     }
+    /// # 用途
+    /// 仅当当前模式等于期待值时尝试原子转换。
     pub(crate) fn transition(&self, from: AccessMode, to: AccessMode) -> bool {
         self.0
             .compare_exchange(
@@ -149,14 +165,20 @@ impl AtomicAccessMode {
     }
 }
 impl AccessState {
+    /// # 用途
+    /// 创建尚未授予任何访问的门禁。
     pub(crate) const fn new() -> Self {
         Self {
             mode: AtomicAccessMode::new(AccessMode::Idle),
         }
     }
+    /// # 用途
+    /// 检查共享门禁是否进入停止态。
     pub(crate) fn is_stopped(&self) -> bool {
         self.mode.get() == AccessMode::Stopped
     }
+    /// # 用途
+    /// 把共享门禁标记为停止。
     pub(crate) fn stop(&self) {
         self.mode.set(AccessMode::Stopped);
     }
@@ -167,6 +189,8 @@ impl AccessState {
 pub struct WorldBinding(u64);
 
 impl std::fmt::Debug for WorldBinding {
+    /// # 用途
+    /// 格式化来源凭证；调试构建显示数值，发布构建隐藏。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         #[cfg(debug_assertions)]
         return f.debug_tuple("WorldBinding").field(&self.0).finish();
@@ -177,6 +201,8 @@ impl std::fmt::Debug for WorldBinding {
 
 impl WorldBinding {
     #[cfg(debug_assertions)]
+    /// # 用途
+    /// 读取仅用于调试的 World 来源编号。
     pub(crate) fn debug_id(self) -> u64 {
         self.0
     }
@@ -210,7 +236,11 @@ pub struct World {
     pub(crate) partition_count: usize,
     /// Host-owned nonzero change clock; workers receive ticks before dispatch.
     pub(crate) change_tick: crate::change_detection::ChangeTick,
+    /// # 用途
+    /// 上次完成 tick 维护时的时钟值。
     pub(crate) last_tick_maintenance: crate::change_detection::ChangeTick,
+    /// # 用途
+    /// tick 维护代次，供长期读取状态判断是否需要同步。
     pub(crate) tick_maintenance_epoch: u64,
     /// Added/Changed/Removed 的可靠多读者通知及历史旧值所有权。
     pub(crate) notifications: crate::notification::Notifications,
@@ -241,16 +271,26 @@ const _: fn() = || {
 };
 /// 独占维护的内部退出保护；只借门禁，不借业务字段。
 pub(crate) struct MaintenanceGuard<'a> {
+    /// # 用途
+    /// 退出时要结算的共享访问门禁。
     pub(crate) access: &'a AccessState,
+    /// # 用途
+    /// 标记受保护操作是否正常完成。
     pub(crate) completed: bool,
+    /// # 用途
+    /// 标记退出前是否处于运行阶段。
     pub(crate) running: bool,
 }
 impl MaintenanceGuard<'_> {
+    /// # 用途
+    /// 标记操作正常完成，供退出保护归还授权。
     pub(crate) fn complete(&mut self) {
         self.completed = true;
     }
 }
 impl Drop for MaintenanceGuard<'_> {
+    /// # 用途
+    /// 结束维护授权；根据完成状态执行对应退出路径。
     fn drop(&mut self) {
         self.drop_inner()
     }

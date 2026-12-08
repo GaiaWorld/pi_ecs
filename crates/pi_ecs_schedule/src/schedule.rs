@@ -13,17 +13,31 @@ pub struct Schedule {
     // 运行门禁单源为 World::schedule_scope；不在 Schedule 再存一份 World 运行状态。
 }
 
+/// # 用途
+/// 调度持有的阶段登记槽，记录承载阶段的身份及清偿状态。
 pub(crate) struct StageSlot {
+    /// # 用途
+    /// 本调度内的阶段编号。
     pub(crate) id: crate::stage::StageId,
+    /// # 用途
+    /// 阶段绑定的可选执行器编号。
     pub(crate) executor: Option<crate::executor::ExecutorId>,
+    /// # 用途
+    /// 由登记槽持有的阶段实例。
     pub(crate) stage: Box<dyn crate::stage::Stage>,
+    /// # 用途
+    /// 阶段是否正在清偿并等待拆卸。
     pub(crate) removing: bool,
+    /// # 用途
+    /// 持有参数登记责任的所属 World。
     pub(crate) world: Option<pi_ecs_core::world::WorldBinding>,
 }
 
 impl StageSlot {
+    /// # 用途
+    /// 仅当实例是 SystemStage 时借用其配置。
     pub(crate) fn system_stage_mut(&mut self) -> Option<&mut crate::stage::SystemStage> {
-        (self.stage.as_mut() as &mut dyn std::any::Any).downcast_mut()
+        self.system_stage_mut_config_inner()
     }
 }
 /// 只允许追加调度配置，不交出已安装的 Schedule。
@@ -89,7 +103,7 @@ impl BehaviorStageConfig<'_> {
         &mut self,
         system: S,
     ) -> Result<crate::behavior::WakeId, crate::stage::InstallError<S>> {
-        self.stage.add_wake::<I, S>(system)
+        self.add_wake_config_inner::<I, S>(system)
     }
 
     /// # 用途
@@ -99,17 +113,19 @@ impl BehaviorStageConfig<'_> {
         system: S,
         wake: Option<crate::behavior::WakeId>,
     ) -> Result<crate::behavior::ActionId, crate::stage::InstallError<S>> {
-        self.stage.add_action(system, wake)
+        self.add_action_config_inner(system, wake)
     }
 
     /// # 用途
     /// 登记实体可以选择的图模板。
     pub fn add_template(
         &mut self,
-        build: impl Fn(&mut crate::behavior::TemplateBuilder<'_>) -> crate::behavior::graph::GraphResult<()>
-            + 'static,
+        build: impl Fn(
+            &mut crate::behavior::TemplateBuilder<'_>,
+        ) -> crate::behavior::graph::GraphResult<()>
+        + 'static,
     ) -> Result<crate::behavior::TemplateId, EcsError> {
-        self.stage.add_template(build)
+        self.add_template_config_inner(build)
     }
 }
 /// 只开放单阶段追加配置，不允许替换阶段或注销系统。
@@ -210,30 +226,13 @@ impl Schedule {
         &mut self,
         id: crate::stage::StageId,
     ) -> Result<BehaviorStageConfig<'_>, EcsError> {
-        let slot = self
-            .stages
-            .iter_mut()
-            .find(|slot| slot.id == id && !slot.removing)
-            .ok_or_else(|| {
-                pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::NotFound,
-                    "stage is not installed",
-                )
-            })?;
-        let stage = (slot.stage.as_mut() as &mut dyn std::any::Any)
-            .downcast_mut()
-            .ok_or_else(|| {
-                pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::Unsupported,
-                    "stage is not a BehaviorStage",
-                )
-            })?;
-        Ok(BehaviorStageConfig { stage })
+        self.behavior_stage_mut_config_inner(id)
     }
     /// Inspect an installed stage without taking it out of its schedule.
+    /// # 用途
+    /// 按类型查看已安装阶段，不取出实例。
     pub fn stage<S: crate::stage::Stage>(&self, id: crate::stage::StageId) -> Option<&S> {
-        let slot = self.stages.iter().find(|slot| slot.id == id)?;
-        (slot.stage.as_ref() as &dyn std::any::Any).downcast_ref()
+        self.stage_config_inner::<S>(id)
     }
     /// # 用途
     /// 按 stage 与 id 在给定的所属 World 注销，配置视图不提供此操作。
@@ -300,14 +299,15 @@ impl Schedule {
     ) -> Result<crate::executor::ExecutorId, EcsError> {
         Self::add_executor_inner(self, executor)
     }
+    /// # 用途
+    /// 按阶段默认身份安装，拒绝时归还原阶段。
     /// stage 按登记顺序追加；阶段 id 重复或执行器不属于本调度时返回错误且不追加。
     /// 已持有登记责任的阶段不接管；任何拒绝都归还原 stage。
     pub fn add_stage<S: crate::stage::StageRegistration>(
         &mut self,
         stage: S,
     ) -> Result<(), crate::stage::InstallError<S>> {
-        let (id, executor) = stage.registration();
-        self.install_stage(id, executor, stage)
+        self.add_stage_config_inner(stage)
     }
     /// # 用途
     /// 安装阶段，不取得 World 权限；失败时归还原阶段。

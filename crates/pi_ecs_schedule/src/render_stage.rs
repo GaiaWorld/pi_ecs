@@ -1,4 +1,7 @@
 //! Schedule adapter for an application-owned render graph and its runner.
+#[path = "render_stage_inner.rs"]
+mod render_stage_inner;
+
 use crate::{
     executor::ExecutorId,
     stage::{Stage, StageId},
@@ -45,16 +48,23 @@ impl<G: 'static, R: 'static> Stage for RenderStage<G, R>
 where
     R: FnMut(&mut G, WorldRef<'_>) -> Result<(), EcsError>,
 {
+    /// # 用途
+    /// 渲染图由应用配置，本适配器无额外配置校验。
     fn validate_configuration(&self) -> Result<(), EcsError> {
         Ok(())
     }
+    /// # 用途
+    /// 渲染阶段安装不需要额外的执行器校验。
     fn validate_install(&self) -> Result<(), EcsError> {
         Ok(())
     }
+    /// # 用途
+    /// 把本次 World 访问交给应用 runner 执行渲染图，并返回执行结果。
     fn run(&mut self, cx: &mut crate::stage::StageRun<'_>) -> Result<(), EcsError> {
-        let world = &mut *cx.world;
-        (self.run_graph)(&mut self.graph, world)
+        self.run_inner(cx)
     }
+    /// # 用途
+    /// runner 已归还 World 访问，卸载阶段时无需另行清偿。
     fn release_world(&mut self, _: &mut crate::stage::StageTeardown<'_>) -> Result<(), EcsError> {
         Ok(())
     }
@@ -64,6 +74,8 @@ impl<G: 'static, R: 'static> crate::stage::StageRegistration for RenderStage<G, 
 where
     R: FnMut(&mut G, WorldRef<'_>) -> Result<(), EcsError>,
 {
+    /// # 用途
+    /// 返回渲染阶段身份；不要求 Schedule 提供执行器。
     fn registration(&self) -> (StageId, Option<ExecutorId>) {
         (self.id, None)
     }

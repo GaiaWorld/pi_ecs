@@ -69,9 +69,15 @@ unsafe impl Sync for WorldStorage {}
 
 pub(crate) type DirtyRegistration<'a> = (&'a pi_append_vec::AppendVec<DirtyColumn>, DirtyColumn);
 
+/// # 用途
+/// 标识待整理的一列；基础原型代表 Table 共享列。
 #[derive(Clone, Copy)]
 pub(crate) struct DirtyColumn {
+    /// # 用途
+    /// 列所属原型；基础原型代表共享列。
     pub(crate) archetype: pi_ecs_types::entity::ArchetypeId,
+    /// # 用途
+    /// 在所属列目录中的编号。
     pub(crate) column: crate::table::ColumnId,
 }
 /// Restricted structural writes into a stable storage directory.
@@ -90,6 +96,7 @@ pub struct InsertRows<'a> {
 }
 
 impl WorldStorage {
+    /// # 用途
     /// Detaches one live independent value and returns its address and ticks.
     /// # Safety
     /// The caller owns this slot, excludes reads and writes to it, and must
@@ -102,10 +109,10 @@ impl WorldStorage {
         std::ptr::NonNull<u8>,
         pi_ecs_types::change_detection::ComponentTicks,
     )> {
-        let backend = self.independent_address(component)?;
-        unsafe { backend.as_ref().detach_slot(entity) }
+        unsafe { self.detach_independent_slot_storage_inner(component, entity) }
     }
 
+    /// # 用途
     /// Prepares the independent component slot of an unpublished entity.
     /// # Safety
     /// The caller uniquely owns the entity slot and excludes exclusive backend maintenance.
@@ -115,8 +122,7 @@ impl WorldStorage {
         entity: pi_ecs_types::entity::Entity,
     ) -> Result<crate::independent_storage::IndependentInsertSlot<'_>, pi_ecs_types::error::EcsError>
     {
-        let backend = self.independent_address(component).expect("独立后端缺失");
-        unsafe { backend.as_ref().claim_insert(entity) }
+        unsafe { self.claim_independent_insert_storage_inner(component, entity) }
     }
 
     /// # 用途
@@ -156,12 +162,18 @@ impl WorldStorage {
 }
 
 impl InsertRows<'_> {
+    /// # 用途
+    /// 返回本次插入使用的物理 Table 行。
     pub fn row(&self) -> TableRow {
         self.row
     }
+    /// # 用途
+    /// 返回本次插入认领的原型成员行。
     pub fn member(&self) -> u32 {
         self.member
     }
+    /// # 用途
+    /// 返回待写入的擦除槽地址；local 决定查询本地列或共享列。
     pub fn slot(
         &self,
         local: bool,
@@ -169,6 +181,8 @@ impl InsertRows<'_> {
     ) -> Option<std::ptr::NonNull<u8>> {
         self.slot_inner(local, column)
     }
+    /// # 用途
+    /// 写入本次认领中指定列的变化追踪 tick。
     /// # Safety
     /// 调用方已完整初始化本次认领的所有组件；ticks 属于指定列。
     pub unsafe fn set_ticks(
@@ -179,6 +193,8 @@ impl InsertRows<'_> {
     ) {
         unsafe { self.set_ticks_inner(local, column, ticks) }
     }
+    /// # 用途
+    /// 完成本次认领并发布实体行。
     /// # Safety
     /// 所有值、tick、独立后端均已就绪，entity 属于本次认领。
     pub unsafe fn publish(self, entity: pi_ecs_types::entity::Entity) {
@@ -187,6 +203,8 @@ impl InsertRows<'_> {
 }
 
 impl Drop for InsertRows<'_> {
+    /// # 用途
+    /// 释放本次认领；未完成时按原清理路径处理。
     fn drop(&mut self) {
         self.drop_inner()
     }
@@ -201,30 +219,20 @@ impl WorldStorage {
         Self::structural_write_inner(self)
     }
 
+    /// # 用途
+    /// 遍历已登记的固定物理 Table。
     pub(crate) fn tables(&self) -> impl Iterator<Item = &Table> {
-        self.tables.iter().map(|slot| unsafe { &*slot.get() })
+        self.tables_storage_inner()
     }
 
-    fn independent_slot(&self, index: usize) -> Option<&std::cell::UnsafeCell<IndependentStorage>> {
-        let slot = self.independent_indices.get(index)?.as_ref()?.get() - 1;
-        self.independent.get(slot)
-    }
-
+    /// # 用途
+    /// 按原型和列号查找固定列槽；基础原型使用共享列。
     pub(crate) fn column_slot(
         &self,
         id: pi_ecs_types::entity::ArchetypeId,
         column: usize,
     ) -> Option<&std::cell::UnsafeCell<Column>> {
-        if id.variant.0 == 0 {
-            self.table(id.table)?.rows.columns.get(column)
-        } else {
-            self.table(id.table)?
-                .variants
-                .get(usize::from(id.variant))?
-                .rows
-                .columns
-                .get(column)
-        }
+        self.column_slot_storage_inner(id, column)
     }
     /// # 用途
     /// 结构入口为 component/entity 准备值和已启用 tick 的容量；槽代际保持为零。
@@ -371,6 +379,9 @@ impl WorldStorage {
         Self::prepare_archetype_columns(self, id, Box::new([]), None)
     }
 
+    /// # 用途
+    /// 准备物理原型并安装初始列布局。
+    /// # Safety
     /// Same serialization contract as prepare_archetype_shared; installs the initial column layout.
     pub unsafe fn prepare_archetype_with_columns(
         &self,
@@ -391,58 +402,62 @@ impl WorldStorage {
         Self::prepare_archetype_columns(self, layout.id(), columns, Some(layout))
     }
 
+    /// # 用途
+    /// 查找指定完整编号的物理原型。
     pub fn archetype(
         &self,
         id: pi_ecs_types::entity::ArchetypeId,
     ) -> Option<&crate::archetype::Archetype> {
-        self.table(id.table)?.variants.get(usize::from(id.variant))
+        self.archetype_storage_inner(id)
     }
 
+    /// # 用途
+    /// 返回已登记的物理 Table 数量。
     pub fn table_count(&self) -> usize {
         self.tables.len()
     }
 
+    /// # 用途
+    /// 返回指定 Table 的物理原型数，未登记时为零。
     pub fn variant_count(&self, table: pi_ecs_types::entity::TableId) -> usize {
-        self.table(table).map_or(0, |table| table.variants.len())
+        self.variant_count_storage_inner(table)
     }
 
+    /// # 用途
+    /// 返回已发布的原型总数。
     pub fn archetype_count(&self) -> usize {
         self.archetype_count
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// # 用途
+    /// 取得原型本地列的固定非拥有地址；不授予访问权限。
     pub fn archetype_column_address(
         &self,
         id: pi_ecs_types::entity::ArchetypeId,
         column: crate::table::ColumnId,
     ) -> Option<std::ptr::NonNull<Column>> {
-        let slot = self
-            .table(id.table)?
-            .variants
-            .get(usize::from(id.variant))?
-            .rows
-            .columns
-            .get(column.0 as usize)?;
-        std::ptr::NonNull::new(slot.get())
+        self.archetype_column_address_storage_inner(id, column)
     }
 
+    /// # 用途
+    /// 独占维护期借用指定原型本地列，越界返回 None。
     pub fn archetype_column_mut(
         &mut self,
         id: pi_ecs_types::entity::ArchetypeId,
         column: crate::table::ColumnId,
     ) -> Option<crate::column::ColumnMaintenance<'_>> {
-        let table = self.tables.get_mut(usize::from(id.table))?.get_mut();
-        Self::variant_column_maintenance(table, &self.dirty_columns, id.variant, column)
+        self.archetype_column_mut_storage_inner(id, column)
     }
 
+    /// # 用途
+    /// 为指定原型成员行准备各本地列的空槽。
     pub fn prepare_archetype_row(
         &mut self,
         id: pi_ecs_types::entity::ArchetypeId,
         row: usize,
     ) -> Result<(), pi_ecs_types::error::EcsError> {
-        self.table_mut(id.table)
-            .expect("原型未登记")
-            .prepare_variant_row(id.variant, row)
+        self.prepare_archetype_row_storage_inner(id, row)
     }
 }
 
@@ -462,6 +477,8 @@ impl WorldStorage {
 pub struct TableMaintenance<'a> {
     /// 固定 Table 私有借用；不能穿过公开签名逃逸，调用结束归还原 WorldStorage。
     pub(crate) table: &'a mut Table,
+    /// # 用途
+    /// 登记本次维护中需要整理的列。
     pub(crate) dirty_columns: &'a pi_append_vec::AppendVec<DirtyColumn>,
 }
 impl TableMaintenance<'_> {
@@ -490,13 +507,7 @@ impl TableMaintenance<'_> {
         &mut self,
         column: crate::table::ColumnId,
     ) -> Option<crate::column::ColumnMaintenance<'_>> {
-        let archetype = pi_ecs_types::entity::ArchetypeId {
-            table: self.table.layout.id(),
-            variant: pi_ecs_types::entity::VariantId(0),
-        };
-        let mut maintenance = self.table.column_mut(column)?;
-        maintenance.registration = Some((self.dirty_columns, DirtyColumn { archetype, column }));
-        Some(maintenance)
+        self.column_mut_storage_inner(column)
     }
 }
 

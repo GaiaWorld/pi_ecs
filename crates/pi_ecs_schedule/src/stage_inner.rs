@@ -11,7 +11,7 @@ mod configuration_tests {
     };
     use pi_ecs_core::world::World;
     use pi_ecs_types::error::ErrorKind;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     // Seam: 执行器通过 StageSystem::system_mut 借用活动实例，注销空槽不可派发。
     #[test]
     fn configuration_stage_active_slot_borrow_skips_empty_slot() {
@@ -22,9 +22,11 @@ mod configuration_tests {
         assert_eq!(stage.systems[0].system_mut().unwrap().id(), SystemId(11));
         stage.systems[0].system = None;
         assert!(stage.systems[0].system_mut().is_none());
-        assert!(stage
-            .add_system(SystemBuilder::new(|| {}).build(SystemId(11)).unwrap())
-            .is_err());
+        assert!(
+            stage
+                .add_system(SystemBuilder::new(|| {}).build(SystemId(11)).unwrap())
+                .is_err()
+        );
     }
 
     // Seam: 阶段组装验证，不初始化、不消费函数捕获。
@@ -94,7 +96,9 @@ mod configuration_tests {
             .schedule_scope(|world| stage.prepare(world).map(drop))
             .unwrap();
         let snapshot = stage.ordering_snapshot.unwrap();
-        let rejected = stage.add_system(|_: Local<'_, DefaultPanic>| {}).unwrap_err();
+        let rejected = stage
+            .add_system(|_: Local<'_, DefaultPanic>| {})
+            .unwrap_err();
         assert_eq!(
             *rejected.error.current_context(),
             ErrorKind::ResourceExhausted
@@ -128,7 +132,9 @@ mod configuration_tests {
         assert!(stage.systems.is_empty());
         world
             .parameter_unregistration_scope(|access| {
-                rejected.value.unregister(&mut ParamRegistration::new(access))
+                rejected
+                    .value
+                    .unregister(&mut ParamRegistration::new(access))
             })
             .unwrap();
         world.close().unwrap();
@@ -137,14 +143,14 @@ mod configuration_tests {
 
 use crate::{
     executor::{Executor, ExecutorId},
-    stage::{InstallError, PreparedStage, StageId, StageSystemBound, SystemStage},
+    stage::{InstallError, PreparedStage, Stage, StageId, StageSystemBound, SystemStage},
     stage_plan::StagePlan,
-    system::{FunctionSystem, SystemFunction, SystemId, SystemInputKind, SystemPorts},
+    system::{FunctionSystem, System, SystemFunction, SystemId, SystemInputKind, SystemPorts},
     system_builder::SystemBuilder,
     system_param::{ParamRegistration, SystemParam},
 };
 use pi_ecs_core::world::WorldRef;
-use pi_ecs_types::error::{classified_error, EcsError, ErrorKind};
+use pi_ecs_types::error::{EcsError, ErrorKind, classified_error};
 
 impl<S: StageSystemBound + 'static> super::system_source::Sealed<super::ExistingSystem> for S {
     fn install(self, stage: &mut SystemStage) -> Result<usize, InstallError<Self>> {
@@ -315,7 +321,12 @@ impl SystemStage {
         })();
         let (id, ports) = match preflight {
             Ok(checked) => checked,
-            Err(error) => return Err(InstallError { value: source, error }),
+            Err(error) => {
+                return Err(InstallError {
+                    value: source,
+                    error,
+                });
+            }
         };
         // 默认配置可能展开；构建完成之前不改阶段，也不推进编号。
         let system = build(source, id, ports);
@@ -611,5 +622,64 @@ impl crate::stage::SystemStage {
             }
         }
         Ok(())
+    }
+}
+
+impl super::StageRun<'_> {
+    pub(super) fn run_system_dispatch_inner(
+        &mut self,
+        system: &mut dyn System,
+        input: crate::system::SystemInput<'_>,
+    ) -> Result<Option<Box<dyn std::any::Any>>, EcsError> {
+        crate::behavior::run_system(system, self.world, input)
+    }
+}
+
+impl SystemStage {
+    pub(super) fn run_dispatch_inner(
+        &mut self,
+        cx: &mut super::StageRun<'_>,
+    ) -> Result<(), EcsError> {
+        if self.graph.is_some() {
+            if let Some(flow) = &mut self.entry_flow {
+                flow.run_stage_entry(cx.world)?;
+            }
+            return self.graph.as_mut().expect("graph mode selected").run(cx);
+        }
+        let executor = cx.executor.as_deref_mut().ok_or_else(|| {
+            pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::InvalidInput,
+                "SystemStage requires an executor",
+            )
+        })?;
+        SystemStage::run(self, &mut *cx.world, executor)
+    }
+
+    pub(super) fn in_group_dispatch_inner(
+        &mut self,
+        system: usize,
+        group: crate::stage_compose::SystemGroup,
+    ) -> Result<(), EcsError> {
+        if self
+            .systems
+            .get(system)
+            .is_none_or(|slot| slot.system.is_none())
+        {
+            return Err(pi_ecs_types::error::classified_error(
+                pi_ecs_types::error::ErrorKind::NotFound,
+                "System slot is not active",
+            ));
+        }
+        let members = self.composition.groups.entry(group).or_default();
+        if !members.contains(&system) {
+            members.push(system);
+        }
+        Ok(())
+    }
+
+    pub(super) fn new_graph_dispatch_inner(id: StageId, executor: ExecutorId) -> Self {
+        let mut stage = Self::new(id, executor);
+        stage.graph = Some(crate::behavior::GraphStage::new(id, executor));
+        stage
     }
 }

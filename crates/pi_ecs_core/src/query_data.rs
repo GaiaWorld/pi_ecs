@@ -79,7 +79,13 @@ pub struct ComponentFetch<'w, Q, C: Component> {
 /// 本次后端视图；可重复共享描述，不可重复兑现同一个值的写引用。
 /// 生命周期来源于原授权保护的后端；self 短借或 Drop 不改变派生单槽结果寿命。
 pub(crate) enum ComponentView<'w> {
-    ArchetypeColumn(pi_ecs_storage::column::ColumnView<'w>),
+    /// # 用途
+    /// 原型本地列后端，以原型成员行定位单槽。
+    ArchetypeColumn(
+        /// # 用途
+        /// 由原访问授权保护的冻结列视图。
+        pi_ecs_storage::column::ColumnView<'w>,
+    ),
     /// 当前范围无该组件；Option 返回 None，默认查询使用已绑定 default。
     Missing,
     /// 表列内部可变后端，仅按目标 table_row 形成引用。
@@ -157,7 +163,13 @@ impl crate::world::World {
 /// # 用途
 /// 单组件 fetch 字段的直接存储来源；非拥有地址不保活 World，不缓存值/tick 缓冲。
 pub(crate) enum ComponentStorageBinding {
-    ArchetypeColumn(std::ptr::NonNull<pi_ecs_storage::column::Column>),
+    /// # 用途
+    /// 绑定指定原型的本地列，不拥有列或组件值。
+    ArchetypeColumn(
+        /// # 用途
+        /// 原型本地列容器的固定地址。
+        std::ptr::NonNull<pi_ecs_storage::column::Column>,
+    ),
     /// 已绑定且本原型不含组件，可选取值 None；默认项另用已校验默认来源。
     Missing,
     /// 直接指向固定列容器；所属 Table 由获取计划的范围核验。

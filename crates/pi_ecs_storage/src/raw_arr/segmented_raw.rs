@@ -9,9 +9,11 @@ use std::ops::Range;
 /// 裸指针不产生元素引用；解引用方负责真实类型、生命周期、别名与同步，禁止释放或遗留未初始化槽。
 /// 回调不可重入同一数组，析构回调在正常路径和回滚时均不得 unwind。
 pub struct SegmentedRawArr {
-    // 主区唯一分配指针和完整分配槽数；布局、stride、回调仅从 buckets 读取。
+    /// # 用途
+    /// 主区唯一分配指针和完整分配槽数；布局、步长和回调取自桶元数据。
     pub(crate) storage: RawStorage,
-    // 相对 storage.len 寻址的完整初始化稀疏桶；唯一持有固定元数据，桶增长不移动已有槽。
+    /// # 用途
+    /// 相对主区末尾寻址的稀疏桶；持有固定元数据，增长不移动已有槽。
     pub(crate) buckets: crate::raw_arr::buckets::RawBuckets,
 }
 // 构造前提保证擦除后的元素可在线程间转移；所有权始终唯一。
@@ -19,10 +21,10 @@ unsafe impl Send for SegmentedRawArr {}
 // 构造前提保证元素 Send + Sync，桶发布由 RawBuckets 同步；指针写入仍须外部同步。
 unsafe impl Sync for SegmentedRawArr {}
 impl SegmentedRawArr {
+    /// # 用途
+    /// 判断连续主区外是否有已初始化的桶段。
     pub(crate) fn has_segmented_buckets(&self) -> bool {
-        let start = self.contiguous_len();
-        let end = start.saturating_add(crate::raw_arr::buckets::MAX_ENTRIES + 1);
-        self.segments(start..end).next().is_some()
+        self.has_segmented_buckets_impl()
     }
 
     /// 创建零槽空数组，不申请元素存储、不调用回调。

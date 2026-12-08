@@ -1,4 +1,6 @@
 //! 查询配对芯。
+use super::{BatchQueryError, Query, QueryLookupCursor, ReadOnlyItem};
+
 #[cfg(test)]
 mod registration_tests {
     use super::*;
@@ -1047,5 +1049,46 @@ impl<Q: QueryData, F: QueryFilter> super::QueryTable<Q, F> {
             _ => map.push(None),
         }
         Ok(())
+    }
+}
+
+impl<Q: QueryData, F: QueryFilter> Query<'_, Q, F> {
+    pub(super) fn get_shell_inner(
+        &self,
+        entity: Entity,
+    ) -> Result<ReadOnlyItem<'_, '_, Q>, EcsError> {
+        self.binding.get(entity)
+    }
+
+    pub(super) fn lookup_cursor_shell_inner(
+        &self,
+    ) -> Result<QueryLookupCursor<'_, Q, F>, EcsError> {
+        let access = self.binding.read_access()?;
+        Ok(QueryLookupCursor {
+            access,
+            state: self.binding.state,
+            current: None,
+        })
+    }
+
+    pub(super) fn get_mut_shell_inner(
+        &mut self,
+        entity: Entity,
+    ) -> Result<Q::Item<'_, '_>, EcsError> {
+        self.binding.get_mut(entity)
+    }
+
+    pub(super) fn get_many_shell_inner<const N: usize>(
+        &self,
+        entities: [Entity; N],
+    ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], BatchQueryError> {
+        self.binding.get_many(entities)
+    }
+
+    pub(super) fn get_many_mut_shell_inner<const N: usize>(
+        &mut self,
+        entities: [Entity; N],
+    ) -> Result<[Q::Item<'_, '_>; N], BatchQueryError> {
+        self.binding.get_many_mut(entities)
     }
 }

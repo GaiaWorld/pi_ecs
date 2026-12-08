@@ -48,13 +48,14 @@ enum FetchPosition<'a> {
 #[path = "query_fetch_inner.rs"]
 mod query_fetch_inner;
 impl<'a> FetchEntity<'a> {
+    /// # 用途
+    /// 以已知位置建立一次点查的实体目标。
     pub(crate) fn located(entity: Entity, location: EntityLocation) -> Self {
-        Self {
-            entity,
-            position: FetchPosition::Located(location),
-        }
+        Self::located_shell_inner(entity, location)
     }
 
+    /// # 用途
+    /// 以扫描所得行号建立取值目标，按需解析完整位置。
     pub(crate) fn scan(
         entity: Entity,
         entities: &'a crate::entity_store::EntityStore,
@@ -62,44 +63,25 @@ impl<'a> FetchEntity<'a> {
         table_row: u32,
         archetype_row: u32,
     ) -> Self {
-        Self {
-            entity,
-            position: FetchPosition::Scan {
-                entities,
-                scope,
-                table_row,
-                archetype_row,
-                location: std::cell::OnceCell::new(),
-            },
-        }
+        Self::scan_shell_inner(entity, entities, scope, table_row, archetype_row)
     }
 
+    /// # 用途
+    /// 返回共享 Table 的物理行号。
     pub(crate) fn table_row(&self) -> u32 {
-        match &self.position {
-            FetchPosition::Located(location) => location.table_row(),
-            FetchPosition::Scan { table_row, .. } => *table_row,
-        }
+        self.table_row_shell_inner()
     }
 
+    /// # 用途
+    /// 返回原型成员行号，必要时解析完整位置。
     pub(crate) fn archetype_row(&self) -> u32 {
-        match &self.position {
-            FetchPosition::Located(location) => location.archetype_row().index(),
-            FetchPosition::Scan {
-                scope: FetchScope::Archetype { .. },
-                archetype_row,
-                ..
-            } => *archetype_row,
-            FetchPosition::Scan { .. } => self.location().archetype_row().index(),
-        }
+        self.archetype_row_shell_inner()
     }
 
+    /// # 用途
+    /// 返回本取值目标所属范围。
     pub(crate) fn scope(&self) -> FetchScope {
-        match &self.position {
-            FetchPosition::Located(location) => FetchScope::Archetype {
-                archetype: location.archetype(),
-            },
-            FetchPosition::Scan { scope, .. } => *scope,
-        }
+        self.scope_shell_inner()
     }
 
     /// 返回完整目标身份，不增持实体，不授予其他实体访问权限。
@@ -216,19 +198,14 @@ pub struct FetchBinding<'a> {
     pub(crate) storage: &'a pi_ecs_storage::storage::WorldStorage,
 }
 impl FetchBinding<'_> {
+    /// # 用途
+    /// 绑定原型本地列的固定地址；列缺失时返回 NotFound。
     pub fn archetype_column_address(
         &self,
         archetype: ArchetypeId,
         column: pi_ecs_storage::table::ColumnId,
     ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, EcsError> {
-        self.storage
-            .archetype_column_address(archetype, column)
-            .ok_or_else(|| {
-                pi_ecs_types::error::classified_error(
-                    pi_ecs_types::error::ErrorKind::NotFound,
-                    "原型列缺失",
-                )
-            })
+        self.archetype_column_address_shell_inner(archetype, column)
     }
     /// # 用途
     /// table/column 为已解析同源固定列；按编号导出根地址，直接交给字段 FetchState 保存。

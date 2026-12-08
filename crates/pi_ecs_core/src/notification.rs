@@ -9,14 +9,22 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+/// # 用途
+/// 记录读者下一次要读取的通知序号。
 pub(crate) struct NoticeCursor(AtomicU64);
 impl NoticeCursor {
+    /// # 用途
+    /// 初始化读者的下一次读取序号。
     pub(crate) fn new(next: u64) -> Self {
         Self(AtomicU64::new(next))
     }
+    /// # 用途
+    /// 读出读者的下一次读取序号。
     pub(crate) fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+    /// # 用途
+    /// 更新读者的下一次读取序号。
     fn set(&self, next: u64) {
         self.0.store(next, Ordering::Relaxed);
     }
@@ -29,17 +37,25 @@ pub(crate) struct NoticeLock<T> {
 }
 
 #[derive(Debug)]
+/// # 用途
+/// 表示通知流写入所需的独占借用发生冲突。
 pub(crate) struct NoticeWriteConflict;
 impl<T> NoticeLock<T> {
+    /// # 用途
+    /// 用给定的通知流初始化读写锁及发布者队列。
     pub(crate) fn new(value: T) -> Self {
         Self {
             publishers: Mutex::new(()),
             stream: RwLock::new(value),
         }
     }
+    /// # 用途
+    /// 尝试借用通知流供读取，不进入发布队列。
     pub(crate) fn try_borrow(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
         self.stream.try_read()
     }
+    /// # 用途
+    /// 先排队取得发布权限，再独占借用通知流。
     pub(crate) fn borrow_for_publish(&self) -> (MutexGuard<'_, ()>, RwLockWriteGuard<'_, T>) {
         self.borrow_for_publish_inner()
     }
@@ -57,6 +73,8 @@ impl<T> NoticeLock<T> {
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// # 用途
+    /// 独占维护时借用通知流；锁中毒时仍可清偿旧值。
     pub(crate) fn get_mut(&mut self) -> &mut T {
         // Exclusive maintenance can still release already-published values after a panic.
         self.stream
@@ -249,6 +267,8 @@ pub struct NoticeBatch<'a> {
     pub(crate) notifications: &'a Notifications,
     /// 本读者的独立确认位置，批次结束前不能被另一次读取覆盖。
     pub(crate) reader: &'a mut NoticeSubscription,
+    /// # 用途
+    /// 本批通知对应的订阅状态。
     pub(crate) state: &'a SubscriptionState,
     /// 仅保活本 Added/Changed 流，允许多个独立订阅读同流，其他流可独立追加。
     pub(crate) stream: std::sync::RwLockReadGuard<'a, NoticeStream>,
@@ -281,6 +301,8 @@ pub struct RemovedBatch<'a, T: crate::component::Component> {
     pub(crate) notifications: &'a Notifications,
     /// 独占本订阅句柄，防止同一游标重复读取。
     pub(crate) reader: &'a mut NoticeSubscription,
+    /// # 用途
+    /// 本批通知对应的订阅状态。
     pub(crate) state: &'a SubscriptionState,
     /// 固定批次开始时已发布尾界。
     pub(crate) end: NoticeSequence,

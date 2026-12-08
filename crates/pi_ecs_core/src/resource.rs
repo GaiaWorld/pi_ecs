@@ -30,6 +30,8 @@ pub(crate) struct ResourceEntry {
     /// 擦除 Box<ResourceValue<T>>；先 downcast 共享类型化描述，再经字段 UnsafeCell 取得根。
     /// T 仍要求 Send+Sync，但包含 UnsafeCell 的内部包装不要求 Sync，不伪造线程能力。
     pub(crate) value: Box<ResourceOwner>,
+    /// # 用途
+    /// 维护该实例 tick 的类型化入口。
     pub(crate) age_ticks: AgeResourceTicks,
     /// 游戏恢复策略；登记时固定。
     pub(crate) recovery: StateRecovery,
@@ -45,7 +47,11 @@ pub(crate) struct ResourceValue<T> {
 }
 /// 多例紧凑数组；生产者结构变化仅在阶段前静止点执行。
 pub(crate) struct MultiResourceStore {
+    /// # 用途
+    /// 按多例资源编号索引的擦除拥有者。
     pub(crate) entries: Vec<Box<ResourceOwner>>,
+    /// # 用途
+    /// 与多例资源实例按编号对齐的 tick 维护函数。
     pub(crate) age_ticks: Vec<AgeResourceTicks>,
     /// 完整 Rust 类型到多例编号；与唯一资源编号空间独立，解析不得查错目录。
     pub(crate) ids: std::collections::HashMap<TypeId, ResourceId>,
@@ -254,35 +260,20 @@ impl<'w> crate::access::RunAccess<'w> {
     }
 }
 
-impl ResourceTicks {
-    fn rebase(&mut self, now: ChangeTick) {
-        now.rebase_expired(&mut self.added);
-        now.rebase_expired(&mut self.changed);
-    }
-}
-
+/// # 用途
+/// 重置该唯一资源已超出观察窗口的 tick。
 pub(crate) fn age_resource_ticks<T: Send + Sync + 'static>(
     value: &mut ResourceOwner,
     now: ChangeTick,
 ) {
-    value
-        .downcast_mut::<ResourceValue<T>>()
-        .expect("资源类型一致")
-        .ticks
-        .get_mut()
-        .rebase(now);
+    resource_inner::age_resource_ticks_shell_inner::<T>(value, now)
 }
 
+/// # 用途
+/// 重置该多例资源各实例已超出观察窗口的 tick。
 pub(crate) fn age_multi_resource_ticks<T: Send + Sync + 'static>(
     value: &mut ResourceOwner,
     now: ChangeTick,
 ) {
-    for ticks in value
-        .downcast_mut::<MultiResourceCore<T>>()
-        .expect("多例资源类型一致")
-        .ticks
-        .get_mut()
-    {
-        ticks.rebase(now);
-    }
+    resource_inner::age_multi_resource_ticks_shell_inner::<T>(value, now)
 }

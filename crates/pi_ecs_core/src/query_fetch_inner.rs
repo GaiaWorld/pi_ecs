@@ -175,3 +175,79 @@ impl FetchScope {
         }
     }
 }
+
+use super::{FetchBinding, FetchPosition};
+use pi_ecs_types::{entity::ArchetypeId, error::EcsError};
+
+impl<'a> FetchEntity<'a> {
+    pub(super) fn located_shell_inner(entity: Entity, location: EntityLocation) -> Self {
+        Self {
+            entity,
+            position: FetchPosition::Located(location),
+        }
+    }
+
+    pub(super) fn scan_shell_inner(
+        entity: Entity,
+        entities: &'a crate::entity_store::EntityStore,
+        scope: FetchScope,
+        table_row: u32,
+        archetype_row: u32,
+    ) -> Self {
+        Self {
+            entity,
+            position: FetchPosition::Scan {
+                entities,
+                scope,
+                table_row,
+                archetype_row,
+                location: std::cell::OnceCell::new(),
+            },
+        }
+    }
+
+    pub(super) fn table_row_shell_inner(&self) -> u32 {
+        match &self.position {
+            FetchPosition::Located(location) => location.table_row(),
+            FetchPosition::Scan { table_row, .. } => *table_row,
+        }
+    }
+
+    pub(super) fn archetype_row_shell_inner(&self) -> u32 {
+        match &self.position {
+            FetchPosition::Located(location) => location.archetype_row().index(),
+            FetchPosition::Scan {
+                scope: FetchScope::Archetype { .. },
+                archetype_row,
+                ..
+            } => *archetype_row,
+            FetchPosition::Scan { .. } => self.location().archetype_row().index(),
+        }
+    }
+
+    pub(super) fn scope_shell_inner(&self) -> FetchScope {
+        match &self.position {
+            FetchPosition::Located(location) => FetchScope::Archetype {
+                archetype: location.archetype(),
+            },
+            FetchPosition::Scan { scope, .. } => *scope,
+        }
+    }
+}
+
+impl FetchBinding<'_> {
+    pub(super) fn archetype_column_address_shell_inner(
+        &self,
+        archetype: ArchetypeId,
+        column: pi_ecs_storage::table::ColumnId,
+    ) -> Result<std::ptr::NonNull<pi_ecs_storage::column::Column>, EcsError> {
+        self.storage
+            .archetype_column_address(archetype, column)
+            .ok_or_else(|| {
+                pi_ecs_types::error::classified_error(
+                    pi_ecs_types::error::ErrorKind::NotFound,
+                    "原型列缺失",
+                )
+            })
+    }
+}

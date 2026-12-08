@@ -1,4 +1,7 @@
 //! 点查参数，不申请成员扫描权限；读写投影与 Query 一致。
+#[path = "lookup_inner.rs"]
+mod lookup_inner;
+
 use crate::query::{NoFilter, QueryBinding, QueryData, QueryFilter, ReadOnlyItem};
 use pi_ecs_types::{entity::Entity, error::EcsError};
 
@@ -13,7 +16,7 @@ impl<Q: QueryData, F: QueryFilter> Lookup<'_, Q, F> {
     /// 按 entity 点查原描述的结果，独占短借期间不能再次借用该 Lookup。
     /// 实体未发布或过滤不符时返回分类错误。
     pub fn get_mut(&mut self, entity: Entity) -> Result<Q::Item<'_, '_>, EcsError> {
-        self.binding.get_mut(entity)
+        self.get_mut_inner(entity)
     }
 }
 
@@ -21,7 +24,7 @@ impl<Q: QueryData, F: QueryFilter> Lookup<'_, Q, F> {
     /// # 用途
     /// 按 entity 取得只读投影，不写值或标记变化；缺失或不匹配时返回分类错误。
     pub fn get(&self, entity: Entity) -> Result<ReadOnlyItem<'_, '_, Q>, EcsError> {
-        self.binding.get(entity)
+        self.get_inner(entity)
     }
 }
 
@@ -31,7 +34,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Lookup<'w, Q, F> {
         &self,
         entities: [Entity; N],
     ) -> Result<[ReadOnlyItem<'_, '_, Q>; N], crate::query::BatchQueryError> {
-        self.binding.get_many(entities)
+        self.get_many_inner(entities)
     }
 
     /// Looks up keys in input order, returning a result for each key.
@@ -52,7 +55,7 @@ impl<'w, Q: QueryData, F: QueryFilter> Lookup<'w, Q, F> {
         &mut self,
         entities: [Entity; N],
     ) -> Result<[Q::Item<'_, '_>; N], crate::query::BatchQueryError> {
-        self.binding.get_many_mut(entities)
+        self.get_many_mut_inner(entities)
     }
 
     /// Looks up keys in input order with a short borrow per result; duplicates are allowed.

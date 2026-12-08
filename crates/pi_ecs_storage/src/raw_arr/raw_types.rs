@@ -7,17 +7,30 @@ pub use crate::raw_arr::buckets::RawBucketsDrop as RawArrDrop;
 /// 回调及其访问的资源须能在容器允许的任意调用或回滚线程安全执行；同一回调由不同实例并发执行时须同步共享状态。
 /// 分段容器还允许同一实例共享分桶时并发初始化及失败清理；连续容器非 Sync，但 Send 允许后续调用转移线程。
 pub use crate::raw_arr::buckets::RawBucketsInit as RawArrInit;
-use std::alloc::{alloc, dealloc, Layout};
+#[path = "raw_types_inner.rs"]
+mod raw_types_inner;
+use std::alloc::Layout;
 use std::ops::Range;
 use std::ptr::NonNull;
 
-/// Recoverable layout, allocation, and indexing errors from the local raw array.
+/// # 用途
+/// 裸数组的布局、分配和索引错误。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawArrError {
+    /// # 用途
+    /// 元素布局或总字节数无法表示。
     LayoutOverflow,
+    /// # 用途
+    /// 分配器未能提供所需内存。
     AllocationFailed,
+    /// # 用途
+    /// 槽数或索引运算溢出。
     IndexOverflow,
+    /// # 用途
+    /// 单个索引超出允许范围。
     IndexOutOfBounds,
+    /// # 用途
+    /// 半开范围反向或越界。
     InvalidRange,
 }
 
@@ -55,51 +68,32 @@ pub(crate) struct RawMetadata {
 }
 
 impl RawMetadata {
+    /// # 用途
+    /// 计算 len 个槽的布局；字节数或对齐不满足分配约束时返回 LayoutOverflow。
     pub(crate) fn layout(&self, len: usize) -> Result<Layout, RawArrError> {
-        let bytes = self
-            .stride
-            .checked_mul(len)
-            .ok_or(RawArrError::LayoutOverflow)?;
-        Layout::from_size_align(bytes, self.element_layout.align())
-            .map_err(|_| RawArrError::LayoutOverflow)
+        self.layout_inner(len)
     }
 }
 
 impl RawStorage {
+    /// # 用途
+    /// 以 element_layout 的对齐要求构造零槽标记，不分配内存。
     pub(crate) fn empty(element_layout: Layout) -> Self {
-        Self {
-            // 对齐值非零，标记永不偏移或释放。
-            ptr: NonNull::new(std::ptr::without_provenance_mut(element_layout.align())).unwrap(),
-            len: 0,
-        }
+        Self::empty_inner(element_layout)
     }
 
+    /// # 用途
+    /// 取得已验证 index 的槽地址，stride 为真实布局的槽间字节距。
     pub(crate) fn slot(&self, stride: usize, index: usize) -> *mut u8 {
-        slot(self.ptr.as_ptr(), stride, index)
+        self.slot_inner(stride, index)
     }
 
-    /// 唯一所有者调用；保留区已 byte move，其余槽仍完整初始化；元数据须匹配原分配。
+    /// # 用途
+    /// 析构 retained 之外的槽，再释放原分配；metadata 用于计算布局和调用析构。
+    /// # Safety
+    /// 仅唯一所有者调用一次；retained 已按字节移出，其余槽仍完整初始化，metadata 匹配原分配。
     pub(crate) unsafe fn release_except(&self, metadata: RawMetadata, retained: Range<usize>) {
-        if let Some(drop_element) = metadata.drop_element {
-            for index in (0..retained.start).chain(retained.end..self.len) {
-                unsafe { drop_element(self.slot(metadata.stride, index)) };
-            }
-        }
-        let layout = metadata
-            .layout(self.len)
-            .expect("owned storage layout is valid");
-        if layout.size() != 0 {
-            unsafe { dealloc(self.ptr.as_ptr(), layout) };
-        }
-    }
-}
-
-/// 调用者保证 index 位于已验证布局内；ZST 不做任何指针运算。
-pub(crate) fn slot(ptr: *mut u8, stride: usize, index: usize) -> *mut u8 {
-    if stride == 0 {
-        ptr
-    } else {
-        unsafe { ptr.add(index * stride) }
+        unsafe { self.release_except_inner(metadata, retained) }
     }
 }
 
@@ -116,36 +110,23 @@ pub(crate) struct PreparedStorage {
 }
 
 impl PreparedStorage {
+    /// # 用途
+    /// 按 metadata 分配 len 个目标槽并接管分配；布局无效或分配失败返回错误。
     pub(crate) fn new(metadata: RawMetadata, len: usize) -> Result<Self, RawArrError> {
-        let layout = metadata.layout(len)?;
-        let ptr = if layout.size() == 0 {
-            NonNull::new(std::ptr::without_provenance_mut(layout.align())).unwrap()
-        } else {
-            NonNull::new(unsafe { alloc(layout) }).ok_or(RawArrError::AllocationFailed)?
-        };
-        Ok(Self {
-            storage: RawStorage { ptr, len },
-            metadata,
-            initialized: std::array::from_fn(|_| 0..0),
-            count: 0,
-        })
+        Self::new_inner(metadata, len)
     }
 
-    /// 单次递增、不重叠的空隙；每槽成功后才登记，失败槽由回调清理。
+    /// # 用途
+    /// 初始化递增、不重叠的空隙 range；每槽成功后才登记，失败槽由回调清理。
     pub(crate) fn initialize(&mut self, range: Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        let entry = self.count;
-        self.initialized[entry] = range.start..range.start;
-        self.count += 1;
-        for index in range {
-            unsafe { (self.metadata.init)(self.storage.slot(self.metadata.stride, index)) };
-            self.initialized[entry].end = index + 1;
-        }
+        self.initialize_inner(range)
     }
 
-    /// 全部空隙初始化完成后，独占提交保留源区；不调用回调或申请内存。
+    /// # 用途
+    /// 全部空隙初始化完成后，从 source 的 source_index 搬 len 个槽到 target；不调用回调或分配。
+    /// # Safety
+    /// 两段须互不重叠并处于同一元素布局的有效分配内；源槽已初始化、目标槽未初始化。
+    /// 调用者独占两段，并在提交后不再读取或析构已移出的源槽。
     pub(crate) unsafe fn move_from(
         &self,
         source: *mut u8,
@@ -153,53 +134,31 @@ impl PreparedStorage {
         target: usize,
         len: usize,
     ) {
-        if self.metadata.stride != 0 && len != 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    slot(source, self.metadata.stride, source_index),
-                    self.storage.slot(self.metadata.stride, target),
-                    len * self.metadata.stride,
-                )
-            };
-        }
+        unsafe { self.move_from_inner(source, source_index, target, len) }
     }
 
+    /// # 用途
+    /// 提交已完整填充的目标主区，移交分配所有权并取消守卫回滚。
     pub(crate) fn finish(self) -> RawStorage {
-        let owner = std::mem::ManuallyDrop::new(self);
-        unsafe { std::ptr::read(&owner.storage) }
+        self.finish_inner()
     }
 }
 
 impl Drop for PreparedStorage {
+    /// # 用途
+    /// 未提交时只析构已登记的槽，随后释放目标分配。
     fn drop(&mut self) {
-        if let Some(drop_element) = self.metadata.drop_element {
-            for range in &self.initialized[..self.count] {
-                for index in range.clone() {
-                    unsafe { drop_element(self.storage.slot(self.metadata.stride, index)) };
-                }
-            }
-        }
-        let layout = self
-            .metadata
-            .layout(self.storage.len)
-            .expect("prepared layout is valid");
-        if layout.size() != 0 {
-            unsafe { dealloc(self.storage.ptr.as_ptr(), layout) };
-        }
+        self.drop_inner()
     }
 }
 
+/// # 用途
+/// 验证 range 在 len 内，并按保留槽数与 additional 算出目标槽数；至少保留 old_len 个槽。
 pub(crate) fn settle_target(
     range: &Range<usize>,
     len: usize,
     additional: usize,
     old_len: usize,
 ) -> Result<usize, RawArrError> {
-    if range.start > range.end || range.end > len {
-        return Err(RawArrError::InvalidRange);
-    }
-    Ok((range.end - range.start)
-        .checked_add(additional)
-        .ok_or(RawArrError::IndexOverflow)?
-        .max(old_len))
+    raw_types_inner::settle_target_inner(range, len, additional, old_len)
 }
